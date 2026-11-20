@@ -20,14 +20,14 @@ One account per person is still the recommended setup. Whoever holds an AWS acco
 
 ## Handing an account to its owner
 
-When an operator sets up an account for someone else, the owner has to end up as the only one holding it. Do this before any real data goes in: until the last step, the operator could read anything in the account.
+When an operator sets up an account for someone else, do this before any real data goes in. By default the account stays in the operator's organization, whose management account can always get in; an owner who wants to be the only one able to read their data also does steps 5 and 6.
 
 1. The operator creates the account in their AWS Organization.
 2. Before handing it over, the operator changes the account's root email to the owner's own address.
 3. The owner signs in as root with "Forgot password", sets a new password and turns on MFA for root.
 4. The owner adds a payment method. The operator's card is fine: paying the bill gives no access.
-5. The account leaves the organization (Organizations → Leave organization, from the owner's account). An organization's management account can otherwise get in at any time.
-6. The owner deletes the `OrganizationAccountAccessRole` role in IAM. It lets the management account in, and leaving the organization doesn't remove it. Check IAM for any other user or role they don't recognise.
+5. Optional, for an owner who wants the operator fully out: the account leaves the organization (Organizations → Leave organization, from the owner's account). An organization's management account can otherwise get in at any time.
+6. If it left, the owner deletes the `OrganizationAccountAccessRole` role in IAM. It lets the management account in, and leaving the organization doesn't remove it. Check IAM for any other user or role they don't recognise.
 7. The owner runs `terraform apply` with their own credentials, setting `operator_account_id` to the operator's account and turning on the roles they want (see below). The owner keeps the Terraform state: it holds the generated secrets.
 8. If the operator could have seen the secrets before the hand-over (they ran an apply, or held the state), the owner:
    - moves the Terraform state to a backend only they can read, since a refresh writes the current values into it;
@@ -66,6 +66,8 @@ terraform output public_ip                 # point the domain's A record here
 ```
 
 Set `route53_zone_id` to have the A record created for you. Caddy gets the certificate once DNS resolves.
+
+For a subdomain of a zone someone else runs (`<name>.equistamp.io`: the equistamp.io zone is managed in the equistamp-server repo), create a hosted zone for the subdomain in your account and send its four name servers to whoever runs the parent zone. They add the NS record; the instance can't get a certificate until they do. Rebuilding the hosted zone changes its name servers, so the NS record needs updating again.
 
 ### First login
 

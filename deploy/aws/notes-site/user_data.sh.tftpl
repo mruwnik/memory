@@ -1,0 +1,45 @@
+#!/bin/bash
+set -euo pipefail
+# t4g.nano runs out of memory loading dnf metadata without swap.
+dd if=/dev/zero of=/swapfile bs=1M count=1024 status=none
+chmod 600 /swapfile && mkswap /swapfile && swapon /swapfile
+echo '/swapfile none swap defaults 0 0' >> /etc/fstab
+dnf install -y rsync tar
+curl -fsSL -o /tmp/caddy.tar.gz https://github.com/caddyserver/caddy/releases/download/v2.8.4/caddy_2.8.4_linux_arm64.tar.gz
+tar -xzf /tmp/caddy.tar.gz -C /usr/local/bin caddy
+useradd --system --home /var/lib/caddy --create-home --shell /sbin/nologin caddy
+install -d -o ec2-user -g ec2-user /srv/site
+install -d /etc/caddy
+cat > /etc/caddy/Caddyfile <<'CADDY'
+${domain} {
+	basic_auth {
+		reader ${basic_auth_hash}
+	}
+	root * /srv/site
+	try_files {path} {path}.html {path}/index.html
+	file_server
+	handle_errors {
+		rewrite * /404.html
+		file_server
+	}
+}
+CADDY
+cat > /etc/systemd/system/caddy.service <<'UNIT'
+[Unit]
+Description=Caddy
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=caddy
+Group=caddy
+ExecStart=/usr/local/bin/caddy run --config /etc/caddy/Caddyfile
+Restart=on-failure
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+Environment=XDG_DATA_HOME=/var/lib/caddy
+
+[Install]
+WantedBy=multi-user.target
+UNIT
+systemctl daemon-reload
+systemctl enable --now caddy
