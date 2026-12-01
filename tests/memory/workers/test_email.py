@@ -15,6 +15,7 @@ import pytest
 import ssl
 
 from memory.common import embedding, paths, settings
+from memory.common.db.connection import make_session
 from memory.common.db.models import (
     EmailAccount,
     EmailAttachment,
@@ -32,7 +33,6 @@ from memory.workers.email import (
     encode_imap_utf7,
     delete_emails,
     delete_removed_emails,
-    extract_email_uid,
     fetch_email,
     fetch_emails,
     folder_uids_since,
@@ -49,6 +49,7 @@ from memory.workers.email import (
     oversized_uids,
     list_gmail_message_ids,
     list_imap_folders,
+    parse_fetch_response,
     parse_folder_line,
     process_attachment,
     process_attachments,
@@ -314,34 +315,13 @@ def test_process_attachments_mixed():
     )
 
 
-def test_extract_email_uid_valid():
+def test_parse_fetch_response():
     msg_data = [(b'1 (UID 12345 INTERNALDATE " 7-Nov-2026 09:05:00 +0100" RFC822 {1234}', b"raw email content")]
-    uid, raw_email, received_at = extract_email_uid(msg_data)
 
-    assert uid == "12345"
-    assert raw_email == b"raw email content"
-    assert received_at == datetime(2026, 11, 7, 8, 5, tzinfo=timezone.utc)
-
-
-def test_extract_email_uid_no_match():
-    msg_data = [(b"1 (RFC822 {1234}", b"raw email content")]
-    uid, raw_email, received_at = extract_email_uid(msg_data)
-
-    assert uid is None
-    assert raw_email == b"raw email content"
-    assert received_at is None
-
-
-def test_extract_email_uid_in_later_part():
-    """The UID may be echoed in a part other than the first one."""
-    msg_data = [
-        (b"1 (BODY[] {1234}", b"raw email content"),
-        b"UID 4242)",
-    ]
-    uid, raw_email, _ = extract_email_uid(msg_data)
-
-    assert uid == "4242"
-    assert raw_email == b"raw email content"
+    assert parse_fetch_response(msg_data) == (
+        b"raw email content",
+        datetime(2026, 11, 7, 8, 5, tzinfo=timezone.utc),
+    )
 
 
 def test_create_mail_message(db_session):
@@ -424,10 +404,8 @@ def test_fetch_email(email_provider):
     # Test fetching an existing email
     result = fetch_email(email_provider, "101")
 
-    # Verify result contains the expected UID and content
     assert result is not None
-    uid, content, received_at = result
-    assert uid == "101"
+    content, received_at = result
     assert b"This is test email 1" in content
     assert received_at is not None
 
@@ -438,7 +416,7 @@ def test_fetch_email(email_provider):
 
 def fetch_email_since(conn, folder: str, since_date: datetime):
     fetched = list(fetch_emails(conn, folder_uids_since(conn, folder, since_date)))
-    emails = [email for email in fetched if email]
+    emails = [(uid, *email) for uid, email in fetched if email]
     return emails, len(fetched) - len(emails)
 
 
@@ -450,7 +428,7 @@ def test_fetch_email_since(email_provider):
     assert (len(result), unfetched) == (2, 0)
 
     # Verify content of fetched emails
-    uids = sorted([uid or "" for uid, _, _ in result])
+    uids = sorted(uid for uid, _, _ in result)
     assert uids == ["101", "102"]
 
     # Test with a folder that doesn't exist
@@ -487,7 +465,9 @@ def test_fetch_emails_skips_messages_over_size_cap():
     with patch.object(settings, "MAX_EMAIL_BYTES", 2000):
         fetched = list(fetch_emails(cast(imaplib.IMAP4, provider), ["1", "2", "3"]))
 
-    assert [email and email[0] for email in fetched] == ["1", None, "3"]
+    assert [(uid, email is None) for uid, email in fetched] == [
+        ("1", False), ("2", True), ("3", False)
+    ]
     assert provider.fetched_bodies == [1, 3]
 
 
@@ -662,72 +642,30 @@ def run_fetch(conn: CappedIMAP4) -> str:
         return "error"
 
 
-def test_process_folder(email_provider):
-    account = MagicMock(spec=EmailAccount)
-    account.id = 123
-    account.tags = ["test"]
-
-    results = process_folder(
-        email_provider, "INBOX", account, datetime(1970, 1, 1), MagicMock()
-    )
-
-    assert results == {"messages_found": 2, "new_messages": 2, "errors": 0, "unavailable": False}
-
-
-def test_process_folder_no_emails(email_provider):
-    account = MagicMock(spec=EmailAccount)
-    account.id = 123
-    # "Empty" is not in the provider's folders, so a UID SEARCH returns nothing.
-
-    result = process_folder(
-        email_provider, "Empty", account, datetime(1970, 1, 1), MagicMock()
-    )
-    assert result == {"messages_found": 0, "new_messages": 0, "errors": 0, "unavailable": False}
-
-
-def test_process_folder_error(email_provider):
-    account = MagicMock(spec=EmailAccount)
-    account.id = 123
-
-    mock_processor = MagicMock()
-
-    def raise_exception(*args):
-        raise Exception("Test error")
-
-    email_provider.uid = raise_exception
-
-    result = process_folder(
-        email_provider, "INBOX", account, datetime(1970, 1, 1), mock_processor
-    )
-    assert result == {"messages_found": 0, "new_messages": 0, "errors": 1, "unavailable": False}
+def handed_over_uids(messages) -> dict:
+    return {"uids": [message and message[0] for message in messages]}
 
 
 @pytest.mark.parametrize(
-    "provider_kwargs, processor_error, expected",
+    "folder, provider_kwargs, expected",
     [
+        ("INBOX", {}, {"uids": ["1", "2"], "unavailable": False}),
+        ("INBOX", {"unfetchable": {2}}, {"uids": ["1", None], "unavailable": False}),
+        # Not among the provider's folders, so a UID SEARCH returns nothing
+        ("Empty", {}, {"uids": [], "unavailable": False}),
         (
+            "INBOX",
             {"unselectable": {"INBOX"}},
-            None,
             {"messages_found": 0, "new_messages": 0, "errors": 1, "unavailable": False},
         ),
         (
+            "INBOX",
             {"unselectable": {"INBOX"}, "select_code": "NONEXISTENT"},
-            None,
             {"messages_found": 0, "new_messages": 0, "errors": 0, "unavailable": True},
-        ),
-        (
-            {"unfetchable": {2}},
-            None,
-            {"messages_found": 2, "new_messages": 1, "errors": 1, "unavailable": False},
-        ),
-        (
-            {},
-            RuntimeError("broker down"),
-            {"messages_found": 2, "new_messages": 0, "errors": 2, "unavailable": False},
         ),
     ],
 )
-def test_process_folder_counts_every_failure(provider_kwargs, processor_error, expected):
+def test_process_folder(folder, provider_kwargs, expected):
     provider = cast(
         imaplib.IMAP4,
         MockEmailProvider({"INBOX": [{"uid": 1}, {"uid": 2}]}, **provider_kwargs),
@@ -735,10 +673,7 @@ def test_process_folder_counts_every_failure(provider_kwargs, processor_error, e
     account = MagicMock(spec=EmailAccount)
     account.id = 123
 
-    result = process_folder(
-        provider, "INBOX", account, datetime(1970, 1, 1),
-        MagicMock(side_effect=processor_error),
-    )
+    result = process_folder(provider, folder, account, datetime(1970, 1, 1), handed_over_uids)
 
     assert result == expected
 
@@ -1091,6 +1026,52 @@ def test_delete_removed_emails_keeps_mail_moved_to_another_folder(
     }
     assert locations.get(MOVED) == expected
     assert locations["<test-102@example.com>"] == ("INBOX", "102")
+
+
+@pytest.mark.transactional_db
+def test_delete_removed_emails_holds_no_transaction_while_searching_other_folders(
+    db_session, gmail_account, qdrant
+):
+    # Postgres kills a session left idle in a transaction for over a minute,
+    # and searching every folder of a large mailbox takes longer.
+    provider = MockEmailProvider({"INBOX": [{"uid": 102}], "Archive": []})
+    list_folders = provider.list
+    open_while_searching = []
+
+    def recording_list(*args):
+        open_while_searching.append(db_session.in_transaction())
+        return list_folders(*args)
+
+    provider.list = MagicMock(side_effect=recording_list)
+    add_stored_mail(db_session, gmail_account.id, "101", MOVED)
+    db_session.commit()
+
+    delete_removed_emails(cast(imaplib.IMAP4, provider), db_session, gmail_account.id, "INBOX")
+
+    assert set(open_while_searching) == {False}
+
+
+def test_delete_removed_emails_tolerates_mail_deleted_while_searching(
+    db_session, gmail_account, qdrant
+):
+    provider = MockEmailProvider(
+        {"INBOX": [{"uid": 102}], "Archive": [{"uid": 7, "message_id": MOVED}]}
+    )
+    list_folders = provider.list
+
+    def deleted_meanwhile(*args):
+        with make_session() as other:
+            other.query(MailMessage).filter_by(message_id=MOVED).delete()
+            other.commit()
+        return list_folders(*args)
+
+    provider.list = MagicMock(side_effect=deleted_meanwhile)
+    add_stored_mail(db_session, gmail_account.id, "101", MOVED)
+    db_session.commit()
+
+    delete_removed_emails(cast(imaplib.IMAP4, provider), db_session, gmail_account.id, "INBOX")
+
+    assert db_session.query(MailMessage).filter_by(message_id=MOVED).count() == 0
 
 
 def test_delete_removed_emails_keeps_mail_when_other_folders_unreadable(

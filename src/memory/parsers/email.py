@@ -34,8 +34,8 @@ class EmailMessage(TypedDict):
     raw_email: str
 
 
-# (uid, raw email, when the mail server received it)
-RawEmailResponse = tuple[str | None, bytes, datetime | None]
+# (raw email, when the mail server received it)
+RawEmailResponse = tuple[bytes, datetime | None]
 
 
 def message_ref(msg: email.message.Message) -> str:  # type: ignore

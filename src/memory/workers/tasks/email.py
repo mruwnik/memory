@@ -2,10 +2,11 @@ import contextlib
 import enum
 import logging
 import pathlib
+import time
 from datetime import datetime, timedelta, timezone
 from email.parser import HeaderParser
 from email.utils import parseaddr
-from typing import Generator, cast
+from typing import Callable, Generator, Iterator, cast
 
 from sqlalchemy.exc import IntegrityError
 
@@ -18,6 +19,7 @@ from memory.common.email_sender import PASSWORD_RESET_HEADER, PASSWORD_RESET_SUB
 from memory.common.redis_lock import Lock, distributed_lock
 from memory.parsers.email import EmailMessage, parse_email_message
 from memory.workers.email import (
+    FolderMessage,
     create_mail_message,
     delete_emails,
     delete_removed_emails,
@@ -39,14 +41,35 @@ logger = logging.getLogger(__name__)
 EMAIL_SYNC_LOCK_TIMEOUT = 900
 
 
+class SyncLock:
+    """An account's sync lock, renewed between messages once a third of its TTL
+    has passed since the last renewal. A single fetch longer than two thirds of
+    the TTL still loses it."""
+
+    def __init__(self, lock: Lock, clock: Callable[[], float] = time.monotonic):
+        self.lock = lock
+        self.clock = clock
+        self.renewed_at = clock()
+
+    def held(self) -> bool:
+        """Renew the lock if it's due; False once it has been lost."""
+        now = self.clock()
+        if now - self.renewed_at < self.lock.ttl_seconds / 3:
+            return True
+        self.renewed_at = now
+        return self.lock.extend()
+
+    def taken_over(self) -> bool:
+        return self.lock.taken_over()
+
+
 @contextlib.contextmanager
-def email_sync_lock(account_id: int) -> Generator[Lock | None, None, None]:
+def email_sync_lock(account_id: int) -> Generator[SyncLock | None, None, None]:
     """Distributed lock for email account sync to prevent duplicate processing.
 
-    Yields a :class:`memory.common.redis_lock.Lock` if acquired (with
-    ``extend()`` for renewal during long syncs), or ``None`` if another
-    sync is in progress. Atomic check-and-delete release is handled by
-    the underlying helper so we never clobber another worker's lock.
+    Yields a :class:`SyncLock` if acquired, or ``None`` if another sync is in
+    progress. Atomic check-and-delete release is handled by the underlying
+    helper so we never clobber another worker's lock.
     """
     lock_key = f"memory:lock:email_sync:{account_id}"
     with distributed_lock(lock_key, EMAIL_SYNC_LOCK_TIMEOUT) as lock:
@@ -54,7 +77,9 @@ def email_sync_lock(account_id: int) -> Generator[Lock | None, None, None]:
             logger.info(
                 f"Email sync lock already held for account {account_id}, skipping"
             )
-        yield lock
+            yield None
+            return
+        yield SyncLock(lock)
 
 
 def spool_filename(account_id: int, message_id: str, sha256_hex: str) -> str:
@@ -360,16 +385,12 @@ def get_cutoff_date(account: EmailAccount, since_date: str | None) -> datetime:
     return last_sync_at - SYNC_OVERLAP
 
 
-# Extend lock every N messages during batch processing
-LOCK_EXTEND_INTERVAL = 100
-
-
 def process_email_batch(
     account: EmailAccount,
     db: DBSession,
-    messages: Generator[tuple[str, str, datetime | None], None, None],
+    messages: Iterator[FolderMessage],
     folder: str = "INBOX",
-    lock: Lock | None = None,
+    lock: SyncLock | None = None,
 ) -> dict:
     """
     Process a batch of emails, queuing them for async processing.
@@ -377,9 +398,10 @@ def process_email_batch(
     Args:
         account: EmailAccount being synced
         db: Database session
-        messages: Generator yielding (message_id, raw_email, received_at) tuples
+        messages: (message_id, raw_email, received_at) tuples, or None for a
+            message that couldn't be fetched, which counts as an error
         folder: Folder name for the messages
-        lock: Optional lock to extend during long-running operations
+        lock: The sync's lock, renewed as messages are fetched
 
     Returns:
         Stats dict with messages_found, new_messages, errors, and declined_ids:
@@ -391,29 +413,24 @@ def process_email_batch(
     errors = 0
     declined_ids: list[str] = []
 
-    for message_id, raw_email, received_at in messages:
+    for message in messages:
         messages_found += 1
 
-        # Extend lock periodically to prevent expiry during long syncs
-        if lock and messages_found % LOCK_EXTEND_INTERVAL == 0:
-            if not lock.extend():
-                logger.warning(
-                    "Failed to extend lock, another sync may have started - aborting"
-                )
-                # Caller should check the returned `aborted` field. The
-                # outer email_sync_lock context manager will run its
-                # ownership-checked release in finally — which is now a
-                # no-op (correctly) because some other worker holds the
-                # lock.
-                return {
-                    "messages_found": messages_found,
-                    "new_messages": new_messages,
-                    "errors": errors,
-                    "declined_ids": declined_ids,
-                    "aborted": True,
-                    "abort_reason": "lock_extension_failed",
-                }
+        if lock and not lock.held():
+            logger.warning(f"Account {account.id}: sync lost its lock - aborting")
+            return {
+                "messages_found": messages_found,
+                "new_messages": new_messages,
+                "errors": errors,
+                "declined_ids": declined_ids,
+                "aborted": True,
+                "abort_reason": "lock_extension_failed",
+            }
 
+        if message is None:
+            errors += 1
+            continue
+        message_id, raw_email, received_at = message
         try:
             outcome = queue_message(
                 db, cast(int, account.id), message_id, folder, raw_email, received_at
@@ -422,6 +439,8 @@ def process_email_batch(
             logger.exception(f"Error queuing message {message_id}")
             errors += 1
             continue
+        # Fetching the next message can outlast Postgres' idle-in-transaction timeout
+        db.commit()
         if outcome is QueueOutcome.QUEUED:
             new_messages += 1
         elif outcome in LASTING_DECLINES:
@@ -466,7 +485,7 @@ def sync_imap_messages(
     account: EmailAccount,
     db: DBSession,
     cutoff_date: datetime,
-    lock: Lock | None = None,
+    lock: SyncLock | None = None,
 ) -> dict:
     """Sync emails from an IMAP account."""
     folders_to_process: list[str] = cast(list[str], account.folders) or ["INBOX"]
@@ -477,26 +496,20 @@ def sync_imap_messages(
     unavailable_folders: list[str] = []
     over_budget = False
 
-    def message_processor(
-        account_id: int, message_id: str, folder: str, raw_email: str, received_at: datetime | None
-    ) -> bool:
-        outcome = queue_message(db, account_id, message_id, folder, raw_email, received_at)
-        return outcome is QueueOutcome.QUEUED
+    def aborted() -> dict:
+        return {
+            "messages_found": messages_found,
+            "new_messages": new_messages,
+            "errors": errors,
+            "aborted": True,
+            "abort_reason": "lock_extension_failed",
+        }
 
     with imap_connection(account) as conn:
         for folder in folders_to_process:
-            # Extend lock before each folder (folders can be large)
-            if lock and not lock.extend():
-                logger.warning(
-                    "Failed to extend lock, another sync may have started - aborting"
-                )
-                return {
-                    "messages_found": messages_found,
-                    "new_messages": new_messages,
-                    "errors": errors,
-                    "aborted": True,
-                    "abort_reason": "lock_extension_failed",
-                }
+            if lock and not lock.held():
+                logger.warning(f"Account {account.id}: sync lost its lock - aborting")
+                return aborted()
 
             # Close any transaction left open by the previous folder's
             # delete pass before fetching this folder. Fetching a folder
@@ -505,12 +518,18 @@ def sync_imap_messages(
             db.commit()
 
             folder_stats = process_folder(
-                conn, folder, account, cutoff_date, message_processor
+                conn,
+                folder,
+                account,
+                cutoff_date,
+                lambda messages: process_email_batch(account, db, messages, folder, lock),
             )
 
             messages_found += folder_stats["messages_found"]
             new_messages += folder_stats["new_messages"]
             errors += folder_stats["errors"]
+            if folder_stats.get("aborted"):
+                return aborted()
             if getattr(conn, "over_connection_budget", False):
                 # Every later read on this connection aborts, so stop here and
                 # hold the cutoff for the mail not fetched.
@@ -521,10 +540,16 @@ def sync_imap_messages(
                 unavailable_folders.append(folder)
                 continue
 
+            if lock and not lock.held():
+                logger.warning(f"Account {account.id}: sync lost its lock - aborting")
+                return aborted()
             deleted_messages += delete_removed_emails(
                 conn, db, cast(int, account.id), folder
             )
 
+    if lock and not lock.held():
+        logger.warning(f"Account {account.id}: sync lost its lock - aborting")
+        return aborted()
     return {
         "messages_found": messages_found,
         "new_messages": new_messages,
@@ -540,7 +565,7 @@ def sync_gmail_messages(
     account: EmailAccount,
     db: DBSession,
     cutoff_date: datetime,
-    lock: Lock | None = None,
+    lock: SyncLock | None = None,
 ) -> dict:
     """Sync emails from a Gmail account using the Gmail API.
 
@@ -634,6 +659,12 @@ def gives_up_on_failures(account: EmailAccount, errors: int, now: datetime) -> b
         f"messages or folders, held since {held_since.isoformat()}"
     )
     return True
+
+
+SYNC_ABORTED = (
+    "the sync went too long without renewing its lock and stopped; "
+    "the next sync tries again"
+)
 
 
 OVER_CONNECTION_BUDGET = (
@@ -732,8 +763,15 @@ def sync_account(account_id: int, since_date: str | None = None) -> dict:
                 else:
                     stats = sync_imap_messages(account, db, cutoff_date, lock)
 
-                # Don't finalize if sync was aborted (e.g., lock extension failed)
                 if stats.get("aborted"):
+                    db.refresh(account)
+                    # A sync that took the lock over records its own outcome:
+                    # it holds the lock while running, and once finished
+                    # cleanly it has moved the cutoff past our start.
+                    last_sync = cast(datetime | None, account.last_sync_at)
+                    superseded = last_sync is not None and last_sync > started_at
+                    if not superseded and not lock.taken_over():
+                        finalize_sync(account, db, started_at, SYNC_ABORTED)
                     return {"status": "aborted", **stats}
 
                 error, move_cutoff = sync_failures(account, stats, started_at)

@@ -10,7 +10,7 @@ import pytest
 from typing import cast
 from PIL import Image
 from unittest.mock import patch, MagicMock
-from memory.common.db.connection import DBSession
+from memory.common.db.connection import DBSession, make_session
 from memory.common.db.models import (
     Chunk,
     EmailAccount,
@@ -35,8 +35,10 @@ from memory.workers.tasks.email import (
     FAILURE_HOLD_LIMIT,
     FIRST_SYNC_HOLD_LIMIT,
     OVER_CONNECTION_BUDGET,
+    SYNC_ABORTED,
     SYNC_OVERLAP,
     QueueOutcome,
+    SyncLock,
     get_cutoff_date,
     process_email_batch,
     process_message,
@@ -973,6 +975,10 @@ class PoisonableSession:
         self.rollback_calls += 1
         self.poisoned = False
 
+    def commit(self):
+        if self.poisoned:
+            raise PendingRollbackError("Can't reconnect until invalid transaction is rolled back.")
+
 
 @patch("memory.workers.tasks.email.process_message")
 @patch("memory.workers.tasks.email.killed_its_worker", return_value=False)
@@ -1021,6 +1027,25 @@ def test_process_email_batch_recovers_after_db_error(
     assert stats["errors"] == 1
     assert stats["new_messages"] == 2
     assert mock_process_message.delay.call_count == 2
+
+
+@pytest.mark.transactional_db
+def test_process_email_batch_holds_no_transaction_while_fetching(
+    db_session, test_email_account
+):
+    # Postgres kills a session left idle in a transaction for over a minute,
+    # and the next message's fetch can take that long.
+    open_while_fetching = []
+
+    def messages():
+        for uid in ("1", "2", "3"):
+            open_while_fetching.append(db_session.in_transaction())
+            yield uid, SIMPLE_EMAIL_RAW.replace("test-101", f"test-{uid}"), None
+
+    with patch("memory.workers.tasks.email.process_message"):
+        process_email_batch(test_email_account, db_session, messages())
+
+    assert open_while_fetching == [False, False, False]
 
 
 def test_finalize_sync_error_rolls_back_before_commit():
@@ -1090,7 +1115,7 @@ def test_repeated_attachment_leaves_no_unreferenced_chunk_images(
 PREVIOUS_SYNC = datetime(2024, 5, 1, 12, 0, tzinfo=timezone.utc)
 
 
-def run_imap_sync(account_id, provider, queue_error=None):
+def run_imap_sync(account_id, provider, on_queue=None):
     with (
         patch(
             "memory.workers.tasks.email.imap_connection",
@@ -1098,7 +1123,7 @@ def run_imap_sync(account_id, provider, queue_error=None):
         ),
         patch("memory.workers.tasks.email.process_message") as task,
     ):
-        task.delay.side_effect = queue_error
+        task.delay.side_effect = on_queue
         return sync_account(account_id)
 
 
@@ -1237,13 +1262,132 @@ def test_get_cutoff_date(last_sync_at, since_date, expected):
     assert get_cutoff_date(account, since_date) == expected
 
 
-class LostLock:
+class FakeLock:
+    """A lock on its own clock, lost once ``ttl_seconds`` pass without an extend."""
+
+    def __init__(self, ttl_seconds: int = 10, taken_over: bool = False):
+        self.ttl_seconds = ttl_seconds
+        self.now = 0.0
+        self.expires_at = float(ttl_seconds)
+        self.taken = taken_over
+
+    def clock(self) -> float:
+        return self.now
+
+    def advance(self, seconds: float) -> None:
+        self.now += seconds
+
     def extend(self) -> bool:
-        return False
+        if self.now > self.expires_at:
+            return False
+        self.expires_at = self.now + self.ttl_seconds
+        return True
+
+    def taken_over(self) -> bool:
+        return self.taken
+
+
+def sync_lock(lock: FakeLock) -> SyncLock:
+    return SyncLock(cast(Lock, lock), clock=lock.clock)
+
+
+def run_locked_imap_sync(account_id, provider, lock: FakeLock, on_queue=None):
+    with patch(
+        "memory.workers.tasks.email.email_sync_lock",
+        new=lambda account_id: contextlib.nullcontext(sync_lock(lock)),
+    ):
+        return run_imap_sync(account_id, provider, on_queue)
+
+
+def test_imap_sync_of_a_folder_outlasting_the_lock_ttl_finishes(
+    db_session, test_email_account
+):
+    lock = FakeLock(ttl_seconds=10)
+    provider = MockEmailProvider({"INBOX": [{"uid": uid} for uid in range(1, 7)]})
+    before = datetime.now(timezone.utc)
+
+    result = run_locked_imap_sync(
+        test_email_account.id, provider, lock, on_queue=lambda **_: lock.advance(4)
+    )
+
+    db_session.refresh(test_email_account)
+    assert (result["status"], result["new_messages"]) == ("completed", 6)
+    assert before <= test_email_account.last_sync_at
+
+
+@pytest.mark.parametrize(
+    "uids, taken_over, expected_error",
+    [
+        # Lost mid-folder
+        (range(1, 5), False, SYNC_ABORTED),
+        # Lost after the folder's last message
+        ([1], False, SYNC_ABORTED),
+        # The sync that took the lock over records its own outcome
+        (range(1, 5), True, "an older failure"),
+    ],
+)
+def test_imap_sync_losing_its_lock_stops_and_keeps_cutoff(
+    db_session, test_email_account, uids, taken_over, expected_error
+):
+    failing_since = datetime.now(timezone.utc) - timedelta(days=2)
+    test_email_account.last_sync_at = PREVIOUS_SYNC
+    test_email_account.sync_error = "an older failure"
+    test_email_account.sync_failing_since = failing_since
+    db_session.commit()
+    provider = MockEmailProvider({"INBOX": [{"uid": uid} for uid in uids]})
+    lock = FakeLock(ttl_seconds=10, taken_over=taken_over)
+
+    result = run_locked_imap_sync(
+        test_email_account.id, provider, lock, on_queue=lambda **_: lock.advance(11)
+    )
+
+    db_session.refresh(test_email_account)
+    assert (result["status"], result["new_messages"]) == ("aborted", 1)
+    assert (
+        test_email_account.sync_error,
+        test_email_account.sync_failing_since,
+        test_email_account.last_sync_at,
+    ) == (expected_error, failing_since, PREVIOUS_SYNC)
+
+
+def test_imap_sync_losing_its_lock_keeps_the_outcome_of_a_sync_that_finished_since(
+    db_session, test_email_account
+):
+    test_email_account.last_sync_at = PREVIOUS_SYNC
+    test_email_account.sync_error = "an older failure"
+    test_email_account.sync_failing_since = PREVIOUS_SYNC
+    db_session.commit()
+    provider = MockEmailProvider({"INBOX": [{"uid": uid} for uid in range(1, 5)]})
+    lock = FakeLock(ttl_seconds=10)
+    other_sync_started = []
+
+    def another_sync_takes_over_and_finishes(**_):
+        lock.advance(11)
+        other_sync_started.append(datetime.now(timezone.utc))
+        with make_session() as other:
+            account = other.query(EmailAccount).filter_by(id=test_email_account.id).one()
+            account.last_sync_at = other_sync_started[0]
+            account.record_sync(None)
+            other.commit()
+
+    result = run_locked_imap_sync(
+        test_email_account.id, provider, lock, on_queue=another_sync_takes_over_and_finishes
+    )
+
+    db_session.refresh(test_email_account)
+    assert result["status"] == "aborted"
+    assert (
+        test_email_account.sync_error,
+        test_email_account.sync_failing_since,
+        test_email_account.last_sync_at,
+    ) == (None, None, other_sync_started[0])
 
 
 def test_imap_sync_aborts_when_lock_is_lost(db_session, test_email_account):
     provider = MockEmailProvider({"INBOX": [{"uid": 1}]})
+    lock = FakeLock(ttl_seconds=10)
+    held = sync_lock(lock)
+    lock.advance(11)
 
     with (
         patch(
@@ -1253,7 +1397,7 @@ def test_imap_sync_aborts_when_lock_is_lost(db_session, test_email_account):
         patch("memory.workers.tasks.email.process_message") as task,
     ):
         stats = sync_imap_messages(
-            test_email_account, db_session, datetime(1970, 1, 1), cast(Lock, LostLock())
+            test_email_account, db_session, datetime(1970, 1, 1), held
         )
 
     assert stats["aborted"] is True

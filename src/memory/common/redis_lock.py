@@ -76,6 +76,13 @@ class Lock:
         )
         return bool(result)
 
+    def taken_over(self) -> bool:
+        """Whether another holder has acquired the lock since we lost it."""
+        owner = self.client.get(self.key)
+        if isinstance(owner, bytes):
+            owner = owner.decode()
+        return owner is not None and owner != self.token
+
     def release(self) -> bool:
         """Release the lock if we still own it. Returns whether a key was deleted."""
         result = self.client.eval(

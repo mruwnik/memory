@@ -167,38 +167,30 @@ def create_mail_message(
     return mail_message
 
 
-UID_PATTERN = re.compile(r"UID (\d+)")
 INTERNALDATE_PATTERN = re.compile(r'INTERNALDATE "([^"]+)"')
 
 
-def extract_email_uid(
+def parse_fetch_response(
     msg_data: Sequence[bytes | tuple[bytes, bytes]],
 ) -> RawEmailResponse:
     """
-    Extract the UID and raw email data from a FETCH response.
+    The raw email and its INTERNALDATE from a FETCH response.
 
     ``msg_data`` is what ``imaplib``'s ``uid("FETCH", ...)`` returns: a list whose
     literal/header bytes come back as bare ``bytes`` and whose body parts come
     back as ``(header, payload)`` tuples. RFC 3501 does not guarantee the server
-    echoes data items in request order, so the ``UID`` token may land in any of
-    the string/tuple-header parts; scan them all rather than only the first.
+    echoes data items in request order, so INTERNALDATE may land in any of the
+    string/tuple-header parts; scan them all rather than only the first.
     """
-    uid: str | None = None
     received_at: datetime | None = None
     raw_email = b""
     for part in msg_data:
         header, payload = part if isinstance(part, tuple) else (part, None)
-        text = _as_text(header)
-        if uid is None and (match := UID_PATTERN.search(text)):
-            uid = match.group(1)
-        if received_at is None and (match := INTERNALDATE_PATTERN.search(text)):
+        if received_at is None and (match := INTERNALDATE_PATTERN.search(_as_text(header))):
             received_at = parse_internaldate(match.group(1))
         if payload is not None and not raw_email:
             raw_email = payload
-
-    if uid is None:
-        logger.warning(f"Could not extract UID from FETCH response: {msg_data!r}")
-    return uid, raw_email, received_at
+    return raw_email, received_at
 
 
 def parse_internaldate(value: str) -> datetime | None:
@@ -223,7 +215,7 @@ def fetch_email(conn: imaplib.IMAP4, uid: str) -> RawEmailResponse | None:
             logger.error(f"Error fetching message {uid!r}")
             return None
 
-        return extract_email_uid(msg_data)
+        return parse_fetch_response(msg_data)
     except Exception:
         logger.exception(f"Error processing message {uid!r}")
         return None
@@ -269,13 +261,15 @@ def oversized_uids(conn: imaplib.IMAP4, uids: list[str]) -> set[str]:
     return oversized
 
 
-def fetch_emails(conn: imaplib.IMAP4, uids: list[str]) -> Iterator[RawEmailResponse | None]:
-    """Fetch each of ``uids`` in turn: None for one that couldn't be fetched or
-    is larger than MAX_EMAIL_BYTES."""
+def fetch_emails(
+    conn: imaplib.IMAP4, uids: list[str]
+) -> Iterator[tuple[str, RawEmailResponse | None]]:
+    """Fetch each of ``uids`` in turn, paired with its uid: None for one that
+    couldn't be fetched or is larger than MAX_EMAIL_BYTES."""
     oversized = oversized_uids(conn, uids)
     if oversized:
         logger.warning("Skipping %d messages over MAX_EMAIL_BYTES", len(oversized))
-    return (None if uid in oversized else fetch_email(conn, uid) for uid in uids)
+    return ((uid, None if uid in oversized else fetch_email(conn, uid)) for uid in uids)
 
 
 # The response code at the start of a tagged NO, e.g. b"[NONEXISTENT] No such mailbox"
@@ -329,12 +323,16 @@ def search_folder(conn: imaplib.IMAP4, folder: str, criteria: str) -> list[str]:
     return [uid.decode() for uid in data[0].split()]
 
 
+# (uid, raw email, received at), or None for a message that couldn't be fetched
+FolderMessage = tuple[str, str, datetime | None] | None
+
+
 def process_folder(
     conn: imaplib.IMAP4,
     folder: str,
     account: EmailAccount,
     since_date: datetime,
-    processor: Callable[[int, str, str, str, datetime | None], bool],
+    process_messages: Callable[[Iterator[FolderMessage]], dict],
 ) -> dict:
     """
     Process a single folder from an email account.
@@ -344,13 +342,13 @@ def process_folder(
         folder: Folder name to process
         account: Email account configuration
         since_date: Only fetch messages newer than this date
-        processor: Function to process each message
+        process_messages: Consumes the folder's messages, fetched one at a
+            time, and returns their stats
 
     Returns:
-        Stats dictionary for the folder. ``errors`` counts every message that
-        was not fetched or queued, plus one for a folder that couldn't be read.
-        ``unavailable`` is True when the server refused to open the folder,
-        which is not counted in ``errors``.
+        ``process_messages``' stats plus ``unavailable``, True when the server
+        refused to open the folder. A folder that couldn't be read counts as
+        one of ``errors``; an unavailable one doesn't.
     """
     try:
         uids = folder_uids_since(conn, folder, since_date)
@@ -361,32 +359,11 @@ def process_folder(
         logger.exception(f"Could not read a folder of account {account.id}")
         return {"messages_found": 0, "new_messages": 0, "errors": 1, "unavailable": False}
 
-    new_messages, errors = 0, 0
-    for fetched in fetch_emails(conn, uids):
-        if fetched is None:
-            errors += 1
-            continue
-        uid, raw_email, received_at = fetched
-        try:
-            task = processor(
-                account_id=account.id,  # type: ignore
-                message_id=uid,
-                folder=folder,
-                raw_email=raw_email.decode("utf-8", errors="replace"),
-                received_at=received_at,
-            )
-            if task:
-                new_messages += 1
-        except Exception:
-            logger.exception(f"Error queuing message {uid}")
-            errors += 1
-
-    return {
-        "messages_found": len(uids),
-        "new_messages": new_messages,
-        "errors": errors,
-        "unavailable": False,
-    }
+    messages = (
+        None if fetched is None else (uid, fetched[0].decode("utf-8", errors="replace"), fetched[1])
+        for uid, fetched in fetch_emails(conn, uids)
+    )
+    return {**process_messages(messages), "unavailable": False}
 
 
 # imaplib's own limit on one response line (imaplib._MAXLINE).
@@ -815,12 +792,14 @@ def delete_removed_emails(
     if not departed:
         return 0
 
+    message_ids = {cast(str, email.message_id) for email in departed}
+    departed_ids = [email.id for email in departed]
+    # Searching every folder can outlast Postgres' idle-in-transaction timeout
+    db_session.commit()
     # A message that left the folder was usually moved (archived, filed), not
     # deleted; only mail found nowhere outside Trash/Junk is gone.
     try:
-        located = locate_imap_messages(
-            conn, {cast(str, email.message_id) for email in departed}, folder
-        )
+        located = locate_imap_messages(conn, message_ids, folder)
     except Exception:
         logger.exception(
             "Skipping deletion for account %s: could not search its other folders",
@@ -828,6 +807,9 @@ def delete_removed_emails(
         )
         return 0
 
+    # Re-read: a row deleted while the folders were searched would make the
+    # re-point UPDATE match nothing and raise StaleDataError
+    departed = db_session.query(MailMessage).filter(MailMessage.id.in_(departed_ids)).all()
     gone = []
     for email in departed:
         if location := located.get(cast(str, email.message_id)):
