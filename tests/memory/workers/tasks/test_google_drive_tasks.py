@@ -582,6 +582,22 @@ def test_sync_google_doc_skips_a_file_without_text(mock_process, drive_client, d
     mock_process.assert_not_called()
 
 
+def test_sync_google_doc_of_a_copy_of_a_stored_file_completes(
+    db_session, drive_client, drive_folder, sample_file_data
+):
+    original = _create_google_doc(drive_folder, GoogleFileData(**{**sample_file_data, "file_id": "original"}))
+    db_session.add(original)
+    db_session.commit()
+    drive_client.fetch_file.return_value = sample_file_data
+
+    result = sync_listed_doc(drive_folder)
+
+    assert (result["status"], result["googledoc_id"]) == ("already_exists", original.id)
+    db_session.expire_all()
+    assert doc_sync_job(db_session).status == JobStatus.COMPLETE.value
+    assert db_session.query(GoogleDoc.google_file_id).all() == [("original",)]
+
+
 @pytest.mark.xfail(
     strict=True,
     reason="S-W8: Drive docs are one row per Google file across all users "

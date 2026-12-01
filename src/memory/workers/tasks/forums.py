@@ -132,8 +132,10 @@ def upsert_comment(
         process_content_item(existing, session)
         return "edited"
 
+    # post_id, not post=: a comment the flush drops as already stored would stay
+    # in post.forum_comments, where every flush warns about it.
     comment_item = ForumComment(
-        post=post,
+        post_id=post.id,
         comment_id=comment["comment_id"],
         parent_comment_id=comment["parent_comment_id"],
         url=comment["url"],
@@ -150,7 +152,8 @@ def upsert_comment(
         tags=[*post.tags, COMMENT_TAG],
     )
     try:
-        process_content_item(comment_item, session)
+        if process_content_item(comment_item, session)["status"] == "already_exists":
+            return "skipped"
     except IntegrityError:
         # A manual and a scheduled sync can store the same comment at once; theirs stands.
         session.rollback()

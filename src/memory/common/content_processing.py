@@ -408,6 +408,9 @@ def process_content_item(
     3. Push embeddings to Qdrant vector store
     4. Commit transaction and return result
 
+    A new item whose sha256 is already stored is dropped by the flush; the
+    result is then "already_exists" for the stored item, and nothing is committed.
+
     Args:
         item: SourceItem to process
         session: Database session for persistence
@@ -426,6 +429,10 @@ def process_content_item(
     status = "failed"
     session.add(item)
     session.flush()
+    if item not in session:
+        # handle_duplicate_sha256 expunged it.
+        stored = session.query(SourceItem).filter(SourceItem.sha256 == item.sha256).first()
+        return create_task_result(stored or item, "already_exists")
     item.apply_inherited_access_control()
     if changes != []:
         session.add(item_event(session, item, changes, backfill, actors))

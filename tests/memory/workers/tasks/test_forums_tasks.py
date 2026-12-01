@@ -2,11 +2,10 @@ import pytest
 from datetime import datetime, timedelta, timezone
 from unittest.mock import Mock, patch
 
-from sqlalchemy.exc import IntegrityError
-
+from memory.common.db.connection import make_session
 from memory.common.db.models import ForumComment, ForumPost, ForumSyncConfig
 from memory.workers.tasks import forums
-from memory.parsers.lesswrong import LessWrongPost
+from memory.parsers.lesswrong import LessWrongComment, LessWrongPost
 from memory.common.content_processing import create_content_hash
 
 
@@ -745,7 +744,7 @@ def listed(guid, comments, published_days_ago=1):
     )
 
 
-def lw_comment(comment_id, content="A thoughtful reply to the post.", karma=7, parent=None):
+def lw_comment(comment_id, content="A thoughtful reply to the post.", karma=7, parent=None) -> LessWrongComment:
     return {
         "comment_id": comment_id,
         "parent_comment_id": parent,
@@ -884,16 +883,27 @@ def test_sync_lesswrong_comments_drops_comments_gone_from_lw(
     assert sorted(c.comment_id for c in db_session.query(ForumComment)) == kept
 
 
-def test_a_comment_stored_concurrently_is_skipped(db_session, qdrant, frozen_now, lw_comments_api):
+@pytest.mark.transactional_db  # the losing sync's rollback mustn't undo the winner's commit
+@pytest.mark.filterwarnings("error::sqlalchemy.exc.SAWarning")
+@pytest.mark.parametrize(
+    "their_content",
+    [
+        "A thoughtful reply to the post.",  # same text: the stored copy's sha256 matches
+        "The reply before its author edited it.",  # same comment id only
+    ],
+)
+def test_a_comment_stored_concurrently_is_skipped(db_session, qdrant, frozen_now, lw_comments_api, their_content):
     """A manual and a scheduled sync may both fetch a post; the second insert loses the race."""
     post = make_post(db_session, "p1", comments=2)
     lw_comments_api.comments.return_value = ([lw_comment("c1"), lw_comment("c2")], ALL_LIVE)
     process = forums.process_content_item
-    race = IntegrityError("INSERT", {}, Exception("duplicate key"))
+    raced = []
 
     def lose_first_race(item, session):
-        if item.comment_id == "c1":
-            raise race
+        if item.comment_id == "c1" and not raced:
+            raced.append(item)
+            with make_session() as other:
+                forums.upsert_comment(other, other.get_one(ForumPost, post.id), lw_comment("c1", their_content), None)
         return process(item, session)
 
     with patch("memory.workers.tasks.forums.process_content_item", side_effect=lose_first_race):
@@ -901,7 +911,10 @@ def test_a_comment_stored_concurrently_is_skipped(db_session, qdrant, frozen_now
 
     assert result == {"post_id": post.id, "new": 1, "edited": 0, "unchanged": 0, "skipped": 1, "deleted": 0}
     db_session.expire_all()
-    assert [c.comment_id for c in db_session.query(ForumComment)] == ["c2"]
+    assert sorted((c.comment_id, c.content) for c in db_session.query(ForumComment)) == [
+        ("c1", their_content),
+        ("c2", "A thoughtful reply to the post."),
+    ]
     assert db_session.get(ForumPost, post.id).synced_comment_count == 2
 
 

@@ -22,6 +22,24 @@ a new, empty `## Unreleased` above it.
 
 ## Unreleased
 
+### Changes
+- Items whose content is already stored are skipped instead of failing the Google Drive or LessWrong comment sync with a database error, which also stops failed Drive files being re-downloaded on every sync.
+
+### Required env vars
+None
+
+### Manual steps
+None
+
+### Other changes for operators
+None
+
+### Migrations
+None
+
+### Post-deploy commands
+None
+
 ## v0.5.11 (2026-12-01)
 
 ### Changes

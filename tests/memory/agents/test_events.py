@@ -24,13 +24,15 @@ from tests.conftest import item_events, raw_events, route_item, unique_sha256
 
 def new_post(**fields):
     return BlogPost(
-        sha256=unique_sha256("post"),
-        modality="blog",
-        title="Post",
-        content="about agents",
-        tags=["ai"],
-        embed_status="RAW",
-        **fields,
+        **{
+            "sha256": unique_sha256("post"),
+            "modality": "blog",
+            "title": "Post",
+            "content": "about agents",
+            "tags": ["ai"],
+            "embed_status": "RAW",
+            **fields,
+        }
     )
 
 
@@ -95,6 +97,16 @@ def test_reprocessing_a_stored_item_writes_a_changed_event(db_session, events_at
     process_content_item(post, db_session, changes=["state"])
 
     assert item_events(db_session) == [(post.id, "changed", ["state"])]
+
+
+def test_an_item_whose_content_is_already_stored_is_not_stored_again(db_session, events_at_embed):
+    stored = stored_post(db_session)
+
+    result = process_content_item(new_post(sha256=stored.sha256), db_session)
+
+    assert (result["status"], result["blogpost_id"]) == ("already_exists", stored.id)
+    assert events_at_embed == []
+    assert item_events(db_session) == []
 
 
 def test_an_unchanged_item_writes_no_event(db_session, events_at_embed):
