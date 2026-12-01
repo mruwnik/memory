@@ -22,6 +22,8 @@ a new, empty `## Unreleased` above it.
 
 ## Unreleased
 
+## v0.5.11 (2026-12-01)
+
 ### Changes
 - Google Drive sources can sync "Shared with me" (previously failed with a 404); shared files reachable twice are synced once.
 - Email syncs of large folders finish: the sync lock is renewed between messages, not only between folders, once a third of its 15-minute TTL has passed. A sync that still loses its lock says so in the account's sync error, unless another sync has taken the lock over.
