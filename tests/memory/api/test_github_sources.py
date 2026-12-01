@@ -441,6 +441,46 @@ def test_available_projects_github_refuses_say_what_to_grant(client, db_session,
     assert (response.status_code, response.json()["detail"]) == (502, "grant it organization Projects (read)")
 
 
+@pytest.mark.parametrize(
+    "method, path, request_args, call, result, status",
+    [
+        ("get", "{id}/available-repos", {"params": {"refresh": True}}, "list_repos", [], 200),
+        ("get", "{id}/available-projects", {"params": {"owner": "acme"}}, "list_projects", [], 200),
+        ("post", "{id}/validate", {}, "get_authenticated_identity", ("octocat", 583231), 200),
+        (
+            "post", "{id}/repos", {"json": {"owner": "octocat", "name": "Hello-World"}}, "get_repo",
+            {"id": 12345, "owner": {"login": "octocat"}, "name": "Hello-World"}, 200,
+        ),
+        ("post", "{id}/projects", {"json": {"owner": "acme", "project_number": 1}}, "fetch_project", None, 404),
+        (
+            "post", "", {"json": {"name": "New", "auth_type": "pat", "access_token": "t"}},
+            "get_authenticated_identity", ("octocat", 583231), 200,
+        ),
+        ("patch", "{id}", {"json": {"access_token": "t2"}}, "get_authenticated_identity", ("octocat", 583231), 200),
+    ],
+)
+def test_github_calls_hold_no_transaction(
+    client, db_session, user, method, path, request_args, call, result, status
+):
+    # Postgres kills a connection left idle in a transaction for a minute, and GitHub can take longer.
+    account = make_account(db_session, user)
+    db_session.expire_on_commit = False  # as the api's sessions
+    opened = []
+
+    def github_call(*args, **kwargs):
+        opened.append(db_session.in_transaction())
+        return result
+
+    github = Mock()
+    getattr(github, call).side_effect = github_call
+    with patch("memory.api.github_sources.GithubClient", return_value=github):
+        response = getattr(client, method)(
+            f"/github/accounts/{path.format(id=account.id)}".rstrip("/"), **request_args
+        )
+
+    assert (response.status_code, opened) == (status, [False])
+
+
 # ====== POST /github/accounts/{account_id}/validate tests ======
 
 

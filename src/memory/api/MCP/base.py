@@ -238,11 +238,12 @@ async def handle_login(request: Request):
                 check_rate_limit_spec(failures_key, settings.API_RATE_LIMIT_AUTH)
             return login_form(request, oauth_params, "Invalid email or password")
         remember(known_key, settings.LOGIN_KNOWN_ADDRESS_DAYS * 86400)
+        user_id = user.id
 
-        redirect_url = await oauth_provider.complete_authorization(oauth_params, user)
-        if redirect_url.startswith("http://anysphere.cursor-retrieval"):
-            redirect_url = redirect_url.replace("http://", "cursor://")
-        return RedirectResponse(url=redirect_url, status_code=302)
+    redirect_url = await oauth_provider.complete_authorization(oauth_params, user_id)
+    if redirect_url.startswith("http://anysphere.cursor-retrieval"):
+        redirect_url = redirect_url.replace("http://", "cursor://")
+    return RedirectResponse(url=redirect_url, status_code=302)
 
 
 @mcp.custom_route("/health", methods=["GET"])

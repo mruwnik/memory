@@ -213,12 +213,16 @@ _cache_lock = threading.Lock()
 _cache: tuple[float, dict[str, Any]] | None = None
 
 
-def cached_stored_values() -> dict[str, Any]:
+def cached_stored_values(db: Session | None = None) -> dict[str, Any]:
+    """The stored values; a cache miss reads them through ``db`` when given, else its own session."""
     global _cache
     with _cache_lock:
         if _cache is not None and time.monotonic() - _cache[0] < CACHE_TTL_SECONDS:
             return _cache[1]
-    values = read_stored_values()
+    if db is not None and db.in_transaction():
+        # It may hold writes it hasn't committed, which other sessions mustn't be served.
+        return stored_values_in(db)
+    values = stored_values_in(db) if db is not None else read_stored_values()
     with _cache_lock:
         _cache = (time.monotonic(), values)
     return values
@@ -240,9 +244,12 @@ def resolve(setting: Setting, stored: Callable[[], dict[str, Any]]) -> tuple[Any
     return setting.default, "default"
 
 
-def value(setting: Setting) -> Any:
-    """A live setting's current value (up to CACHE_TTL_SECONDS behind another process's save)."""
-    return resolve(setting, cached_stored_values)[0]
+def value(setting: Setting, db: Session | None = None) -> Any:
+    """A live setting's current value (up to CACHE_TTL_SECONDS behind another process's save).
+
+    A caller holding a session passes it, so a cache miss doesn't take a second pooled connection.
+    """
+    return resolve(setting, lambda: cached_stored_values(db))[0]
 
 
 _boot_values: dict[str, Any] | None = None

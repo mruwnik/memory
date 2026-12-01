@@ -8,7 +8,7 @@ import mcp.types as mt
 from fastmcp.exceptions import ToolError
 from fastmcp.tools.tool import Tool
 
-from memory.api.MCP import visibility
+from memory.api.MCP import visibility, visibility_middleware
 from memory.api.MCP.visibility import (
     has_items,
     require_scopes,
@@ -18,6 +18,7 @@ from memory.api.MCP.visibility import (
     tool_key,
 )
 from memory.api.MCP.visibility_middleware import VisibilityMiddleware
+from tests.conftest import on_event_loop
 
 
 @pytest.fixture(autouse=True)
@@ -487,3 +488,25 @@ async def test_on_call_tool_denials_are_indistinguishable(registered, called):
 
     assert str(exc.value) == f"Access denied: {called}"
     call_next.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("hook", ["on_list_tools", "on_call_tool"])
+async def test_hidden_servers_are_read_off_the_event_loop(db_session, make_tool, monkeypatch, hook):
+    # A settings cache miss queries the DB, and a pool checkout on the event loop
+    # blocks it while the pool is exhausted.
+    register_visibility("public_tool", allow)
+    reads = []
+
+    def disabled_servers():
+        reads.append(on_event_loop())
+        return frozenset()
+
+    monkeypatch.setattr(visibility_middleware, "effective_disabled_servers", disabled_servers)
+    middleware = VisibilityMiddleware(get_user_info=lambda: {"scopes": []})
+    context = MagicMock()
+    context.message.name = "public_tool"
+
+    await getattr(middleware, hook)(context, AsyncMock(return_value=[make_tool("public_tool")]))
+
+    assert reads == [False]

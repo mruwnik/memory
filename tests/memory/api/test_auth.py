@@ -16,6 +16,7 @@ from memory.common import settings
 from memory.common.modules import MODULES
 from memory.common.db.models import APIKey, HumanUser, Person, User, UserSession
 from memory.common.scopes import SCOPE_AGENTS
+from tests.conftest import tracking_sessions
 
 
 # --- AuthenticationMiddleware whitelist matching ----------------------------
@@ -794,3 +795,21 @@ def test_me_shows_the_credentials_scopes(db_session, monkeypatch, credential, ke
     response = TestClient(app).get("/auth/me", headers={"Authorization": f"Bearer {token}"})
 
     assert sorted(response.json()["scopes"]) == expected
+
+
+def test_me_queries_off_the_event_loop_one_session_at_a_time(db_session, monkeypatch, set_modules):
+    # With the pool exhausted, a checkout on the event loop blocks it, so no finished
+    # request can hand its connection back.
+    monkeypatch.setattr(settings, "DISABLE_AUTH", False)
+    monkeypatch.setattr(settings, "VOYAGE_API_KEY", "")  # admins then read the stored settings
+    set_modules([])  # as the api, which booted them
+    token = make_token(db_session, ["*"], None, "session")
+    app = FastAPI()
+    app.include_router(auth.router)
+    app.add_middleware(auth.AuthenticationMiddleware)
+
+    with tracking_sessions() as sessions:
+        response = TestClient(app).get("/auth/me", headers={"Authorization": f"Bearer {token}"})
+
+    assert response.json()["setup_warnings"] == ["voyage_api_key"]
+    assert set(sessions.begins) == {(False, 1)}

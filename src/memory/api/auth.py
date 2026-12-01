@@ -9,6 +9,8 @@ import bcrypt
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from sqlalchemy import update
 from sqlalchemy.exc import IntegrityError
+from sqlalchemy.orm import Session
+from starlette.concurrency import run_in_threadpool
 from starlette.middleware.base import BaseHTTPMiddleware
 
 from memory.common import instance_settings, settings
@@ -804,15 +806,15 @@ def logout(request: Request, db: DBSession = Depends(get_session)):
     return {"message": "Logged out successfully"}
 
 
-def setup_warnings(user: User) -> list[str]:
+def setup_warnings(user: User, db: Session) -> list[str]:
     """Settings an admin still has to set for the instance to work fully."""
     if not has_admin_scope(user):
         return []
-    return [] if instance_settings.value(VOYAGE_API_KEY) else [VOYAGE_API_KEY.key]
+    return [] if instance_settings.value(VOYAGE_API_KEY, db) else [VOYAGE_API_KEY.key]
 
 
 @router.get("/me")
-def get_me(user: User = Depends(get_current_user)):
+def get_me(user: User = Depends(get_current_user), db: Session = Depends(get_session)):
     """Get current user info, with their own Person and the modules this instance runs."""
     person = user.person
     return user.serialize() | {
@@ -820,7 +822,7 @@ def get_me(user: User = Depends(get_current_user)):
         # The credential's scopes; serialize() reads the account row's.
         "scopes": user.scopes or [],
         "modules": sorted(enabled_modules()),
-        "setup_warnings": setup_warnings(user),
+        "setup_warnings": setup_warnings(user, db),
     }
 
 
@@ -857,23 +859,28 @@ class AuthenticationMiddleware(BaseHTTPMiddleware):
                 headers={"WWW-Authenticate": "Bearer"},
             )
 
-        # Validate session and get user
-        with make_session() as session:
-            user, api_key = authenticate_request(request, session)
-            if not user:
-                return Response(
-                    content="Invalid or expired session",
-                    status_code=401,
-                    headers={"WWW-Authenticate": "Bearer"},
-                )
-
-            # Store auth info in request state so endpoints don't re-authenticate
-            request.state.authenticated_user_id = user.id
-            # Both None for session tokens
-            request.state.authenticated_key_type = api_key and api_key.key_type
-            request.state.authenticated_api_key_id = api_key and api_key.id
-
-            # Log user ID instead of email for privacy
-            logger.debug(f"Authenticated request from user_id={user.id} to {path}")
+        # A pool checkout on the event loop blocks it until a connection is free, and
+        # with the pool exhausted no finished request could then give its own back.
+        if not await run_in_threadpool(authenticate_into_state, request):
+            return Response(
+                content="Invalid or expired session",
+                status_code=401,
+                headers={"WWW-Authenticate": "Bearer"},
+            )
 
         return await call_next(request)
+
+
+def authenticate_into_state(request: Request) -> bool:
+    """Authenticate the request, storing who in request.state so endpoints don't re-authenticate."""
+    with make_session() as session:
+        user, api_key = authenticate_request(request, session)
+        if not user:
+            return False
+        request.state.authenticated_user_id = user.id
+        # Both None for session tokens
+        request.state.authenticated_key_type = api_key and api_key.key_type
+        request.state.authenticated_api_key_id = api_key and api_key.id
+        # Log user ID instead of email for privacy
+        logger.debug(f"Authenticated request from user_id={user.id} to {request.url.path}")
+    return True

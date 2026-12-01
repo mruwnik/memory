@@ -189,9 +189,9 @@ def test_admins_are_warned_until_a_voyage_key_is_set(client, ui_voyage_key):
     assert client.get("/auth/me").json()["setup_warnings"] == []
 
 
-def test_non_admins_get_no_setup_warnings(regular_user, monkeypatch):
+def test_non_admins_get_no_setup_warnings(db_session, regular_user, monkeypatch):
     monkeypatch.setattr(settings, "VOYAGE_API_KEY", "")
-    assert setup_warnings(regular_user) == []
+    assert setup_warnings(regular_user, db_session) == []
 
 
 def test_a_row_that_cant_be_read_is_shown_as_unset_with_why(client, db_session, monkeypatch):

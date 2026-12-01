@@ -35,6 +35,7 @@ from memory.common.db.models.users import (
     UserSession,
     hash_token,
 )
+from tests.conftest import on_event_loop
 
 
 def create_test_user(db_session, email="test@example.com", name="Test User", scopes=None):
@@ -502,20 +503,23 @@ async def test_verify_and_load_share_lookup_principal(monkeypatch):
     bypasses the shared helper. Patching the helper to always return None
     and asserting both methods comply is the structural test that the
     extraction in audit-2bb3e9c6 is honored.
+
+    The lookup runs off the event loop: every MCP request makes it, and a pool
+    checkout there blocks the loop while the pool is exhausted.
     """
     from memory.api.MCP import oauth_provider as op
 
-    calls: list[str] = []
+    calls: list[tuple[str, bool]] = []
 
     def fake_lookup(token, session):
-        calls.append(token)
+        calls.append((token, on_event_loop()))
         return None
 
     monkeypatch.setattr(op, "lookup_principal", fake_lookup)
     provider = SimpleOAuthProvider()
     assert await provider.verify_token("token-A") is None
     assert await provider.load_access_token("token-B") is None
-    assert calls == ["token-A", "token-B"]
+    assert calls == [("token-A", False), ("token-B", False)]
 
 
 @pytest.mark.asyncio

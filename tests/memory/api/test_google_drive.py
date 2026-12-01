@@ -324,7 +324,7 @@ def google_exchange(monkeypatch):
         "name": "Drive Owner",
     }
     with patch("google_auth_oauthlib.flow.Flow") as flow_class, patch(
-        "googleapiclient.discovery.build", return_value=service
+        "memory.api.google_drive.build", return_value=service
     ):
         flow_class.from_client_config.return_value = flow
         yield flow.fetch_token
@@ -597,6 +597,30 @@ def test_list_accounts_reports_folder_sync_failure(client, db_session, user):
     )
 
 
+@pytest.mark.parametrize("folder_id", ["root", "folder-1"])
+def test_browsing_drive_holds_no_transaction(client, db_session, user, folder_id):
+    # Postgres kills a connection left idle in a transaction for a minute, and Drive can take longer.
+    account = GoogleAccount(user_id=user.id, name="Drive", email="drive@example.com", active=True)
+    db_session.add(account)
+    db_session.commit()
+    opened = []
+
+    def drive_call():
+        opened.append(db_session.in_transaction())
+        return {"files": []}
+
+    service = Mock()
+    service.files().get().execute.side_effect = drive_call
+    service.files().list().execute.side_effect = drive_call
+    with patch.object(google_drive, "build", return_value=service):
+        response = client.get(
+            f"/google-drive/accounts/{account.id}/browse", params={"folder_id": folder_id}
+        )
+
+    assert response.status_code == 200
+    assert set(opened) == {False}
+
+
 @pytest.mark.parametrize(
     "body, keeps_project",
     [
@@ -649,7 +673,7 @@ def test_google_callback_records_whether_google_verified_the_email(
     service.userinfo().get().execute.return_value = {"email": "drive@example.com", "name": "D", **userinfo}
     state = GoogleOAuthState.create(regular_user.id)
 
-    with patch("googleapiclient.discovery.build", return_value=service):
+    with patch.object(google_drive, "build", return_value=service):
         run_callback("test-session-token", state)
 
     [account] = accounts_for(db_session, "drive@example.com")

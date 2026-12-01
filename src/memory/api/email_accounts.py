@@ -433,6 +433,7 @@ def gmail_folders(
     account = get_user_account(db, GoogleAccount, google_account_id, user)
     try:
         credentials = refresh_credentials(account, db)
+        db.commit()  # no transaction across the Gmail call
         service = build("gmail", "v1", credentials=credentials)
         labels = service.users().labels().list(userId="me").execute().get("labels", [])
     except Exception as exc:

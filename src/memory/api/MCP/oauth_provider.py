@@ -1,8 +1,11 @@
+import asyncio
 import functools
 import logging
 import secrets
+from collections.abc import Callable
 from datetime import datetime, timedelta, timezone
-from typing import Any, Optional, cast
+from types import CoroutineType
+from typing import Any, Optional, ParamSpec, TypeVar, cast
 from urllib.parse import parse_qs, urlencode, urlparse, urlunparse
 
 from fastmcp.server.auth import OAuthProvider
@@ -28,7 +31,6 @@ from memory.common.db.models.users import (
     OAuthClientInformation,
     OAuthRefreshToken,
     OAuthState,
-    User,
     UserSession,
 )
 from memory.common.db.models.users import (
@@ -54,6 +56,9 @@ from memory.common.scopes import (
 )
 
 logger = logging.getLogger(__name__)
+
+P = ParamSpec("P")
+R = TypeVar("R")
 
 
 def token_id(token: str) -> str:
@@ -125,6 +130,19 @@ def raises_token_error(fn):
             return await fn(*args, **kwargs)
         except GrantError as e:
             raise TokenError(e.error, e.description) from None
+
+    return wrapper
+
+
+# Quoted: types.CoroutineType isn't subscriptable at runtime, and the base class's async
+# methods return it, not typing.Coroutine.
+def off_event_loop(fn: Callable[P, R]) -> "Callable[P, CoroutineType[Any, Any, R]]":
+    """Run the sync ``fn`` in a worker thread. Its pool checkout would otherwise block the
+    event loop while the pool is exhausted, and with it every request that could free one."""
+
+    @functools.wraps(fn)
+    async def wrapper(*args: P.args, **kwargs: P.kwargs) -> R:
+        return await asyncio.to_thread(fn, *args, **kwargs)
 
     return wrapper
 
@@ -350,7 +368,8 @@ class SimpleOAuthProvider(OAuthProvider):
             required_scopes=[MCP_GATE_SCOPE],
         )
 
-    async def verify_token(self, token: str) -> FastMCPAccessToken | None:
+    @off_event_loop
+    def verify_token(self, token: str) -> FastMCPAccessToken | None:
         """Verify an access token and return token info if valid.
 
         Two distinct scope concepts coexist in this system; do NOT conflate them:
@@ -428,13 +447,15 @@ class SimpleOAuthProvider(OAuthProvider):
                 scopes=scopes,
             )
 
-    async def get_client(self, client_id: str) -> OAuthClientInformationFull | None:
+    @off_event_loop
+    def get_client(self, client_id: str) -> OAuthClientInformationFull | None:
         """Get OAuth client information."""
         with make_session() as session:
             client = session.get(OAuthClientInformation, client_id)
             return client and OAuthClientInformationFull(**client.serialize())
 
-    async def register_client(self, client_info: OAuthClientInformationFull):
+    @off_event_loop
+    def register_client(self, client_info: OAuthClientInformationFull):
         """Register a new OAuth client.
 
         Validates that every redirect_uri's *origin* (scheme + host + port)
@@ -537,7 +558,8 @@ class SimpleOAuthProvider(OAuthProvider):
             session.add(client)
             session.commit()
 
-    async def authorize(
+    @off_event_loop
+    def authorize(
         self, client: OAuthClientInformationFull, params: AuthorizationParams
     ) -> str:
         """Redirect to login page for user authentication."""
@@ -626,7 +648,8 @@ class SimpleOAuthProvider(OAuthProvider):
                 }
             )
 
-    async def complete_authorization(self, oauth_params: dict, user: User) -> str:
+    @off_event_loop
+    def complete_authorization(self, oauth_params: dict, user_id: int) -> str:
         """Complete authorization after successful login."""
         logger.info(f"Completing authorization with params: {oauth_params}")
         if not (state := oauth_params.get("state")):
@@ -652,7 +675,7 @@ class SimpleOAuthProvider(OAuthProvider):
 
             oauth_state.code = f"code_{secrets.token_hex(16)}"  # type: ignore
             oauth_state.stale = False  # type: ignore
-            oauth_state.user_id = user.id
+            oauth_state.user_id = user_id
 
             session.add(oauth_state)
             session.commit()
@@ -667,7 +690,8 @@ class SimpleOAuthProvider(OAuthProvider):
             }
             return urlunparse(parsed_uri._replace(query=urlencode(query_params)))
 
-    async def load_authorization_code(
+    @off_event_loop
+    def load_authorization_code(
         self, client: OAuthClientInformationFull, authorization_code: str
     ) -> Optional[AuthorizationCode]:
         """Load an authorization code."""
@@ -711,7 +735,8 @@ class SimpleOAuthProvider(OAuthProvider):
             return AuthorizationCode(**auth_code.serialize(code=True))
 
     @raises_token_error
-    async def exchange_authorization_code(
+    @off_event_loop
+    def exchange_authorization_code(
         self, client: OAuthClientInformationFull, authorization_code: AuthorizationCode
     ) -> OAuthToken:
         """Exchange authorization code for tokens."""
@@ -822,7 +847,8 @@ class SimpleOAuthProvider(OAuthProvider):
 
             return token
 
-    async def load_access_token(self, token: str) -> Optional[FastMCPAccessToken]:
+    @off_event_loop
+    def load_access_token(self, token: str) -> Optional[FastMCPAccessToken]:
         """Load and validate an access token (or bot API key).
 
         Companion to :meth:`verify_token`; both share lookup + expiry +
@@ -867,7 +893,8 @@ class SimpleOAuthProvider(OAuthProvider):
                 expires_at=2147483647,  # Far future (2038)
             )
 
-    async def load_refresh_token(
+    @off_event_loop
+    def load_refresh_token(
         self, client: OAuthClientInformationFull, refresh_token: str
     ) -> Optional[RefreshToken]:
         """Load and validate a refresh token."""
@@ -905,7 +932,8 @@ class SimpleOAuthProvider(OAuthProvider):
             )
 
     @raises_token_error
-    async def exchange_refresh_token(
+    @off_event_loop
+    def exchange_refresh_token(
         self,
         client: OAuthClientInformationFull,
         refresh_token: RefreshToken,

@@ -12,6 +12,7 @@ os.environ["OAUTHLIB_RELAX_TOKEN_SCOPE"] = "1"
 
 from fastapi import APIRouter, Depends, HTTPException, Request, UploadFile
 from fastapi.responses import HTMLResponse
+from googleapiclient.discovery import build
 from pydantic import BaseModel, Field
 
 from memory.common import settings
@@ -440,7 +441,6 @@ def connected_page(user_id: int) -> HTMLResponse:
 def exchange_google_code(session: DBSession, code: str):
     """Trade the authorization code for credentials and the Google profile."""
     from google_auth_oauthlib.flow import Flow
-    from googleapiclient.discovery import build
 
     oauth_config = get_oauth_config(session)
     redirect_uri = (
@@ -591,17 +591,13 @@ def browse_folder(
     - "root": User's My Drive root
     - "shared": Files shared with the user (Shared with me)
     """
-    from googleapiclient.discovery import build
-
     account = get_user_account(db, GoogleAccount, account_id, user)
 
     if not account.active:
         raise HTTPException(status_code=400, detail="Account is not active")
 
-    # Refresh credentials if needed
     credentials = refresh_credentials(account, db)
-
-    # Build the Drive service
+    db.commit()  # no transaction across the Drive calls
     service = build("drive", "v3", credentials=credentials)
 
     # Handle special folder IDs

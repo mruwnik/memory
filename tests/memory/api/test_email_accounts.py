@@ -1097,6 +1097,25 @@ def test_gmail_folders_list_and_failure(client, user, db_session):
         assert "private detail" not in response.text
 
 
+def test_gmail_folders_hold_no_transaction_while_asking_gmail(client, user, db_session):
+    # Postgres kills a connection left idle in a transaction for a minute.
+    account = GoogleAccount(user_id=user.id, name="Google", email="test@example.com",
+                            access_token="token", refresh_token="refresh", scopes=["mail"])
+    db_session.add(account)
+    db_session.commit()
+    opened = []
+
+    def list_labels():
+        opened.append(db_session.in_transaction())
+        return {"labels": []}
+
+    with patch.object(email_accounts, "build") as build:
+        build.return_value.users().labels().list().execute.side_effect = list_labels
+        response = client.get(f"/email-accounts/gmail/{account.id}/folders")
+
+    assert (response.status_code, opened) == (200, [False])
+
+
 def test_gmail_folders_missing_account(client):
     with patch.object(email_accounts, "build") as build:
         response = client.get("/email-accounts/gmail/9999999/folders")

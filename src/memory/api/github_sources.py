@@ -317,7 +317,6 @@ def create_account(
     # held open for its duration. The account row itself is intentionally
     # decoupled from GitHub uptime (see issue #84 design notes).
     db.commit()
-    db.refresh(account)
     # Resolve identity from the credentials themselves — never trust the
     # client-supplied ``name`` as a GitHub identity (see issue #84).
     verify_account_identity(account)
@@ -376,14 +375,13 @@ def update_account(
     # UPDATE lock) is not held open across the GitHub network call that
     # identity verification performs. See create_account for rationale.
     db.commit()
-    db.refresh(account)
 
     if credentials_changed:
         verify_account_identity(account)
         db.flush()
         link_proven_person(db, account.user)
         db.commit()
-        db.refresh(account)
+    db.refresh(account)
 
     return account_to_response(account, db, user)
 
@@ -464,6 +462,7 @@ def validate_account(
     was skipped because GitHub was unreachable at create/update time.
     """
     account = get_user_account(db, GithubAccount, account_id, user)
+    db.commit()
 
     try:
         client = GithubClient(account_credentials(account))
@@ -554,6 +553,7 @@ def list_available_repos(
         refresh: Force refresh from GitHub API, bypassing cache (default: False).
     """
     account = get_user_account(db, GithubAccount, account_id, user)
+    db.commit()
 
     # Treat 0 as "no limit" for API convenience
     max_repos = limit if limit else None
@@ -598,6 +598,7 @@ def list_available_projects(
         include_closed: Whether to include closed projects.
     """
     account = get_user_account(db, GithubAccount, account_id, user)
+    db.commit()
 
     try:
         client = GithubClient(account_credentials(account))
@@ -635,6 +636,7 @@ def add_repo(
 ) -> GithubRepoResponse:
     """Add a repo to track for a GitHub account."""
     account = get_user_account(db, GithubAccount, account_id, user)
+    db.commit()
 
     # Fetch repo from GitHub to validate and get canonical info
     try:
@@ -893,6 +895,7 @@ def add_project(
     )
     if existing:
         raise HTTPException(status_code=400, detail="Project already tracked")
+    db.commit()
 
     # Fetch project from GitHub
     try:

@@ -123,6 +123,18 @@ def test_a_saved_value_is_live_once_the_cache_is_invalidated(db_session, admin_u
     assert instance_settings.value(ENABLE_RERANKING) is False
 
 
+def test_a_read_through_a_session_with_uncommitted_writes_is_not_cached(
+    db_session, admin_user, monkeypatch
+):
+    monkeypatch.setattr(settings, "ENABLE_RERANKING", None)
+    save(db_session, ENABLE_RERANKING, False, admin_user.id)
+    assert instance_settings.value(ENABLE_RERANKING, db_session) is False
+
+    db_session.rollback()
+
+    assert instance_settings.value(ENABLE_RERANKING) is True
+
+
 def test_the_beat_schedule_has_only_fixed_intervals():
     """Beat orders its heap by due times computed once, so an interval that changes under it starves every other entry."""
     schedules = [entry["schedule"] for entry in build_beat_schedule().values()]

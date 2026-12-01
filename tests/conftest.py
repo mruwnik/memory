@@ -1,3 +1,4 @@
+import asyncio
 import hashlib
 import json
 import os
@@ -7,6 +8,7 @@ import sys
 import threading
 import uuid
 from contextlib import contextmanager
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -18,7 +20,7 @@ import qdrant_client.models as qdrant_models
 import voyageai
 from sqlalchemy import create_engine, event, make_url, text
 from sqlalchemy.exc import OperationalError
-from sqlalchemy.orm import sessionmaker, undefer
+from sqlalchemy.orm import Session, sessionmaker, undefer
 from sqlalchemy.pool import NullPool
 from testcontainers.community.qdrant import QdrantContainer
 
@@ -609,6 +611,44 @@ def mcp_servers():
         "teams": teams,
         "discord": discord,
     }
+
+
+def on_event_loop() -> bool:
+    """Whether the caller runs on an event loop, where blocking DB work stalls every request."""
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        return False
+    return True
+
+
+@dataclass
+class SessionTracker:
+    open: set[Session] = field(default_factory=set)
+    # (on the event loop, sessions then in a transaction) for each transaction begun
+    begins: list[tuple[bool, int]] = field(default_factory=list)
+
+
+@contextmanager
+def tracking_sessions():
+    """Track which sessions are in a transaction while the block runs."""
+    tracker = SessionTracker()
+
+    def began(session, transaction, connection):
+        tracker.open.add(session)
+        tracker.begins.append((on_event_loop(), len(tracker.open)))
+
+    def ended(session, transaction):
+        if transaction.parent is None:
+            tracker.open.discard(session)
+
+    event.listen(Session, "after_begin", began)
+    event.listen(Session, "after_transaction_end", ended)
+    try:
+        yield tracker
+    finally:
+        event.remove(Session, "after_begin", began)
+        event.remove(Session, "after_transaction_end", ended)
 
 
 @contextmanager

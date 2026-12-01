@@ -13,6 +13,7 @@ A user can access a tool if:
 - The tool's visibility checker returns True for the user.
 """
 
+import asyncio
 import logging
 from collections.abc import Callable, Sequence
 
@@ -91,7 +92,7 @@ class VisibilityMiddleware(Middleware):
         """Filter tool list to only show tools the user can access."""
         tools = await call_next(context)
         user_info = self.get_user_info()
-        disabled = effective_disabled_servers()
+        disabled = await asyncio.to_thread(effective_disabled_servers)
 
         with make_session() as session:
             filtered = [
@@ -119,7 +120,8 @@ class VisibilityMiddleware(Middleware):
         or race conditions.
         """
         tool_name = context.message.name
-        if tool_server(tool_name) in effective_disabled_servers():
+        # Off the event loop: a settings cache miss checks out a pooled connection.
+        if tool_server(tool_name) in await asyncio.to_thread(effective_disabled_servers):
             raise ToolError(f"Access denied: {tool_name}")
         checker = get_call_checker(tool_name)
 

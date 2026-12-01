@@ -8,6 +8,7 @@ from memory.api.MCP import base
 from memory.common import rate_limit, settings
 from memory.common.db.models import HumanUser
 from memory.common.db.models.users import hash_password
+from tests.conftest import tracking_sessions
 
 PASSWORD = "correct horse battery staple"
 EMAIL = "victim@example.com"
@@ -35,7 +36,7 @@ def fake_redis(monkeypatch):
 
 @pytest.fixture
 def authorized(monkeypatch):
-    async def complete(oauth_params, user):
+    async def complete(oauth_params, user_id):
         return "https://claude.ai/callback?code=x"
 
     monkeypatch.setattr(base.oauth_provider, "complete_authorization", complete)
@@ -96,3 +97,19 @@ def test_known_address_exemption_is_for_that_exact_ipv6_address(
 
     assert (from_neighbour.status_code, "Too many login attempts" in from_neighbour.text) == (200, True)
     assert from_owner.status_code == 302
+
+
+def test_login_holds_no_session_while_completing_authorization(app_client, victim, monkeypatch):
+    # Completing checks out its own connection, so holding one meanwhile takes two per login.
+    completions = []
+
+    with tracking_sessions() as sessions:
+
+        async def complete(oauth_params, user_id):
+            completions.append((user_id, len(sessions.open)))
+            return "https://claude.ai/callback?code=x"
+
+        monkeypatch.setattr(base.oauth_provider, "complete_authorization", complete)
+        response = log_in(app_client, OWNER_IP, PASSWORD)
+
+    assert (response.status_code, completions) == (302, [(victim.id, 0)])
