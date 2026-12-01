@@ -22,6 +22,24 @@ a new, empty `## Unreleased` above it.
 
 ## Unreleased
 
+### Changes
+- Google Drive sources can sync "Shared with me" (previously failed with a 404); shared files reachable twice are synced once.
+
+### Required env vars
+None
+
+### Manual steps
+None
+
+### Other changes for operators
+None
+
+### Migrations
+None
+
+### Post-deploy commands
+None
+
 ## v0.5.10 (2026-11-17)
 
 ### Changes

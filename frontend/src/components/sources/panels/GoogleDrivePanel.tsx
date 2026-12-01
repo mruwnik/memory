@@ -136,7 +136,9 @@ export const GoogleDrivePanel = () => {
                       key={folder.id}
                       muted={!folder.active}
                       title={
-                        <NewTabLink className="text-primary hover:underline" href={`https://drive.google.com/open?id=${folder.folder_id}`}>
+                        <NewTabLink className="text-primary hover:underline" href={folder.folder_id === 'shared'
+                          ? 'https://drive.google.com/drive/shared-with-me'
+                          : `https://drive.google.com/open?id=${folder.folder_id}`}>
                           {folder.folder_name}
                         </NewTabLink>
                       }

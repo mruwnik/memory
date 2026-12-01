@@ -16,6 +16,18 @@ from memory.common.extract import read_pdf_pages
 
 logger = logging.getLogger(__name__)
 
+# Drive has no folder for "Shared with me"; this id stands in for it.
+SHARED_WITH_ME = "shared"
+SHARED_WITH_ME_NAME = "Shared with me"
+
+
+def children_query(folder_id: str) -> str:
+    """The Drive query clause matching the items directly in `folder_id`."""
+    if folder_id == SHARED_WITH_ME:
+        return "sharedWithMe=true"
+    return f"'{folder_id}' in parents"
+
+
 # MIME types we support
 SUPPORTED_GOOGLE_MIMES = {
     "application/vnd.google-apps.document",  # Google Docs
@@ -148,6 +160,7 @@ class GoogleDriveClient:
         exclude_folder_ids: set[str] | None = None,
         _current_path: str | None = None,
         _depth: int = 0,
+        _seen: set[str] | None = None,
     ) -> Generator[tuple[dict, str], None, None]:
         """List all supported files in a folder with pagination.
 
@@ -158,6 +171,7 @@ class GoogleDriveClient:
             exclude_folder_ids: Set of folder IDs to skip during recursive traversal
             _current_path: Internal param tracking the current folder path
             _depth: Internal param tracking recursion depth
+            _seen: Internal param holding the ids already listed or yielded
 
         Yields:
             Tuples of (file_metadata, parent_folder_path)
@@ -172,17 +186,21 @@ class GoogleDriveClient:
 
         service = self._get_service()
         exclude_folder_ids = exclude_folder_ids or set()
+        # Shared items can be reachable both directly and through a shared folder.
+        seen = {folder_id} if _seen is None else _seen
 
         # Build the current path if not provided
         if _current_path is None:
-            _current_path = self.get_folder_path(folder_id)
+            _current_path = (
+                SHARED_WITH_ME_NAME if folder_id == SHARED_WITH_ME else self.get_folder_path(folder_id)
+            )
 
         # Build query for supported file types
         all_mimes = SUPPORTED_GOOGLE_MIMES | SUPPORTED_FILE_MIMES
         mime_conditions = " or ".join(f"mimeType='{mime}'" for mime in all_mimes)
 
         query_parts = [
-            f"'{folder_id}' in parents",
+            children_query(folder_id),
             "trashed=false",
             f"({mime_conditions} or mimeType='application/vnd.google-apps.folder')",
         ]
@@ -206,8 +224,11 @@ class GoogleDriveClient:
             )
 
             for file in response.get("files", []):
+                if file["id"] in seen:
+                    continue
                 if file["mimeType"] == "application/vnd.google-apps.folder":
                     if recursive and file["id"] not in exclude_folder_ids:
+                        seen.add(file["id"])
                         # Recursively list files in subfolder with updated path
                         subfolder_path = f"{_current_path}/{file['name']}"
                         yield from self.list_files_in_folder(
@@ -216,10 +237,12 @@ class GoogleDriveClient:
                             exclude_folder_ids=exclude_folder_ids,
                             _current_path=subfolder_path,
                             _depth=_depth + 1,
+                            _seen=seen,
                         )
                     elif file["id"] in exclude_folder_ids:
                         logger.info(f"Skipping excluded folder: {file['name']} ({file['id']})")
                 else:
+                    seen.add(file["id"])
                     yield file, _current_path
 
             page_token = response.get("nextPageToken")

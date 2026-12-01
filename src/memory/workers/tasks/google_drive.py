@@ -14,6 +14,7 @@ from memory.parsers.google_drive import (
     GoogleDriveClient,
     GoogleCredentials,
     GoogleFileData,
+    SHARED_WITH_ME,
     parse_google_date,
     refresh_credentials,
     _get_oauth_config,
@@ -283,7 +284,11 @@ def sync_google_folder(folder_id: int, force_full: bool = False) -> dict[str, An
             session.commit()
 
             google_id = cast(str, folder.folder_id)
-            file_metadata = client.get_file_metadata(google_id)
+            file_metadata = (
+                {"mimeType": FOLDER_MIME}
+                if google_id == SHARED_WITH_ME
+                else client.get_file_metadata(google_id)
+            )
             is_single_doc = file_metadata.get("mimeType") != FOLDER_MIME
             if is_single_doc:
                 files = [(file_metadata, client.get_folder_path(google_id))]

@@ -36,6 +36,12 @@ from memory.api.auth import (
 )
 from memory.api.llm_keys import LLMKeyInput, LLMKeyView, apply_llm_key, llm_key_view
 from memory.api.sync_status import SyncStatusResponse, sync_status_fields
+from memory.parsers.google_drive import (
+    SHARED_WITH_ME,
+    SHARED_WITH_ME_NAME,
+    children_query,
+    refresh_credentials,
+)
 
 router = APIRouter(prefix="/google-drive", tags=["google-drive"])
 
@@ -587,8 +593,6 @@ def browse_folder(
     """
     from googleapiclient.discovery import build
 
-    from memory.parsers.google_drive import refresh_credentials
-
     account = get_user_account(db, GoogleAccount, account_id, user)
 
     if not account.active:
@@ -601,15 +605,12 @@ def browse_folder(
     service = build("drive", "v3", credentials=credentials)
 
     # Handle special folder IDs
-    if folder_id == "shared":
-        # List files shared with the user
-        folder_name = "Shared with me"
+    if folder_id == SHARED_WITH_ME:
+        folder_name = SHARED_WITH_ME_NAME
         parent_id = "root"  # Allow navigating back to root
-        query = "sharedWithMe=true and trashed=false"
     elif folder_id == "root":
         folder_name = "My Drive"
         parent_id = None
-        query = "'root' in parents and trashed=false"
     else:
         # Get folder info for a specific folder
         try:
@@ -627,13 +628,12 @@ def browse_folder(
             parent_id = parents[0] if parents else None
         except Exception:
             raise HTTPException(status_code=404, detail="Folder not found")
-        query = f"'{folder_id}' in parents and trashed=false"
 
     try:
         response = (
             service.files()
             .list(
-                q=query,
+                q=f"{children_query(folder_id)} and trashed=false",
                 spaces="drive",
                 fields="nextPageToken, files(id, name, mimeType, size, modifiedTime)",
                 pageToken=page_token,
@@ -654,8 +654,8 @@ def browse_folder(
     if folder_id == "root":
         items.append(
             DriveItem(
-                id="shared",
-                name="Shared with me",
+                id=SHARED_WITH_ME,
+                name=SHARED_WITH_ME_NAME,
                 mime_type="application/vnd.google-apps.folder",
                 is_folder=True,
                 size=None,

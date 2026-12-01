@@ -18,7 +18,7 @@ from memory.workers.tasks.google_drive import (
     sync_google_doc,
     sync_google_folder,
 )
-from memory.parsers.google_drive import GoogleFileData
+from memory.parsers.google_drive import SHARED_WITH_ME, GoogleDriveClient, GoogleFileData
 from memory.common.db import connection as db_connection
 
 
@@ -415,6 +415,91 @@ def test_sync_google_folder_skips_files_over_the_size_limit(
     sync_google_folder(drive_folder.id)
 
     assert dispatched_files(no_celery_dispatch) == expected
+
+
+def fake_drive_service(children: dict[str, list[dict]]) -> Mock:
+    """A Drive service listing `children[parent]` per query; files().get always 404s."""
+
+    def list_files(q: str, **_kwargs):
+        parent = SHARED_WITH_ME if q.startswith("sharedWithMe=true") else q.split("'")[1]
+        return Mock(execute=Mock(return_value={"files": children[parent]}))
+
+    service = Mock()
+    service.files.return_value.list.side_effect = list_files
+    service.files.return_value.get.side_effect = Exception("<HttpError 404 File not found>")
+    return service
+
+
+def drive_folder_meta(folder_id: str) -> dict:
+    return {"id": folder_id, "name": folder_id.title(), "mimeType": FOLDER_MIME}
+
+
+def dispatched_paths(send_task) -> list[tuple[str, str]]:
+    return sorted(
+        (call.kwargs["kwargs"]["file_metadata"]["id"], call.kwargs["kwargs"]["folder_path"])
+        for call in send_task.call_args_list
+        if call.args[0] == SYNC_GOOGLE_DOC
+    )
+
+
+@pytest.mark.parametrize(
+    "recursive, expected_paths, expected_listings",
+    [
+        (
+            True,
+            [
+                ("deep", "Shared with me/Kept/Inner"),
+                ("nested", "Shared with me/Kept"),
+                ("top", "Shared with me"),
+            ],
+            3,  # the shared root, kept and inner, each listed once
+        ),
+        (False, [("nested", "Shared with me"), ("top", "Shared with me")], 1),
+    ],
+)
+def test_sync_google_folder_syncs_shared_with_me(
+    recursive, expected_paths, expected_listings, db_session, test_user, no_celery_dispatch
+):
+    account = GoogleAccount(user_id=test_user.id, name="Drive", email="drive@example.com")
+    folder = GoogleFolder(
+        account=account,
+        folder_id=SHARED_WITH_ME,
+        folder_name="Shared with me",
+        recursive=recursive,
+        exclude_folder_ids=["excluded"],
+        sync_error="previous failure",
+    )
+    db_session.add(folder)
+    db_session.commit()
+    # "nested" and "inner" are shared both directly and through the shared folder "kept".
+    service = fake_drive_service(
+        {
+            SHARED_WITH_ME: [
+                listed("top")[0],
+                drive_folder_meta("kept"),
+                drive_folder_meta("excluded"),
+                listed("nested")[0],
+                drive_folder_meta("inner"),
+            ],
+            "kept": [listed("nested")[0], drive_folder_meta("inner")],
+            "inner": [listed("deep")[0]],
+            "excluded": [listed("skipped")[0]],
+        }
+    )
+
+    with (
+        patch("memory.workers.tasks.google_drive._get_oauth_config", return_value=("id", "secret", "uri")),
+        patch("memory.workers.tasks.google_drive._build_credentials"),
+        patch.object(GoogleDriveClient, "_get_service", return_value=service),
+    ):
+        result = sync_google_folder(folder.id, force_full=True)
+    db_session.expire_all()
+
+    assert result["status"] == "completed"
+    assert dispatched_paths(no_celery_dispatch) == expected_paths
+    assert service.files.return_value.list.call_count == expected_listings
+    assert folder.last_sync_at is not None
+    assert folder.sync_error is None
 
 
 def slow(result=None, error=None):
