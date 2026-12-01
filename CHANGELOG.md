@@ -22,6 +22,8 @@ a new, empty `## Unreleased` above it.
 
 ## Unreleased
 
+## v0.5.12 (2026-12-01)
+
 ### Changes
 - Items whose content is already stored are skipped instead of failing the Google Drive or LessWrong comment sync with a database error, which also stops failed Drive files being re-downloaded on every sync.
 - The API no longer blocks its event loop on database checkouts during sign-in and MCP token checks, and no longer holds database transactions across Google/GitHub calls (fixes /auth/me and MCP errors under bursts of requests).
