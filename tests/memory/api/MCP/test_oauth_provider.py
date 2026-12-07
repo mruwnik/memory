@@ -516,7 +516,6 @@ async def test_verify_and_load_share_lookup_principal(monkeypatch):
     The lookup runs off the event loop: every MCP request makes it, and a pool
     checkout there blocks the loop while the pool is exhausted.
     """
-
     calls: list[tuple[str, bool]] = []
 
     def fake_lookup(token, session):
@@ -560,7 +559,6 @@ async def test_verify_token_handles_tz_aware_expires_at(db_session):
     ``is_expired``, which converts naive→aware safely. A future-aware
     ``expires_at`` must compare correctly (i.e. the session must NOT be
     expired)."""
-
     user = create_test_user(db_session)
     aware_future = datetime.now(timezone.utc) + timedelta(hours=1)
     user_session = UserSession(
@@ -776,7 +774,6 @@ async def test_verify_token_does_not_leak_connections_under_load(db_session):
     were read after the commit. With expire_on_commit=True (the old
     default), that read auto-began a new transaction that could leak.
     """
-
     user = create_test_user(db_session, scopes=["read", "write"])
 
     api_key = APIKey.create(
@@ -812,7 +809,6 @@ async def test_verify_token_session_path_does_not_leak(db_session):
     Same regression as above, but for the OAuth session token flow rather
     than the API key flow.
     """
-
     user = create_test_user(db_session, scopes=["read"])
     session = UserSession(
         user_id=user.id,
@@ -843,7 +839,6 @@ def test_session_factory_uses_expire_on_commit_false():
     surrounding code returns/raises before the session's own
     commit/close. See issue #72.
     """
-
     factory = get_session_factory()
     # sessionmaker stashes constructor kwargs on .kw
     assert factory.kw.get("expire_on_commit") is False
@@ -858,7 +853,6 @@ async def test_register_client_rejects_duplicate_client_id():
     overwrite an existing client's secret, scope, or redirect_uris by
     submitting a colliding client_id. Reject with ValueError instead.
     """
-
     provider = SimpleOAuthProvider()
 
     payload = OAuthClientInformationFull(
@@ -886,7 +880,6 @@ async def test_register_client_rejects_duplicate_client_id():
 @pytest.mark.asyncio
 async def test_register_client_inserts_when_client_id_is_new():
     """Happy path: a fresh client_id passes through to a normal insert."""
-
     provider = SimpleOAuthProvider()
 
     payload = OAuthClientInformationFull(
@@ -944,7 +937,6 @@ async def test_register_client_accepts_loopback_with_any_port(redirect_uri):
     listener and use it as the redirect URI; the port is unknowable at
     allowlist-config time. Treat loopback as port-agnostic to support them.
     """
-
     provider = SimpleOAuthProvider()
     payload = OAuthClientInformationFull(
         client_id="loopback-client",
@@ -989,7 +981,6 @@ async def test_register_client_rejects_non_loopback_or_lookalikes(redirect_uri):
     ``http://app.example.com:443``. Any URI whose origin doesn't exactly
     match (post-loopback-relaxation) must still be rejected.
     """
-
     provider = SimpleOAuthProvider()
     payload = OAuthClientInformationFull(
         client_id="bad-client",
@@ -1053,7 +1044,6 @@ async def test_register_client_web_origin_config_still_allows_loopback():
 @pytest.mark.asyncio
 async def test_load_authorization_code_expired_returns_none_hermetic():
     """Expiry-on-load enforcement, exercised without a real Postgres."""
-
     provider = SimpleOAuthProvider()
     client = OAuthClientInformationFull(
         client_id="c",
@@ -1078,7 +1068,6 @@ async def test_load_authorization_code_expired_returns_none_hermetic():
 @pytest.mark.asyncio
 async def test_exchange_authorization_code_rejects_expired_hermetic():
     """Expiry-on-exchange enforcement, exercised without a real Postgres."""
-
     provider = SimpleOAuthProvider()
     client = OAuthClientInformationFull(
         client_id="c",
@@ -1116,7 +1105,6 @@ async def test_exchange_authorization_code_rejects_expired_hermetic():
 @pytest.mark.asyncio
 async def test_exchange_authorization_code_race_loser_rejected_hermetic():
     """Atomic UPDATE … RETURNING — race-loser sees no row and is rejected."""
-
     provider = SimpleOAuthProvider()
     client = OAuthClientInformationFull(
         client_id="c",
@@ -1205,7 +1193,6 @@ async def test_load_authorization_code_returns_none_for_unusable_code(
 @pytest.mark.asyncio
 async def test_exchange_authorization_code_rejects_expired_code(db_session):
     """Exchange path also enforces RFC 6749 §4.1.2."""
-
     user = create_test_user(db_session)
     create_oauth_client(db_session)
 
@@ -1247,7 +1234,6 @@ async def test_exchange_authorization_code_rejects_expired_code(db_session):
 @pytest.mark.asyncio
 async def test_exchange_authorization_code_atomic_single_use(db_session):
     """Two concurrent exchanges of the same code: only one wins (CWE-367)."""
-
     user = create_test_user(db_session)
     create_oauth_client(db_session)
 
@@ -1298,7 +1284,6 @@ async def test_exchange_authorization_code_atomic_single_use(db_session):
 @pytest.mark.asyncio
 async def test_authorize_rejects_empty_code_challenge():
     """RFC 7636 / OAuth 2.1: authorize() must require non-empty PKCE challenge."""
-
     provider = SimpleOAuthProvider()
     client = OAuthClientInformationFull(
         client_id="test-client",
@@ -1340,7 +1325,6 @@ async def test_exchange_authorization_code_rejects_empty_code_challenge(db_sessi
     output is never empty), so any code arriving with empty challenge is
     suspect — fail closed regardless of upstream.
     """
-
     user = create_test_user(db_session)
     create_oauth_client(db_session)
 
@@ -1387,7 +1371,6 @@ async def test_exchange_authorization_code_clears_code_challenge_on_consume(db_s
     PKCE oracle for a forged code, we'd be exposed. Clearing it on consume
     eliminates that surface.
     """
-
     user = create_test_user(db_session)
     create_oauth_client(db_session)
 
@@ -1440,7 +1423,6 @@ async def test_exchange_authorization_code_clears_code_challenge_on_consume(db_s
 @pytest.mark.asyncio
 async def test_exchange_refresh_token_rotates_and_revokes_old(db_session):
     """Successful rotation: old refresh token + paired session die, new pair issued."""
-
     user = create_test_user(db_session)
     create_oauth_client(db_session)
 
@@ -1507,7 +1489,6 @@ async def test_exchange_refresh_token_rotates_and_revokes_old(db_session):
 @pytest.mark.asyncio
 async def test_exchange_refresh_token_replay_revokes_family(db_session):
     """Re-using a revoked refresh token revokes ALL refresh tokens for that (user, client)."""
-
     user = create_test_user(db_session)
     create_oauth_client(db_session)
 
@@ -1586,7 +1567,6 @@ async def test_exchange_refresh_token_replay_revokes_family(db_session):
 @pytest.mark.asyncio
 async def test_exchange_refresh_token_rejects_unknown_token(db_session):
     """A genuinely-bad token still returns "Invalid refresh token" without family revocation."""
-
     user = create_test_user(db_session)
     create_oauth_client(db_session)
 
@@ -1630,7 +1610,6 @@ async def test_exchange_refresh_token_rejects_unknown_token(db_session):
 @pytest.mark.asyncio
 async def test_exchange_refresh_token_rejects_scope_escalation(db_session):
     """Requesting scopes that exceed the original grant must fail."""
-
     user = create_test_user(db_session)
     create_oauth_client(db_session)
 
@@ -1682,7 +1661,6 @@ def test_attribute_read_after_commit_does_not_autobegin(db_session):
     be committed by make_session's exit but only after returning the
     object — which is enough time to leak under load/cancellation.
     """
-
     user = create_test_user(db_session)
     user_id = user.id
 
@@ -1842,10 +1820,10 @@ async def test_exchange_authorization_code_refuses_client_with_a_now_refused_red
     assert exc_info.value.error == "invalid_grant"
 
 
-def issue_session_token(db_session, user, issued_by: str) -> str:
-    """An access token as a code exchange (with its OAuthState) or a refresh (without) issues it."""
+def code_exchange_token(db_session, user) -> str:
+    """An access token as a code exchange issues it: tied to its OAuthState."""
     state = OAuthState(
-        state=f"state-{issued_by}",
+        state="state-code",
         client_id="test-client",
         redirect_uri="http://localhost/callback",
         redirect_uri_provided_explicitly=True,
@@ -1856,11 +1834,15 @@ def issue_session_token(db_session, user, issued_by: str) -> str:
     )
     db_session.add(state)
     db_session.commit()
-    state_id = state.id if issued_by == "code" else None
-    return make_token_from_data(db_session, state_id, user.id, "test-client", ["read"]).access_token
+    return make_token_from_data(db_session, state.id, user.id, "test-client", ["read"]).access_token
 
 
-@pytest.mark.parametrize("issued_by", ["code", "refresh"])
+def refresh_exchange_token(db_session, user) -> str:
+    """An access token as a refresh exchange issues it: with no OAuthState."""
+    return make_token_from_data(db_session, None, user.id, "test-client", ["read"]).access_token
+
+
+@pytest.mark.parametrize("issue_token", [code_exchange_token, refresh_exchange_token])
 @pytest.mark.parametrize(
     "redirect_uris, refused",
     [
@@ -1872,12 +1854,12 @@ def issue_session_token(db_session, user, issued_by: str) -> str:
 )
 @pytest.mark.asyncio
 async def test_access_tokens_of_a_client_with_a_refused_redirect_stop_working(
-    db_session, issued_by, redirect_uris, refused
+    db_session, issue_token, redirect_uris, refused
 ):
     user = create_test_user(db_session)
     create_oauth_client(db_session).redirect_uris = redirect_uris
     db_session.commit()
-    token = issue_session_token(db_session, user, issued_by)
+    token = issue_token(db_session, user)
     request = Request({"type": "http", "headers": [(b"authorization", f"Bearer {token}".encode())]})
 
     allowlist = build_redirect_allowlist("", "http://localhost:8000")
