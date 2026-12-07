@@ -331,7 +331,6 @@ def stream_download_to_bytes(
     *,
     headers: Mapping[str, str] | None = ...,
     timeout: float = ...,
-    max_seconds: float | None = ...,
     follow_redirects: bool = ...,
     validate_url: bool = ...,
     return_content_type: Literal[False] = False,
@@ -345,7 +344,6 @@ def stream_download_to_bytes(
     *,
     headers: Mapping[str, str] | None = ...,
     timeout: float = ...,
-    max_seconds: float | None = ...,
     follow_redirects: bool = ...,
     validate_url: bool = ...,
     return_content_type: Literal[True],
@@ -358,7 +356,6 @@ def stream_download_to_bytes(
     *,
     headers: Mapping[str, str] | None = None,
     timeout: float = 30.0,
-    max_seconds: float | None = None,
     follow_redirects: bool = True,
     validate_url: bool = True,
     return_content_type: bool = False,
@@ -376,10 +373,9 @@ def stream_download_to_bytes(
     on failure). When ``return_content_type=False`` (default), returns
     the body bytes or ``None`` on failure — the existing behaviour.
 
-    ``timeout`` bounds each read and ``max_seconds`` the whole download, as in
-    :func:`stream_download_to_path`.
+    ``timeout`` bounds each read and :func:`download_seconds` the whole download.
     """
-    deadline = time.monotonic() + (max_seconds or download_seconds(max_bytes))
+    deadline = time.monotonic() + download_seconds(max_bytes)
     try:
         with safe_get(
             url,
