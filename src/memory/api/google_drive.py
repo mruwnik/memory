@@ -26,7 +26,7 @@ from memory.common.db.models.sources import (
     GoogleFolder,
     GoogleOAuthConfig,
 )
-from memory.common.scopes import SCOPE_ADMIN, SensitivityLevelLiteral
+from memory.common.scopes import SCOPE_ADMIN, SensitivityLevelLiteral, StorableSensitivityLiteral
 from memory.api.auth import (
     assert_can_place,
     get_interactive_user,
@@ -96,7 +96,7 @@ class FolderUpdate(BaseModel):
     exclude_folder_ids: list[str] | None = None
     # Access control: an explicit null project_id clears it, an omitted one is unchanged
     project_id: int | None = None
-    sensitivity: SensitivityLevelLiteral | None = None
+    sensitivity: StorableSensitivityLiteral | None = None
     llm_key: LLMKeyInput | None = None
 
 
