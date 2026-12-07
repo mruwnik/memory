@@ -23,7 +23,9 @@ a new, empty `## Unreleased` above it.
 ## Unreleased
 
 ### Changes
+- `organizer_create_task` matches an existing task by title only among the caller's own tasks, so another user's same-titled task is neither returned nor blocks creation. Tasks created before this release aren't matched, so re-creating one by title makes a new task once.
 - A team lead can no longer remove a team admin, either with `teams_team_remove_member` or by leaving them out of `teams_upsert` members.
+- A PDF or book whose pages together yield more than `MUPDF_MAX_TEXT_BYTES` (default 32 MiB) of text is refused, and a PDF sent as an ebook keeps the `MAX_PDF_PAGES` limit.
 - `core_fetch_file` returns text files inside an untrusted-data block, like `core_fetch` and search, so stored text isn't read as instructions; the web UI unwraps it as before.
 - `core_fetch_file` applies its 10 MiB limit to text files too, checked before the file is read.
 - Each email account stores its own copy of mail, deduplicated by Message-ID within that account only, so mail another account (or another user) stored first under the same Message-ID no longer stops it being stored.

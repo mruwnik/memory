@@ -1405,3 +1405,23 @@ async def test_task_reads_wrap_text_people_wrote(db_session, sample_tasks, field
         fetched = await get_fn(fetch)(task_id=sample_tasks[0].id)
     assert in_block(listed, listed["tasks"][0][field])
     assert in_block(fetched, fetched["task"][field])
+
+
+@pytest.mark.asyncio
+async def test_same_titled_tasks_of_different_users_stay_separate(db_session, access_users):
+    """One user's task title neither blocks nor hands out another user's task."""
+    from memory.api.MCP.servers.organizer import create_task
+
+    owner_id, caller_id = (u.id for u in access_users)
+    ids = {}
+    for user_id in (owner_id, caller_id, owner_id):
+        with (
+            patch("memory.api.MCP.servers.organizer.make_session", return_value=db_session.__enter__()),
+            patch("memory.api.MCP.servers.organizer.get_mcp_current_user", return_value=_NonAdminUserStub(user_id)),
+            patch("memory.api.MCP.servers.organizer.get_project_roles_by_user_id", return_value={}),
+        ):
+            task = await get_fn(create_task)(title="Shared title")
+        assert task["id"] == ids.setdefault(user_id, task["id"])
+
+    assert ids[owner_id] != ids[caller_id]
+    assert {t.creator_id for t in db_session.query(Task).filter_by(task_title="Shared title")} == {owner_id, caller_id}
