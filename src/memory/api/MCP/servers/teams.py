@@ -49,6 +49,14 @@ def resolve_person(
     return find_person(session, str(identifier))
 
 
+def team_roles(session: Session | scoped_session[Session], team_id: int) -> dict[int, str]:
+    """Each member's role in the team, by person id."""
+    rows = session.execute(
+        select(team_members.c.person_id, team_members.c.role).where(team_members.c.team_id == team_id)
+    )
+    return {row.person_id: row.role for row in rows}
+
+
 def team_to_dict(
     team: Team,
     include_members: bool = False,
@@ -363,12 +371,7 @@ def set_team_members(
     to_add_ids = set(target_people) - current_member_ids
     to_remove_ids = current_member_ids - set(target_people)
 
-    roles = {
-        row.person_id: row.role
-        for row in session.execute(
-            select(team_members.c.person_id, team_members.c.role).where(team_members.c.team_id == team.id)
-        )
-    }
+    roles = team_roles(session, team.id)
     if outranked := [
         p.identifier for p in current_member_list
         if p.id in to_remove_ids and outranks(roles.get(p.id), caller_role)
@@ -436,14 +439,7 @@ async def fetch(
         if not team_obj:
             return {"error": f"Team not found: {team}"}
 
-        # Fetch member roles from junction table if including members
-        member_roles: dict[int, str] | None = None
-        if include_members:
-            role_query = session.execute(
-                select(team_members.c.person_id, team_members.c.role)
-                .where(team_members.c.team_id == team_obj.id)
-            )
-            member_roles = {row.person_id: row.role for row in role_query}
+        member_roles = team_roles(session, team_obj.id) if include_members else None
 
         return {
             "team": team_to_dict(
