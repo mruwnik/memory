@@ -319,7 +319,7 @@ def check_worker_placement(spec: AgentSpec) -> None:
     UI can't set placement yet, so it is the only way to create worker agents."""
     if spec.placement != "server_only" and narrowed_credential():
         raise ValueError(
-            "only your login or a key with all your account's scopes can put an agent on workers"
+            "only a credential holding all your account's scopes can put an agent on workers"
         )
 
 
@@ -364,7 +364,7 @@ async def upsert(
     minutes (1..720) after it was placed to the other side; omit fallback_after for never), requires (what a worker
     needs to take its runs: {"models": [globs], "tools": ["server:tool" globs],
     "flags": [...]}). A spec only workers run isn't checked against your keys or tools;
-    any placement but server_only takes your login or a key with all your account's
+    any placement but server_only takes a credential holding all your account's
     scopes. Errors name every problem at once. `warnings` says when an ingest
     subscription feeds the agent outside content while its tools can write or reach
     outside memory.
