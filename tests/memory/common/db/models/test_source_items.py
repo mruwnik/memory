@@ -33,7 +33,7 @@ from memory.common.content_processing import embed_source_item
 from memory.common.embedding import estimated_tokens
 from tests.conftest import discord_image_name, unique_sha256
 from tests.data.contents import SAMPLE_MARKDOWN
-from tests.memory.parsers.test_email_parsers import nested
+from tests.data.mime import nested
 
 
 @pytest.fixture

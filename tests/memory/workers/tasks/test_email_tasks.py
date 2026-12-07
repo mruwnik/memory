@@ -51,7 +51,7 @@ from memory.workers.tasks.email import (
     sync_imap_messages,
 )
 from tests.conftest import item_events
-from tests.memory.parsers.test_email_parsers import nested
+from tests.data.mime import nested
 from tests.providers.email_provider import MockEmailProvider
 from tests.providers.gmail_provider import FakeGmailService
 from sqlalchemy.exc import OperationalError, PendingRollbackError

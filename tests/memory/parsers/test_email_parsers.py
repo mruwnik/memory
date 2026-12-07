@@ -19,6 +19,7 @@ from memory.parsers.email import (
     MimeTooDeep,
     parse_email_message,
 )
+from tests.data.mime import DIGEST, MULTIPART, RFC822, nested
 
 
 # Use a simple counter to generate unique message IDs without calling make_msgid
@@ -459,19 +460,6 @@ def test_parse_email_decodes_only_the_start_of_a_huge_subject():
     result = parse_email_message(raw)
 
     assert len(result["subject"]) <= settings.MAX_EMAIL_HEADER_CHARS
-
-
-MULTIPART = 'Content-Type: multipart/mixed; boundary="b{i}"\n\n--b{i}\n{raw}\n--b{i}--\n'
-RFC822 = "Content-Type: message/rfc822\n\n{raw}"
-# A digest's parts default to message/rfc822, so each level nests twice.
-DIGEST = 'Content-Type: multipart/digest; boundary="b{i}"\n\n--b{i}\n\n{raw}\n--b{i}--\n'
-
-
-def nested(depth: int, wrapper: str = MULTIPART) -> str:
-    raw = "Content-Type: text/plain\n\nx"
-    for i in range(depth):
-        raw = wrapper.format(i=i, raw=raw)
-    return "Message-ID: <deep@x>\n" + raw
 
 
 @pytest.mark.parametrize("depth", [1, 50])
