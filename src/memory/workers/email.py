@@ -109,6 +109,12 @@ def process_attachments(
     ]
 
 
+def account_mail_hash(mail_hash: bytes, email_account_id: int | None) -> bytes:
+    """Each account keeps its own copy of mail that reached several accounts, so
+    the stored hash, unique across all items, is the account's."""
+    return hashlib.sha256(f"{email_account_id}:".encode() + mail_hash).digest()
+
+
 def create_mail_message(
     db_session: Session | scoped_session,
     tags: list[str],
@@ -134,7 +140,7 @@ def create_mail_message(
     raw_email = parsed_email["raw_email"]
     mail_message = MailMessage(
         modality="mail",
-        sha256=parsed_email["hash"],
+        sha256=account_mail_hash(parsed_email["hash"], email_account_id),
         tags=tags,
         size=len(raw_email),
         mime_type="message/rfc822",

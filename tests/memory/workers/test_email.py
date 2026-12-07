@@ -1,9 +1,9 @@
 import base64
 import contextlib
-import hashlib
 import imaplib
 import ipaddress
 import pathlib
+import re
 import socket
 import threading
 import time
@@ -138,15 +138,14 @@ def test_process_attachment_disk(attachment_size, max_inline_size, message_id):
 
     assert result is not None
     assert not cast(str, result.content)
-    message_dir = hashlib.sha256(message_id.encode()).hexdigest()[:16]
-    assert (
-        cast(str, result.filename)
-        == f"emails/sender_example_com/INBOX/{message_dir}/test_with_special_chars.txt"
+    assert re.fullmatch(
+        r"emails/sender_example_com/INBOX/[0-9a-f]{16}/test_with_special_chars\.txt",
+        cast(str, result.filename),
     )
 
 
 def test_process_attachment_same_name_from_same_sender_kept_apart():
-    def store(message_id: str, content: bytes) -> EmailAttachment | None:
+    def store(message_id: str, content: bytes, account_id: int = 1) -> EmailAttachment | None:
         attachment = {
             "filename": "invoice.pdf",
             "content_type": "application/pdf",
@@ -154,17 +153,19 @@ def test_process_attachment_same_name_from_same_sender_kept_apart():
             "content": content,
         }
         message = MailMessage(
-            message_id=message_id, sender="billing@example.com", folder="INBOX"
+            message_id=message_id, sender="billing@example.com", folder="INBOX", email_account_id=account_id
         )
         return process_attachment(cast(Attachment, attachment), message)
 
     october = store("<october@example.com>", b"october invoice")
     november = store("<november@example.com>", b"november invoice")
     october_again = store("<october@example.com>", b"october invoice")
+    forged = store("<october@example.com>", b"forged invoice", account_id=2)
 
-    assert october and november and october_again
+    assert october and november and october_again and forged
     assert october.filename != november.filename
     assert october_again.filename == october.filename
+    assert forged.filename != october.filename
     assert (settings.FILE_STORAGE_DIR / cast(str, october.filename)).read_bytes() == (
         b"october invoice"
     )
@@ -308,10 +309,9 @@ def test_process_attachments_mixed():
     assert cast(str, results[2].content) == "c" * 30
 
     # Verify large attachment has a path
-    message_dir = hashlib.sha256(b"<test@example.com>").hexdigest()[:16]
-    assert (
-        cast(str, results[1].filename)
-        == f"emails/sender_example_com/INBOX/{message_dir}/large.txt"
+    assert re.fullmatch(
+        r"emails/sender_example_com/INBOX/[0-9a-f]{16}/large\.txt",
+        cast(str, results[1].filename),
     )
 
 

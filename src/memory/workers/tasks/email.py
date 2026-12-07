@@ -32,7 +32,6 @@ from memory.workers.email import (
     process_folder,
     vectorize_email,
 )
-from memory.common.content_processing import check_content_exists
 from memory.common.jobs import killed_its_worker, tracked_task
 
 logger = logging.getLogger(__name__)
@@ -138,24 +137,15 @@ def read_spooled_email(filename: str) -> str | None:
 def find_stored_message(
     db: DBSession, account_id: int, parsed_email: EmailMessage
 ) -> MailMessage | None:
-    """The stored copy of this email, matched by Message-ID or content hash.
-
-    Message-ID is unique across all accounts, so a re-delivery with a changed
-    body (GitHub re-sends notifications this way) can't be stored again.
-    """
-    existing = check_content_exists(
-        db,
-        MailMessage,
-        message_id=parsed_email["message_id"],
-        sha256=parsed_email["hash"],
+    """This account's stored copy of this email, matched by Message-ID, so a
+    re-delivery with a changed body (GitHub re-sends notifications this way)
+    isn't stored again. Other accounts' mail never counts: anyone can put any
+    Message-ID on mail they send."""
+    return (
+        db.query(MailMessage)
+        .filter_by(email_account_id=account_id, message_id=parsed_email["message_id"])
+        .first()
     )
-    if existing and existing.email_account_id != account_id:
-        # INFO, not WARNING: every sync of the second account repeats this.
-        logger.info(
-            f"Mail message {existing.id} of account {existing.email_account_id} "
-            f"also arrived in account {account_id}; keeping the first copy only"
-        )
-    return existing
 
 
 def store_email_message(
@@ -288,15 +278,12 @@ class QueueOutcome(enum.Enum):
 
     QUEUED = "queued"
     STORED_HERE = "stored_here"
-    STORED_ELSEWHERE = "stored_elsewhere"
     PASSWORD_RESET = "password_reset"
     KILLS_WORKER = "kills_worker"
     UNPARSEABLE = "unparseable"
 
 
-# Declines a later sync would repeat for as long as the message exists. A copy
-# stored by another account is not among them: deleting that copy (or that
-# account) makes this account's own copy needed.
+# Declines a later sync would repeat for as long as the message exists.
 LASTING_DECLINES = frozenset(
     {
         QueueOutcome.STORED_HERE,
@@ -318,8 +305,9 @@ def queue_message(
     """Parse, dedup, spool, and queue a single message for async processing.
 
     Returns QUEUED if the message was newly queued, else why it was not: a
-    copy is already stored (by this account or another), it is password-reset
-    mail, it killed its worker before, or it is nested too deeply to parse. On any failure the shared session is rolled back
+    copy is already stored by this account, it is password-reset mail, it
+    killed its worker before, or it is nested too deeply to parse. On any
+    failure the shared session is rolled back
     before the exception propagates: a dropped connection (e.g. Postgres'
     idle-in-transaction timeout firing mid-sync) otherwise poisons the
     transaction and every subsequent statement cascades into
@@ -336,10 +324,8 @@ def queue_message(
         return QueueOutcome.UNPARSEABLE
     spooled: str | None = None
     try:
-        if stored := find_stored_message(db, account_id, parsed_email):
-            if stored.email_account_id == account_id:
-                return QueueOutcome.STORED_HERE
-            return QueueOutcome.STORED_ELSEWHERE
+        if find_stored_message(db, account_id, parsed_email):
+            return QueueOutcome.STORED_HERE
         if killed_its_worker(db, "process_message", account_id=account_id, message_id=message_id):
             logger.warning(
                 "Not queueing message %s of account %s: it keeps killing its worker",

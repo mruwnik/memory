@@ -23,6 +23,7 @@ a new, empty `## Unreleased` above it.
 ## Unreleased
 
 ### Changes
+- Each email account stores its own copy of mail, deduplicated by Message-ID within that account only, so mail another account (or another user) stored first under the same Message-ID no longer stops it being stored.
 - Signatures, nonces and tokens containing non-ASCII characters are rejected like any other mismatch instead of causing a server error.
 - Putting an agent spec on workers (any placement but `server_only`, by `agent_upsert`, an inline `agent_run` or a placement override) needs a login or an API key with all the account's scopes; a narrower key can still run saved worker agents.
 - The MCP `add_content` tool fetches URLs without blocking the API, under one overall deadline, so a slow server can't stall other requests.
@@ -34,6 +35,12 @@ a new, empty `## Unreleased` above it.
 - A Person made for a user when they link Discord no longer copies the user's (self-editable) login email, so it can't pick up other people's mail and calendar items.
 - The OAuth login page checks passwords, rate limits and its database lookups off the API event loop, and `/health` checks the database and Qdrant at most once every 5 seconds off the loop, so floods of either can't stall other requests.
 - Agent runs can no longer call the tools that change team or project membership (`teams_upsert`, `teams_team_add_member`, `teams_team_remove_member`, `projects_upsert`, `projects_delete`); agent definitions listing them are refused. `agent_upsert` now returns the same write/egress `warnings` as `subscription_upsert` when an ingest subscription feeds the agent.
+
+### Other changes for operators
+- Gmail accounts fetch and store, on their next sync, mail skipped earlier because another account had stored a copy. IMAP accounts only look back to their sync cutoff; to pick up older skipped mail, re-sync from a date: `python tools/run_celery_task.py email sync-account --account-id <id> --since-date <YYYY-MM-DD>`.
+
+### Migrations
+- `20270104_mail_msgid_per_account`: replaces the unique constraint on `mail_message.message_id` with a unique index on `(email_account_id, message_id)`. The index build blocks writes to `mail_message` while it runs.
 
 ## v0.5.12 (2026-12-01)
 

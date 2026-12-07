@@ -331,8 +331,16 @@ def test_queue_message_skips_stored_message_id(
     mock_proc.delay.assert_not_called()
 
 
-def test_queue_message_tells_apart_a_copy_stored_by_another_account(
-    db_session, test_email_account, test_user
+@pytest.mark.parametrize(
+    "theirs, ours",
+    [
+        (SIMPLE_EMAIL_RAW, SIMPLE_EMAIL_RAW),
+        (SIMPLE_EMAIL_RAW, REDELIVERED_EMAIL_RAW),
+        (EMAIL_WITH_ATTACHMENT_RAW, EMAIL_WITH_ATTACHMENT_RAW),
+    ],
+)
+def test_mail_stored_by_another_account_is_stored_again_for_this_one(
+    db_session, test_email_account, test_user, theirs, ours
 ):
     other = EmailAccount(
         name="Other", email_address="other@example.com", imap_server="imap.example.com",
@@ -341,15 +349,17 @@ def test_queue_message_tells_apart_a_copy_stored_by_another_account(
     db_session.add(other)
     db_session.commit()
     with patch("memory.workers.tasks.email.vectorize_email"):
-        store_email_message(other.id, "101", "INBOX", SIMPLE_EMAIL_RAW)
+        store_email_message(other.id, "101", "INBOX", theirs)
 
     with patch("memory.workers.tasks.email.process_message") as mock_proc:
-        outcome = queue_message(
-            db_session, test_email_account.id, "101", "INBOX", SIMPLE_EMAIL_RAW
-        )
+        outcome = queue_message(db_session, test_email_account.id, "101", "INBOX", ours)
+    with patch("memory.workers.tasks.email.vectorize_email"):
+        stored = store_email_message(test_email_account.id, "101", "INBOX", ours)
 
-    assert outcome is QueueOutcome.STORED_ELSEWHERE
-    mock_proc.delay.assert_not_called()
+    mine = db_session.get(MailMessage, stored["mail_message_id"])
+    assert outcome is QueueOutcome.QUEUED
+    assert mock_proc.delay.called
+    assert (mine.email_account_id, mine.content) == (test_email_account.id, ours)
 
 
 def test_process_message_stores_account_and_uid(db_session, test_email_account, qdrant):
@@ -912,33 +922,6 @@ def test_sync_gmail_declines_mail_too_deeply_nested_to_parse(db_session, gmail_e
     assert gmail_email_account.gmail_declined_ids == ["deep"]
 
 
-def test_sync_gmail_stores_mail_once_another_accounts_copy_is_gone(
-    db_session, gmail_email_account, test_user
-):
-    other = EmailAccount(
-        name="Other Gmail", email_address="other@gmail.com", account_type="gmail",
-        imap_server="imap.gmail.com", imap_port=993, username="other", password="pw",
-        user_id=test_user.id,
-    )
-    db_session.add(other)
-    db_session.commit()
-    add_gmail_mail(db_session, other, "dup")
-    mailbox = {"dup": ["INBOX"]}
-
-    _, first_queue = run_gmail_sync(db_session, gmail_email_account, FakeGmailService(mailbox))
-    remembered = list(gmail_email_account.gmail_declined_ids)
-    for copy in db_session.query(MailMessage).filter_by(email_account_id=other.id):
-        db_session.delete(copy)
-    db_session.commit()
-    second = FakeGmailService(mailbox)
-    _, second_queue = run_gmail_sync(db_session, gmail_email_account, second)
-
-    assert remembered == []
-    assert first_queue.delay.call_count == 0
-    assert second.raw_fetches == ["dup"]
-    assert [c.kwargs["message_id"] for c in second_queue.delay.call_args_list] == ["dup"]
-
-
 def test_sync_gmail_does_not_remember_failed_mail(
     db_session, gmail_email_account
 ):
@@ -1001,7 +984,7 @@ class PoisonableSession:
 
 @patch("memory.workers.tasks.email.process_message")
 @patch("memory.workers.tasks.email.killed_its_worker", return_value=False)
-@patch("memory.workers.tasks.email.check_content_exists")
+@patch("memory.workers.tasks.email.find_stored_message")
 def test_process_email_batch_recovers_after_db_error(
     mock_exists, _killed_its_worker, mock_process_message
 ):
@@ -1015,7 +998,7 @@ def test_process_email_batch_recovers_after_db_error(
     db = PoisonableSession()
     call_count = {"n": 0}
 
-    def fake_check(session, model, **kwargs):
+    def fake_check(session, account_id, parsed_email):
         call_count["n"] += 1
         if session.poisoned:
             raise PendingRollbackError(
@@ -1026,7 +1009,7 @@ def test_process_email_batch_recovers_after_db_error(
             raise OperationalError(
                 "server closed the connection unexpectedly", None, Exception()
             )
-        return False
+        return None
 
     mock_exists.side_effect = fake_check
 

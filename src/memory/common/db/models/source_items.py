@@ -115,7 +115,7 @@ class MailMessage(SourceItem):
     id: Mapped[int] = mapped_column(
         BigInteger, ForeignKey("source_item.id", ondelete="CASCADE"), primary_key=True
     )
-    message_id: Mapped[str | None] = mapped_column(Text, unique=True)
+    message_id: Mapped[str | None] = mapped_column(Text)
     subject: Mapped[str | None] = mapped_column(Text)
     sender: Mapped[str | None] = mapped_column(Text)
     recipients: Mapped[list[str] | None] = mapped_column(ARRAY(Text))
@@ -155,8 +155,9 @@ class MailMessage(SourceItem):
         clean_sender = clean_filename(self.sender or "")
         clean_folder = clean_filename(self.folder or "INBOX")
         # Per-message directory, so a sender's recurring "invoice.pdf" doesn't
-        # overwrite the previous one; derived from message_id so reingest reuses it.
-        message_key = self.message_id or (self.sha256 or b"").hex()
+        # overwrite the previous one; derived from account and message_id so
+        # reingest reuses it and another account's copy of the mail can't.
+        message_key = f"{self.email_account_id}:{self.message_id or (self.sha256 or b'').hex()}"
         message_dir = hashlib.sha256(message_key.encode()).hexdigest()[:16]
         return (
             pathlib.Path(settings.EMAIL_STORAGE_DIR)
@@ -280,6 +281,7 @@ class MailMessage(SourceItem):
         Index("mail_tsv_idx", "tsv", postgresql_using="gin"),
         Index("mail_account_idx", "email_account_id"),
         Index("mail_imap_uid_idx", "email_account_id", "folder", "imap_uid"),
+        Index("mail_account_message_id_key", "email_account_id", "message_id", unique=True),
     )
 
     def get_data_source(self) -> Any:
