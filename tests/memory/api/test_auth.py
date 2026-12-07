@@ -813,3 +813,50 @@ def test_me_queries_off_the_event_loop_one_session_at_a_time(db_session, monkeyp
 
     assert response.json()["setup_warnings"] == ["voyage_api_key"]
     assert set(sessions.begins) == {(False, 1)}
+
+
+def csrf_probe_app() -> FastAPI:
+    app = FastAPI()
+    app.add_middleware(auth.AuthenticationMiddleware)
+
+    @app.api_route("/api/thing", methods=["GET", "POST"])
+    def thing():
+        return {"ok": True}
+
+    return app
+
+
+@pytest.mark.parametrize(
+    "method, carrier, headers, status",
+    [
+        ("POST", "cookie", lambda: {"Sec-Fetch-Site": "same-origin"}, 200),
+        ("POST", "cookie", lambda: {"Sec-Fetch-Site": "none"}, 200),
+        ("POST", "cookie", lambda: {"Origin": settings.SERVER_URL.rstrip("/")}, 200),
+        ("POST", "cookie", lambda: {}, 200),
+        ("POST", "cookie", lambda: {"Sec-Fetch-Site": "same-site"}, 403),
+        ("POST", "cookie", lambda: {"Sec-Fetch-Site": "cross-site"}, 403),
+        ("POST", "cookie", lambda: {"Origin": "https://sibling.example.org"}, 403),
+        ("POST", "cookie", lambda: {"Origin": "null"}, 403),
+        ("GET", "cookie", lambda: {"Sec-Fetch-Site": "same-site"}, 200),
+        ("POST", "bearer", lambda: {"Sec-Fetch-Site": "cross-site", "Origin": "https://sibling.example.org"}, 200),
+    ],
+    ids=[
+        "same-origin", "typed-url", "own-origin", "no-browser-headers", "sibling-site", "cross-site",
+        "foreign-origin", "opaque-origin", "cookie-get", "bearer-cross-site",
+    ],
+)
+def test_cookie_authenticated_writes_must_come_from_the_ui_origin(
+    db_session, monkeypatch, method, carrier, headers, status
+):
+    # Cookies ride along on requests a sibling site's page makes, so a cookie alone can't vouch for a write.
+    monkeypatch.setattr(settings, "DISABLE_AUTH", False)
+    token = make_token(db_session, ["*"], None, "session")
+    cookies, auth_headers = {
+        "cookie": ({settings.SESSION_COOKIE_NAME: token}, {}),
+        "bearer": ({}, {"Authorization": f"Bearer {token}"}),
+    }[carrier]
+    client = TestClient(csrf_probe_app(), cookies=cookies)
+
+    response = client.request(method, "/api/thing", headers=auth_headers | headers())
+
+    assert response.status_code == status

@@ -812,6 +812,25 @@ def get_me(user: User = Depends(get_current_user), db: Session = Depends(get_ses
     }
 
 
+SAFE_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
+
+
+def cross_origin_cookie_write(request: Request) -> bool:
+    """A state-changing request authenticated by cookie alone, from a page not
+    on this origin. Cookies are SameSite=Lax, which still sends them from
+    sibling subdomains. Browsers send Sec-Fetch-Site or Origin on such requests;
+    a client sending neither isn't a browser some other page could drive."""
+    if request.method in SAFE_METHODS or get_bearer_token(request):
+        return False
+    if fetch_site := request.headers.get("sec-fetch-site"):
+        return fetch_site not in ("same-origin", "none")
+    origin = request.headers.get("origin")
+    if origin is None:
+        return False
+    server = urlsplit(settings.SERVER_URL)
+    return origin != f"{server.scheme}://{server.netloc}" and urlsplit(origin).netloc != request.headers.get("host")
+
+
 class AuthenticationMiddleware(BaseHTTPMiddleware):
     """Middleware to require authentication for all endpoints except whitelisted ones."""
 
@@ -844,6 +863,9 @@ class AuthenticationMiddleware(BaseHTTPMiddleware):
                 status_code=401,
                 headers={"WWW-Authenticate": "Bearer"},
             )
+
+        if cross_origin_cookie_write(request):
+            return Response(content="Cross-origin request refused", status_code=403)
 
         # A pool checkout on the event loop blocks it until a connection is free, and
         # with the pool exhausted no finished request could then give its own back.
