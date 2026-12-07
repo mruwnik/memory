@@ -6,12 +6,14 @@ from datetime import datetime, timezone
 from typing import Any, Literal
 
 from fastmcp import FastMCP
+from fastmcp.server.dependencies import get_access_token
 from sqlalchemy import ColumnElement, Text, exists, false, or_, text, true
 from sqlalchemy import cast as sql_cast
 from sqlalchemy.dialects.postgresql import ARRAY
 from sqlalchemy.orm import selectinload
 from sqlalchemy.orm.query import RowReturningQuery
 
+from memory.agents.mcp_client import calling_run
 from memory.agents.subscription_input import new_tag, preamble, wrap_fields
 from memory.api.MCP.access import (
     ALLOWED_SENSITIVITIES,
@@ -377,7 +379,9 @@ async def upsert(
     # Get current user for creator_id
     user = get_mcp_current_user()
     creator_id = user.id if user else None
-    caller_is_admin = has_admin_scope(user) if user else False
+    # A run's input may be anyone's content, so in a run even an admin can't
+    # change who a Person is, which decides who sees what.
+    caller_is_admin = bool(user) and has_admin_scope(user) and calling_run(get_access_token()) is None
     if (user_id is not None or clear_user_id) and not caller_is_admin:
         raise PermissionError("Only an admin can set or clear a person's user link")
     if user_id is not None and clear_user_id:

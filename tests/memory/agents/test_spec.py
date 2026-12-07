@@ -99,6 +99,7 @@ def test_defaults_are_valid_on_the_default_model():
             ({"tools": [tool]}, f"tool '{tool}' can never be used inside a run")
             for tool in ("subscription_upsert", "subscription_list_all")
         ],
+        ({"tools": ["people_merge"]}, "tool 'people_merge' can never be used inside a run"),
         (
             {"mcp_servers": [{"server_id": 3, "tools": ["agent_run"]}]},
             "tool 'agent_run' on MCP server 3 can never be used inside a run",

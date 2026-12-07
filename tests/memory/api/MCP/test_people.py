@@ -17,6 +17,7 @@ from memory.api.MCP.servers.people import (
     tidbit_update,
     upsert,
 )
+from memory.agents.mcp_client import RUN_CLAIM
 from memory.common.db import connection as db_connection
 from memory.common.people_merge import REPOINTED_PERSON_COLUMNS
 from memory.common.db.models import (
@@ -204,6 +205,33 @@ async def test_upsert_create_success(db_session, admin_session):
     call_kwargs = mock_celery.send_task.call_args[1]
     assert call_kwargs["kwargs"]["content"] == "A new friend."
     assert call_kwargs["kwargs"]["tags"] == ["friend"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "change",
+    [
+        lambda user: {"user_id": user.id},
+        lambda user: {"clear_user_id": True},
+        lambda user: {"contact_info": {"email": "someone@example.com"}},
+        lambda user: {"display_name": "Someone Else"},
+        lambda user: {"aliases": ["someone"]},
+    ],
+    ids=["link-user", "unlink-user", "email", "display-name", "aliases"],
+)
+async def test_an_admins_run_cannot_change_who_a_person_is(db_session, admin_session, regular_user, sample_people, change):
+    # A Person's user link and identity fields decide who sees what, and a run's input may be anyone's content.
+    with mcp_auth_context(admin_session.token, claims={RUN_CLAIM: "run-1"}):
+        with pytest.raises(PermissionError):
+            await get_fn(upsert)(identifier="alice_chen", **change(regular_user))
+
+
+@pytest.mark.asyncio
+async def test_an_admins_run_still_updates_a_persons_other_details(db_session, admin_session, sample_people):
+    with mcp_auth_context(admin_session.token, claims={RUN_CLAIM: "run-1"}):
+        result = await get_fn(upsert)(identifier="alice_chen", contact_info={"phone": "555-9999"})
+
+    assert result["status"] == "updated"
 
 
 @pytest.mark.asyncio
