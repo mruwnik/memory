@@ -1,11 +1,18 @@
 """Tests for the MCP add_content ingest tool."""
 
+import asyncio
 import base64
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from unittest.mock import patch
 
 import pytest
 
+from memory.api.MCP.servers import ingest
 from memory.api.MCP.servers.ingest import add_content
+from memory.common import ingest_routing
+from memory.common.safe_http import NetworkPolicy, PinnedBackend
 from memory.common.db.models import APIKey
 from tests.conftest import mcp_auth_context
 
@@ -121,62 +128,110 @@ async def test_bad_type_rejected(db_session, admin_session):
             await add_content.fn(type="not-a-mime", name="a.pdf", data="YWJj")
 
 
+class Handler(BaseHTTPRequestHandler):
+    def do_GET(self):
+        if self.path == "/to-doc":
+            self.send_response(302)
+            self.send_header("Location", "/doc.pdf")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
+        if self.path not in PAGES:
+            self.send_error(404)
+            return
+        content_type, body = PAGES[self.path]
+        self.send_response(200)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        drip = self.path == "/drip.pdf"
+        for chunk in [body[i : i + 1] for i in range(len(body))] if drip else [body]:
+            try:
+                self.wfile.write(chunk)
+                self.wfile.flush()
+            except OSError:
+                return
+            time.sleep(0.2 if drip else 0)
+
+    def log_message(self, format, *args):
+        pass
+
+
+PDF = b"%PDF-1.4 content"
+PAGES = {
+    "/doc.pdf": ("application/pdf", PDF),
+    "/page.html": ("text/html; charset=utf-8", b"<html>"),
+    "/big.pdf": ("application/pdf", b"x" * 100),
+    "/drip.pdf": ("application/pdf", b"x" * 50),
+}
+
+
+@pytest.fixture
+def server(monkeypatch):
+    """A local server add_content may reach; every other destination keeps the real policy."""
+    httpd = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    httpd.daemon_threads = True
+    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+    policy = NetworkPolicy(loopback_allowed=True, public_only=True)
+    monkeypatch.setattr(ingest, "public_only_backend", lambda: PinnedBackend(policy=policy))
+    monkeypatch.setattr(ingest_routing, "max_ingest_bytes", lambda: 50)
+    monkeypatch.setattr(ingest, "download_seconds", lambda max_bytes: 1.0)
+    yield f"http://127.0.0.1:{httpd.server_port}"
+    httpd.shutdown()
+    httpd.server_close()
+
+
 @pytest.mark.asyncio
-async def test_url_fetches_and_dispatches(db_session, admin_session):
-    """URL path: fetch succeeds, content-type matches, dispatches."""
-    pdf_bytes = b"%PDF-1.4 content"
+@pytest.mark.parametrize("path", ["/doc.pdf", "/to-doc"])
+async def test_url_fetches_and_dispatches(db_session, admin_session, server, path):
     with mcp_auth_context(admin_session.token):
-        with patch(
-            "memory.api.MCP.servers.ingest.stream_download_to_bytes",
-            return_value=("application/pdf", pdf_bytes),
-        ):
-            with patch("memory.api.MCP.servers.ingest.validate_public_url"):
-                with patch("memory.api.MCP.servers.ingest.land_and_dispatch") as land:
-                    land.return_value.model_dump.return_value = {
-                        "status": "queued",
-                        "job_id": 2,
-                    }
-                    res = await add_content.fn(
-                        type="application/pdf",
-                        name="doc.pdf",
-                        url="https://example.com/doc.pdf",
-                    )
+        with patch("memory.api.MCP.servers.ingest.land_and_dispatch") as land:
+            land.return_value.model_dump.return_value = {"status": "queued", "job_id": 2}
+            res = await add_content.fn(type="application/pdf", name="doc.pdf", url=server + path)
     assert res["status"] == "queued"
-    assert land.called
+    assert land.call_args.kwargs["content"] == PDF
 
 
 @pytest.mark.asyncio
-async def test_url_content_type_mismatch_raises(db_session, admin_session):
-    """URL path: if fetched content-type doesn't match declared type, raise ValueError."""
+@pytest.mark.parametrize(
+    "path, error",
+    [
+        ("/page.html", "content-type"),
+        ("/missing.pdf", "(?i)could not fetch"),
+        ("/big.pdf", "maximum ingest size"),
+        ("/drip.pdf", "(?i)could not fetch"),
+    ],
+)
+async def test_url_fetch_problems_raise(db_session, admin_session, server, path, error):
     with mcp_auth_context(admin_session.token):
-        with patch(
-            "memory.api.MCP.servers.ingest.stream_download_to_bytes",
-            return_value=("text/html; charset=utf-8", b"<html>"),
-        ):
-            with patch("memory.api.MCP.servers.ingest.validate_public_url"):
-                with pytest.raises(ValueError, match="content-type"):
-                    await add_content.fn(
-                        type="application/pdf",
-                        name="doc.pdf",
-                        url="https://example.com/doc.pdf",
-                    )
+        with pytest.raises(ValueError, match=error):
+            await add_content.fn(type="application/pdf", name="doc.pdf", url=server + path)
 
 
 @pytest.mark.asyncio
-async def test_url_fetch_failure_raises(db_session, admin_session):
-    """URL path: None body (download failure) raises ValueError."""
+async def test_slow_url_does_not_block_the_event_loop(db_session, admin_session, server):
+    ticks = 0
+
+    async def tick():
+        nonlocal ticks
+        while True:
+            ticks += 1
+            await asyncio.sleep(0.05)
+
+    ticker = asyncio.create_task(tick())
     with mcp_auth_context(admin_session.token):
-        with patch(
-            "memory.api.MCP.servers.ingest.stream_download_to_bytes",
-            return_value=(None, None),
-        ):
-            with patch("memory.api.MCP.servers.ingest.validate_public_url"):
-                with pytest.raises(ValueError, match="(?i)could not fetch"):
-                    await add_content.fn(
-                        type="application/pdf",
-                        name="doc.pdf",
-                        url="https://example.com/doc.pdf",
-                    )
+        with pytest.raises(ValueError):
+            await add_content.fn(type="application/pdf", name="doc.pdf", url=server + "/drip.pdf")
+    ticker.cancel()
+    assert ticks > 10
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("url", ["http://127.0.0.1/doc.pdf", "http://10.0.0.1/doc.pdf", "http://169.254.169.254/"])
+async def test_private_urls_are_refused(db_session, admin_session, url):
+    with mcp_auth_context(admin_session.token):
+        with pytest.raises(ValueError, match="(?i)could not fetch"):
+            await add_content.fn(type="application/pdf", name="doc.pdf", url=url)
 
 
 @pytest.mark.asyncio

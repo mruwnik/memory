@@ -22,7 +22,8 @@ import re
 import socket
 import time
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterable
-from dataclasses import dataclass
+from contextlib import asynccontextmanager
+from dataclasses import dataclass, replace
 from typing import Any, cast
 from urllib.parse import urlparse
 
@@ -490,6 +491,27 @@ def public_http_client(
         follow_redirects=False,
         **kwargs,
     )
+
+
+def public_only_backend() -> PinnedBackend:
+    """For fetching pages and files, which are public; unlike MCP servers,
+    which users may run on their LAN."""
+    return PinnedBackend(policy=replace(default_policy(), public_only=True))
+
+
+@asynccontextmanager
+async def stream_following_redirects(
+    client: httpx.AsyncClient, url: str, max_redirects: int
+) -> AsyncIterator[httpx.Response]:
+    """GET ``url`` as a stream, following redirects; each hop dials through
+    ``client``'s transport, so every hop gets its check."""
+    for _ in range(max_redirects + 1):
+        async with client.stream("GET", url) as response:
+            if not response.is_redirect:
+                yield response
+                return
+            url = str(response.url.join(response.headers["location"]))
+    raise httpx.TooManyRedirects(f"more than {max_redirects} redirects")
 
 
 def mcp_http_client(

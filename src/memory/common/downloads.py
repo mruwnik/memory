@@ -417,6 +417,11 @@ def stream_download_to_bytes(
 MIN_DOWNLOAD_RATE = 125_000
 
 
+def download_seconds(max_bytes: int) -> float:
+    """How long a download of up to ``max_bytes`` may take in all."""
+    return max(300.0, max_bytes / MIN_DOWNLOAD_RATE)
+
+
 def stream_download_to_path(
     url: str,
     destination: pathlib.Path,
@@ -442,7 +447,7 @@ def stream_download_to_path(
     """
     destination.parent.mkdir(parents=True, exist_ok=True)
     partial = destination.with_name(f".{destination.name}.{uuid.uuid4().hex}.part")
-    deadline = time.monotonic() + (max_seconds or max(300.0, max_bytes / MIN_DOWNLOAD_RATE))
+    deadline = time.monotonic() + (max_seconds or download_seconds(max_bytes))
     try:
         with safe_get(
             url,

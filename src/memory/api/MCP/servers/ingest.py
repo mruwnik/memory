@@ -1,9 +1,11 @@
 """MCP subserver: add arbitrary content (file/page/image) by URL or upload."""
 
+import asyncio
 import base64
 import binascii
 import logging
 
+import httpx
 from fastmcp import FastMCP
 
 from memory.api import ingest_tokens
@@ -12,13 +14,38 @@ from memory.api.MCP.visibility import require_scopes, visible_when
 from memory.api.ingest import land_and_dispatch
 from memory.common import ingest_routing, settings
 from memory.common.db.connection import make_session
-from memory.common.downloads import stream_download_to_bytes
+from memory.common.downloads import DEFAULT_MAX_REDIRECTS, download_seconds
+from memory.common.safe_http import (
+    ResponseTooLarge,
+    public_http_client,
+    public_only_backend,
+    stream_following_redirects,
+)
 from memory.common.scopes import SCOPE_INGEST
-from memory.common.ssrf import validate_public_url
+from memory.common.ssrf import UnsafeURLError
 
 logger = logging.getLogger(__name__)
 
 ingest_mcp = FastMCP("memory-ingest")
+
+
+async def fetch_url(url: str, max_bytes: int) -> tuple[str, bytes]:
+    """``(content_type, body)`` of a public URL. Async with one deadline over
+    the whole fetch, so a slow server holds neither the API's event loop nor
+    the call past it."""
+    try:
+        async with asyncio.timeout(download_seconds(max_bytes)):
+            async with public_http_client(
+                backend=public_only_backend(), max_response_bytes=max_bytes
+            ) as client:
+                async with stream_following_redirects(client, url, DEFAULT_MAX_REDIRECTS) as response:
+                    response.raise_for_status()
+                    body = await response.aread()
+                    return response.headers.get("content-type", ""), body
+    except ResponseTooLarge:
+        raise ValueError("URL content exceeds the maximum ingest size.")
+    except (TimeoutError, httpx.HTTPError, UnsafeURLError):
+        raise ValueError(f"Could not fetch url: {url}")
 
 
 def upload_url_response(intent: ingest_tokens.IngestTokenPayload) -> dict:
@@ -99,17 +126,8 @@ async def add_content(
     )
 
     if url:
-        validate_public_url(url)
-        fetched_type, raw = stream_download_to_bytes(
-            url, max_bytes=ingest_routing.max_ingest_bytes(), return_content_type=True
-        )
-        if raw is None:
-            # (content_type, None) means the request succeeded but the body was
-            # rejected for size; (None, None) means the fetch itself failed.
-            if fetched_type is not None:
-                raise ValueError("URL content exceeds the maximum ingest size.")
-            raise ValueError(f"Could not fetch url: {url}")
-        norm_fetched = ingest_routing.normalize_mime(fetched_type or "")
+        fetched_type, raw = await fetch_url(url, ingest_routing.max_ingest_bytes())
+        norm_fetched = ingest_routing.normalize_mime(fetched_type)
         norm_declared = ingest_routing.normalize_mime(type)
         if norm_fetched and norm_fetched != norm_declared:
             raise ValueError(
