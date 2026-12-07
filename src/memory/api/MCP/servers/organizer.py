@@ -295,11 +295,16 @@ async def create_task(
         raise ValueError("Authentication required")
 
     # The same title from the same user is the same task; the user is part of
-    # the hash so another user's titles neither collide nor show through.
-    task_sha256 = hashlib.sha256(f"task:{user.id}:{title}".encode()).digest()
+    # the hash so another user's titles neither collide nor show through. NULs
+    # keep it apart from the title-only "task:<title>" hashes of older rows.
+    task_sha256 = hashlib.sha256(f"task\0{user.id}\0{title}".encode()).digest()
 
     with make_session() as session:
-        existing = session.query(Task).filter(Task.sha256 == task_sha256).first()
+        existing = (
+            session.query(Task)
+            .filter(Task.sha256 == task_sha256, Task.creator_id == user.id)
+            .first()
+        )
         if existing:
             return task_to_dict(existing)
 

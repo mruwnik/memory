@@ -1425,3 +1425,28 @@ async def test_same_titled_tasks_of_different_users_stay_separate(db_session, ac
 
     assert ids[owner_id] != ids[caller_id]
     assert {t.creator_id for t in db_session.query(Task).filter_by(task_title="Shared title")} == {owner_id, caller_id}
+
+
+@pytest.mark.asyncio
+async def test_create_task_never_returns_a_task_hashed_before_titles_were_per_user(db_session, access_users):
+    """A task stored under the old title-only hash can't match another user's title."""
+    from memory.api.MCP.servers.organizer import create_task
+
+    owner_id, caller_id = (u.id for u in access_users)
+    old = Task(
+        task_title=f"{caller_id}:foo", status="pending", creator_id=owner_id,
+        sha256=hashlib.sha256(f"task:{caller_id}:foo".encode()).digest(),
+    )
+    db_session.add(old)
+    db_session.commit()
+    old_id = old.id
+
+    with (
+        patch("memory.api.MCP.servers.organizer.make_session", return_value=db_session.__enter__()),
+        patch("memory.api.MCP.servers.organizer.get_mcp_current_user", return_value=_NonAdminUserStub(caller_id)),
+        patch("memory.api.MCP.servers.organizer.get_project_roles_by_user_id", return_value={}),
+    ):
+        task = await get_fn(create_task)(title="foo")
+
+    assert task["id"] != old_id
+    assert db_session.get(Task, task["id"]).creator_id == caller_id
