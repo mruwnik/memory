@@ -16,7 +16,9 @@ from sqlalchemy.orm import Session
 
 from memory.api.auth import (
     assert_can_place,
+    assert_can_place_tree,
     get_interactive_user,
+    inherited_placement,
     resolve_user_filter,
 )
 from memory.api.https_url import HttpsUrl, require_chat_url
@@ -526,7 +528,7 @@ def update_server(
     if updates.sensitivity is not None:
         server.sensitivity = updates.sensitivity
     if "project_id" in updates.model_fields_set or updates.sensitivity is not None:
-        assert_can_place(db, user, server.project_id, server.sensitivity)
+        assert_can_place_tree(db, user, server, server.channels)
     apply_llm_key(db, user, server, updates.llm_key)
 
     db.commit()
@@ -566,7 +568,7 @@ def update_channel(
     if updates.sensitivity is not None:
         channel.sensitivity = updates.sensitivity
     if "project_id" in updates.model_fields_set or updates.sensitivity is not None:
-        assert_can_place(db, user, channel.project_id, channel.sensitivity)
+        assert_can_place(db, user, *inherited_placement(channel, channel.server))
 
     db.commit()
     db.refresh(channel)

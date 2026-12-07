@@ -640,6 +640,25 @@ def assert_can_place(
         )
 
 
+def inherited_placement(child: Any, parent: Any | None) -> tuple[int | None, str]:
+    """Where a channel's content lands: its own project and sensitivity, each
+    falling back to its parent source's (as resolve_access_control does)."""
+    if parent is None:
+        return child.project_id, child.sensitivity
+    return child.project_id or parent.project_id, child.sensitivity or parent.sensitivity
+
+
+def assert_can_place_tree(db: DBSession, user: User, parent: Any, children: list[Any]) -> None:
+    """`assert_can_place` for a source and every channel that inherits from it."""
+    pairs = {(parent.project_id, parent.sensitivity)} | {
+        inherited_placement(child, parent)
+        for child in children
+        if child.project_id is None or not child.sensitivity
+    }
+    for project_id, sensitivity in pairs:
+        assert_can_place(db, user, project_id, sensitivity)
+
+
 def resolve_user_filter(
     user_id: int | None, current_user: User, db: DBSession
 ) -> int | None:

@@ -29,7 +29,9 @@ from sqlalchemy.orm.attributes import set_committed_value
 
 from memory.api.auth import (
     assert_can_place,
+    assert_can_place_tree,
     get_interactive_user,
+    inherited_placement,
     resolve_user_filter,
 )
 from memory.api.https_url import HttpsUrl, require_chat_url
@@ -787,7 +789,7 @@ def update_workspace(
     if updates.sensitivity is not None:
         workspace.sensitivity = updates.sensitivity
     if "project_id" in updates.model_fields_set or updates.sensitivity is not None:
-        assert_can_place(db, user, workspace.project_id, workspace.sensitivity)
+        assert_can_place_tree(db, user, workspace, workspace.channels)
     apply_llm_key(db, user, workspace, updates.llm_key)
     if updates.owner_id is not None and updates.owner_id != workspace.owner_id:
         workspace.owner_id = connected_member_id(db, workspace.id, updates.owner_id)
@@ -941,7 +943,7 @@ def update_channel(
     if updates.sensitivity is not None:
         channel.sensitivity = updates.sensitivity
     if "project_id" in updates.model_fields_set or updates.sensitivity is not None:
-        assert_can_place(db, user, channel.project_id, channel.sensitivity)
+        assert_can_place(db, user, *inherited_placement(channel, channel.workspace))
 
     db.commit()
     db.refresh(channel)

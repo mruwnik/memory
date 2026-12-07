@@ -3,6 +3,9 @@
 import pytest
 
 from memory.common.db.models import Person, Team
+from memory.common.db.models.beeper import BeeperAccount, BeeperChat, BeeperNetwork
+from memory.common.db.models.discord import DiscordBot, DiscordChannel, DiscordServer
+from memory.common.db.models.slack import SlackApp, SlackChannel, SlackUserCredentials, SlackWorkspace
 from memory.common.db.models.sources import (
     CalendarAccount,
     EmailAccount,
@@ -88,3 +91,58 @@ def test_a_contributor_files_sources_only_at_sensitivities_their_role_allows(
     response = member_client.patch(path, json={k: values[k] for k in fields[project]})
 
     assert response.status_code == status
+
+
+def discord(db, user_id, project_id, child_sensitivity) -> tuple[str, str]:
+    bot = DiscordBot(id=501, application_id=501, name="bot")
+    bot.created_by_user_id = user_id
+    server = DiscordServer(id=502, name="S", bot_id=501, verified=True, project_id=project_id)
+    db.add_all([bot, server])
+    db.flush()
+    db.add(DiscordChannel(id=503, name="c", channel_type="text", server_id=502, sensitivity=child_sensitivity))
+    db.commit()
+    return "/discord/servers/502", "/discord/channels/503"
+
+
+def slack(db, user_id, project_id, child_sensitivity) -> tuple[str, str]:
+    app = SlackApp(client_id="app-place", name="app", setup_state="live", created_by_user_id=user_id)
+    db.add_all([app, SlackWorkspace(id="T0PLACE", name="W", owner_id=user_id, project_id=project_id)])
+    db.flush()
+    credentials = SlackUserCredentials(slack_app_id=app.id, workspace_id="T0PLACE", user_id=user_id, scopes=[])
+    credentials.access_token = "xoxp-x"
+    db.add(credentials)
+    db.add(SlackChannel(id="C0PLACE", workspace_id="T0PLACE", name="c", channel_type="channel", sensitivity=child_sensitivity))
+    db.commit()
+    return "/slack/workspaces/T0PLACE", "/slack/channels/C0PLACE"
+
+
+def beeper(db, user_id, project_id, child_sensitivity) -> tuple[str, str]:
+    account = BeeperAccount(created_by_user_id=user_id, server_url="http://beeper-place:23373")
+    network = BeeperNetwork(account=account, network_account_id="n", network="signal", project_id=project_id)
+    chat = BeeperChat(network=network, chat_id="!c", sensitivity=child_sensitivity)
+    db.add_all([account, network, chat])
+    db.commit()
+    return f"/beeper/networks/{network.id}", f"/beeper/chats/{chat.id}"
+
+
+TREES = [discord, slack, beeper]
+
+
+@pytest.mark.parametrize("tree", TREES)
+@pytest.mark.parametrize("sensitivity, status", [("basic", 200), ("confidential", 403)])
+def test_a_channel_without_a_project_is_checked_in_its_parents_project(
+    member_client, db_session, user, projects, tree, sensitivity, status
+):
+    _, child = tree(db_session, user.id, projects[0], "basic")
+
+    assert member_client.patch(child, json={"sensitivity": sensitivity}).status_code == status
+
+
+@pytest.mark.parametrize("tree", TREES)
+@pytest.mark.parametrize("child_sensitivity, status", [("basic", 200), ("confidential", 403)])
+def test_moving_a_source_checks_the_channels_that_follow_it(
+    member_client, db_session, user, projects, tree, child_sensitivity, status
+):
+    parent, _ = tree(db_session, user.id, None, child_sensitivity)
+
+    assert member_client.patch(parent, json={"project_id": projects[0]}).status_code == status
