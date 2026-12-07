@@ -23,6 +23,7 @@ a new, empty `## Unreleased` above it.
 ## Unreleased
 
 ### Changes
+- `core_fetch_file` returns text files inside an untrusted-data block, like `core_fetch` and search, so stored text isn't read as instructions; the web UI unwraps it as before.
 - `core_fetch_file` applies its 10 MiB limit to text files too, checked before the file is read.
 - Each email account stores its own copy of mail, deduplicated by Message-ID within that account only, so mail another account (or another user) stored first under the same Message-ID no longer stops it being stored.
 - Signatures, nonces and tokens containing non-ASCII characters are rejected like any other mismatch instead of causing a server error.
