@@ -23,6 +23,7 @@ a new, empty `## Unreleased` above it.
 ## Unreleased
 
 ### Changes
+- OAuth client registration and authorization accept only the documented connector callback paths on claude.ai, claude.com and chatgpt.com, not any page on those hosts. Grok is no longer allowed by default: operators who use its connector add `https://grok.com` to `OAUTH_REDIRECT_URI_ALLOWLIST`.
 - Images build on `python:3.12-slim-trixie` (OpenSSL 3.5, hybrid post-quantum TLS) instead of the floating `3.12-slim` tag.
 - Caddy on AWS boxes requests P-384 certificates instead of P-256. `configure.sh` reloads Caddy once on the first nightly run after this release; existing P-256 certs are replaced at their next renewal.
 - Account, credential and source-configuration REST routes accept only web-UI logins, not sessions held by other OAuth clients (MCP connectors) or agent runs; an admin can no longer reset their own password through the admin reset (use change password).

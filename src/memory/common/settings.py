@@ -46,14 +46,16 @@ def secret_env(key: str, default: str = "") -> str:
 # Loopback: RFC 8252 native-app clients (Claude Code/Desktop, Cursor,
 # mcp-inspector) bind an ephemeral localhost port for the OAuth redirect, so the
 # port is unknowable at config time and the matcher relaxes loopback to
-# (scheme, host). The rest are the hosted chat apps' connector callbacks.
+# (scheme, host). The rest are the hosted chat apps' documented connector
+# callbacks, matched by exact path because those hosts also serve pages their
+# users publish; a trailing ``/*`` stands for one opaque path segment.
 OAUTH_REDIRECT_DEFAULTS = [
     "http://localhost",
     "http://127.0.0.1",
-    "https://claude.ai",
-    "https://claude.com",
-    "https://chatgpt.com",
-    "https://grok.com",
+    "https://claude.ai/api/mcp/auth_callback",
+    "https://claude.com/api/mcp/auth_callback",
+    "https://chatgpt.com/connector_platform_oauth_redirect",
+    "https://chatgpt.com/connector/oauth/*",
 ]
 
 
@@ -379,9 +381,11 @@ MAX_NON_PREVIEW_LENGTH = int(os.getenv("MAX_NON_PREVIEW_LENGTH", 2000))
 SERVER_URL = os.getenv("SERVER_URL", "http://localhost:8000")
 
 # OAuth settings
-# Comma-separated list of redirect-URI origins permitted in dynamic client
+# Comma-separated list of redirect URIs permitted in dynamic client
 # registration, ADDED to the always-present defaults (see
-# OAUTH_REDIRECT_DEFAULTS) so adding a web origin can't lock out other clients. Set to "*" to allow any redirect_uri (not recommended for production).
+# OAUTH_REDIRECT_DEFAULTS) so adding a web origin can't lock out other clients.
+# An entry without a path allows its whole origin; one with a path allows only
+# that path. Set to "*" to allow any redirect_uri (not recommended for production).
 # Example: "https://app.example.com"
 OAUTH_REDIRECT_URI_ALLOWLIST: list[str] = build_redirect_allowlist(
     os.getenv("OAUTH_REDIRECT_URI_ALLOWLIST", ""), SERVER_URL

@@ -1,12 +1,13 @@
 import asyncio
 import functools
 import logging
+import re
 import secrets
 from collections.abc import Callable
 from datetime import datetime, timedelta, timezone
 from types import CoroutineType
 from typing import Any, Optional, ParamSpec, TypeVar, cast
-from urllib.parse import parse_qs, urlencode, urlparse, urlunparse
+from urllib.parse import parse_qs, urlencode, urlparse, urlsplit, urlunparse
 
 from fastmcp.server.auth import OAuthProvider
 from fastmcp.server.auth.auth import AccessToken as FastMCPAccessToken  # type: ignore[reportPrivateImportUsage]
@@ -73,31 +74,50 @@ def token_id(token: str) -> str:
 # mcp-inspector, …) bind a loopback HTTP listener on an OS-assigned ephemeral
 # port and use that port in the redirect_uri. The port is unknowable at
 # allowlist-config time, so we match loopback by (scheme, host) and ignore
-# the port. Non-loopback hosts retain strict (scheme, host, port) matching
-# so the localhost.evil.com / 127.0.0.1.evil.com lookalikes the original
-# fix targeted are still rejected.
+# the port. Non-loopback hosts keep strict (scheme, host, port) matching so
+# lookalikes such as localhost.evil.com are rejected.
 LOOPBACK_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
+# One path segment that cannot climb out of its parent once a browser resolves it.
+OPAQUE_SEGMENT = re.compile(r"[A-Za-z0-9_-]+")
 
 
-def is_redirect_uri_allowed(
-    uri_origin: tuple[str, str, int | None],
-    allowed_origins: set[tuple[str, str, int | None]],
-) -> bool:
-    """Decide whether ``uri_origin`` matches any entry in ``allowed_origins``.
-
-    Loopback hosts (localhost, 127.0.0.1, ::1) match port-agnostically when
-    an allowlist entry exists for the same (scheme, host); all other origins
-    require an exact (scheme, host, port) tuple match.
-    """
-    if uri_origin in allowed_origins:
+def same_origin(uri: str, entry: str) -> bool:
+    uri_origin, entry_origin = origin_of(uri), origin_of(entry)
+    if uri_origin == entry_origin:
         return True
     scheme, host, _ = uri_origin
-    if host not in LOOPBACK_HOSTS:
-        return False
-    return any(
-        a_scheme == scheme and a_host == host
-        for (a_scheme, a_host, _) in allowed_origins
-    )
+    return host in LOOPBACK_HOSTS and (scheme, host) == entry_origin[:2]
+
+
+def is_redirect_uri_allowed(uri: str, allowlist: list[str]) -> bool:
+    """Whether ``uri`` matches an entry of ``allowlist``.
+
+    An entry without a path allows any URI on its origin (loopback on any
+    port). An entry with a path allows exactly that path with no query or
+    fragment; a trailing ``/*`` allows one opaque segment in its place.
+    """
+    parts = urlsplit(uri)
+    has_extras = bool(parts.query or parts.fragment)
+
+    def matches(entry: str) -> bool:
+        if not same_origin(uri, entry):
+            return False
+        path = urlsplit(entry).path
+        if path in ("", "/"):
+            return True
+        if has_extras:
+            return False
+        if path.endswith("/*"):
+            prefix = path[:-1]
+            return parts.path.startswith(prefix) and bool(OPAQUE_SEGMENT.fullmatch(parts.path[len(prefix):]))
+        return parts.path == path
+
+    return any(matches(entry) for entry in allowlist)
+
+
+def redirect_allowed(uri: str) -> bool:
+    allowlist = settings.OAUTH_REDIRECT_URI_ALLOWLIST
+    return allowlist == ["*"] or is_redirect_uri_allowed(uri, allowlist)
 
 
 def is_misplaced_on_web_ui_origin(uri: str) -> bool:
@@ -458,17 +478,11 @@ class SimpleOAuthProvider(OAuthProvider):
     def register_client(self, client_info: OAuthClientInformationFull):
         """Register a new OAuth client.
 
-        Validates that every redirect_uri's *origin* (scheme + host + port)
-        matches one in the allowlist exactly, to prevent authorization-code
-        phishing via open dynamic client registration. Comparing parsed
-        origins rather than string prefixes is load-bearing: a prefix
-        match would let an attacker register ``http://localhost.evil.com/cb``
-        against an ``http://localhost`` allowlist entry and harvest auth
-        codes.
-
-        Configure OAUTH_REDIRECT_URI_ALLOWLIST (comma-separated URIs) to
-        expand the default localhost-only allowlist.  ``*`` disables the
-        check entirely (logged at startup-time so leaks are visible).
+        Every redirect_uri must match OAUTH_REDIRECT_URI_ALLOWLIST (see
+        is_redirect_uri_allowed), so open dynamic registration can't send
+        authorization codes to a page an attacker picks. Origins are compared
+        parsed, never as string prefixes, so ``http://localhost.evil.com``
+        doesn't pass for ``http://localhost``. ``*`` disables the check.
         """
         with_userinfo = [str(uri) for uri in client_info.redirect_uris or [] if has_userinfo(str(uri))]
         if with_userinfo:
@@ -484,30 +498,19 @@ class SimpleOAuthProvider(OAuthProvider):
                 "registration accepts any redirect_uri. This is unsafe in "
                 "production."
             )
-        else:
-            allowed_origins = {origin_of(p) for p in allowlist}
-            for uri in client_info.redirect_uris or []:
-                uri_str = str(uri)
-                if not is_redirect_uri_allowed(
-                    origin_of(uri_str), allowed_origins
-                ):
-                    logger.warning(
-                        "Rejected OAuth client registration: redirect_uri %r "
-                        "origin not in allowlist %r",
-                        uri_str,
-                        allowlist,
-                    )
-                    # RFC 7591 §3.2.2: invalid_redirect_uri is a 400 with a
-                    # structured error body. The SDK's register handler
-                    # turns RegistrationError into the right response;
-                    # raising plain ValueError became an unhandled 500.
-                    raise RegistrationError(
-                        error="invalid_redirect_uri",
-                        error_description=(
-                            f"redirect_uri {uri_str!r} is not permitted. "
-                            "Set OAUTH_REDIRECT_URI_ALLOWLIST to allow additional URIs."
-                        ),
-                    )
+        refused = [str(uri) for uri in client_info.redirect_uris or [] if not redirect_allowed(str(uri))]
+        if refused:
+            logger.warning("Rejected OAuth client registration: redirect_uri not in allowlist")
+            # RFC 7591 §3.2.2: invalid_redirect_uri is a 400 with a
+            # structured error body. The SDK's register handler turns
+            # RegistrationError into that; a plain ValueError became a 500.
+            raise RegistrationError(
+                error="invalid_redirect_uri",
+                error_description=(
+                    f"redirect_uri {refused[0]!r} is not permitted. "
+                    "Set OAUTH_REDIRECT_URI_ALLOWLIST to allow additional URIs."
+                ),
+            )
 
         misplaced = [
             str(uri) for uri in client_info.redirect_uris or [] if is_misplaced_on_web_ui_origin(str(uri))
@@ -571,7 +574,11 @@ class SimpleOAuthProvider(OAuthProvider):
             )
             raise ValueError(f"Invalid redirect_uri: {redirect_uri_str}")
         # Registration refuses these; this catches clients stored before it did.
-        if has_userinfo(redirect_uri_str) or is_misplaced_on_web_ui_origin(redirect_uri_str):
+        if (
+            has_userinfo(redirect_uri_str)
+            or is_misplaced_on_web_ui_origin(redirect_uri_str)
+            or not redirect_allowed(redirect_uri_str)
+        ):
             raise AuthorizeError(
                 error="unauthorized_client",
                 error_description="This client may not redirect to that page on this server.",

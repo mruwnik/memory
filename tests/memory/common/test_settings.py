@@ -60,14 +60,6 @@ def test_build_redirect_allowlist_empty_returns_defaults():
     assert build_redirect_allowlist("") == OAUTH_REDIRECT_DEFAULTS
 
 
-@pytest.mark.parametrize(
-    "origin",
-    ["http://localhost", "http://127.0.0.1", "https://claude.ai", "https://claude.com", "https://chatgpt.com", "https://grok.com"],
-)
-def test_build_redirect_allowlist_allows_loopback_and_hosted_connectors_unconfigured(origin):
-    assert origin in build_redirect_allowlist("")
-
-
 def test_build_redirect_allowlist_adds_origin_to_defaults():
     assert build_redirect_allowlist("https://app.example.com") == [
         *OAUTH_REDIRECT_DEFAULTS,
