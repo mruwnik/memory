@@ -688,6 +688,28 @@ async def test_a_run_cannot_ask_to_notify(db_session, admin_user, admin_session,
     assert db_session.query(AgentRun).count() == 1
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "tool,arguments",
+    [
+        ("teams_upsert", {"name": "t"}),
+        ("teams_team_add_member", {"team": "t", "person": "p"}),
+        ("teams_team_remove_member", {"team": "t", "person": "p"}),
+        ("projects_upsert", {"title": "p"}),
+        ("projects_delete", {"project_id": 1}),
+        ("people_delete", {"identifier": "p"}),
+        ("people_merge", {"identifiers": ["a", "b"]}),
+    ],
+)
+async def test_runs_cannot_change_access(db_session, admin_user, admin_session, tool, arguments):
+    parent = calling_parent(db_session, admin_user)
+
+    text, is_error = await call_as_run(admin_session.token, parent.id, tool, arguments)
+
+    assert is_error
+    assert "can't be called inside an agent run" in text
+
+
 def ended_run(db, user, status="done", **fields) -> AgentRun:
     r = AgentRun(
         user_id=user.id,

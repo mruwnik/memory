@@ -19,6 +19,7 @@ from fastmcp import FastMCP
 from sqlalchemy import func
 from sqlalchemy.orm import Session as DBSession, selectinload
 
+from memory.agents.mcp_client import refuse_in_run
 from memory.api.MCP.access import get_mcp_current_user
 from memory.api.MCP.visibility import READ_ONLY, require_scopes, visible_when
 from memory.common.access_control import (
@@ -576,6 +577,7 @@ async def upsert(
     Returns:
         Created/updated project data, or error if validation fails
     """
+    refuse_in_run()
     with make_session() as session:
         user = get_mcp_current_user(session)
         if not user:
@@ -1219,6 +1221,7 @@ async def delete(
     Returns:
         Deletion status, or error if not found/accessible/GitHub-backed
     """
+    refuse_in_run()
     logger.info(f"MCP: Deleting project: {project_id}")
 
     with make_session() as session:

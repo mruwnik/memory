@@ -12,7 +12,7 @@ from sqlalchemy.dialects.postgresql import ARRAY
 from sqlalchemy.orm import selectinload
 from sqlalchemy.orm.query import RowReturningQuery
 
-from memory.agents.mcp_client import in_run
+from memory.agents.mcp_client import in_run, refuse_in_run
 from memory.agents.subscription_input import new_tag, preamble, wrap_fields
 from memory.api.MCP.access import (
     ALLOWED_SENSITIVITIES,
@@ -757,6 +757,7 @@ async def delete(identifier: str) -> dict:
     Returns:
         Confirmation of deletion
     """
+    refuse_in_run()
     logger.info(f"MCP: Deleting person: {identifier}")
 
     # Only admins can delete people
@@ -818,6 +819,7 @@ async def merge(
     Returns:
         Summary of the merge operation including counts of updated records.
     """
+    refuse_in_run()
     logger.info(f"MCP: Merging people: {identifiers} -> {primary_identifier or identifiers[0]}")
 
     if len(identifiers) < 2:

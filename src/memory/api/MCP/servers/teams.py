@@ -10,6 +10,7 @@ from sqlalchemy import Text, cast, or_, select
 from sqlalchemy.dialects.postgresql import ARRAY as PG_ARRAY
 from sqlalchemy.orm import Session, scoped_session, selectinload
 
+from memory.agents.mcp_client import refuse_in_run
 from memory.api.MCP.access import get_mcp_current_user
 from memory.api.MCP.audit import audit_call
 from memory.api.MCP.visibility import READ_ONLY, require_scopes, visible_when
@@ -236,6 +237,7 @@ async def upsert(
     Returns:
         Dict with team data and membership changes
     """
+    refuse_in_run()
     derived_slug = not slug
     slug = slug or make_slug(name)
     if not slug:
@@ -530,6 +532,7 @@ async def team_add_member(
     Returns:
         Result, or error if team not found/accessible
     """
+    refuse_in_run()
     logger.info(f"MCP: Adding {person} to team {team}")
 
     if role not in ("member", "lead", "admin"):
@@ -615,6 +618,7 @@ async def team_remove_member(
     Returns:
         Result, or error if team not found/accessible
     """
+    refuse_in_run()
     logger.info(f"MCP: Removing {person} from team {team}")
 
     with make_session() as session:

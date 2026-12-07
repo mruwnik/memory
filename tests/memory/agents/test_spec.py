@@ -101,7 +101,15 @@ def test_defaults_are_valid_on_the_default_model():
         ],
         *[
             ({"tools": [tool]}, f"tool '{tool}' can never be used inside a run")
-            for tool in ("people_merge", "people_delete")
+            for tool in (
+                "teams_upsert",
+                "teams_team_add_member",
+                "teams_team_remove_member",
+                "projects_upsert",
+                "projects_delete",
+                "people_merge",
+                "people_delete",
+            )
         ],
         (
             {"mcp_servers": [{"server_id": 3, "tools": ["agent_run"]}]},

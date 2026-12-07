@@ -38,6 +38,13 @@ def in_run() -> bool:
     return calling_run(get_access_token()) is not None
 
 
+def refuse_in_run() -> None:
+    """Refuse a tool that changes who can see what (spec.DENIED_TOOLS); the spec
+    deny list keeps runs from being given it, this refuses it if one is anyway."""
+    if in_run():
+        raise PermissionError("this tool can't be called inside an agent run")
+
+
 @dataclass(frozen=True)
 class ToolInfo:
     name: str
