@@ -40,8 +40,12 @@ PARENT_GROWTH_MIB = 100
 LINUX_ONLY = pytest.mark.skipif(sys.platform != "linux", reason="memory limits are Linux-only")
 
 
+# ru_maxrss is in bytes on macOS, KiB on Linux.
+RSS_UNITS_PER_MIB = 1024 * 1024 if sys.platform == "darwin" else 1024
+
+
 def peak_rss_mib() -> int:
-    return resource.getrusage(resource.RUSAGE_SELF).ru_maxrss // 1024
+    return resource.getrusage(resource.RUSAGE_SELF).ru_maxrss // RSS_UNITS_PER_MIB
 
 
 @contextmanager
