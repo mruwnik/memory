@@ -924,8 +924,7 @@ class SimpleOAuthProvider(OAuthProvider):
                 logger.error(f"Refresh token not found: {token_id(refresh_token.token)}")
                 raise GrantError("invalid_grant", "Invalid refresh token")
 
-            # Tokens granted before the redirect rules tightened would otherwise
-            # outlive them: authorize() is the only other place they're checked.
+            # Grants made before the redirect rules tightened would otherwise outlive them.
             if client_redirects_refused(client):
                 logger.warning("Refresh refused: client %s has a refused redirect URI", client.client_id)
                 revoke_refresh_token_family(
