@@ -12,6 +12,7 @@ from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 from cryptography.hazmat.primitives.kdf.pbkdf2 import PBKDF2HMAC
 
+
 def same_secret(a: str, b: str) -> bool:
     """Constant-time equality of two strings. ``hmac.compare_digest`` raises on
     non-ASCII ``str``, which callers would turn into a 500 on hostile input."""

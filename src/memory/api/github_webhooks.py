@@ -25,6 +25,7 @@ from sqlalchemy.orm import Session
 
 from memory.api.request_body import read_request_body_with_cap
 from memory.common import settings
+from memory.common.crypto import same_secret
 from memory.common.db.connection import get_session
 from memory.common.db.models import GithubItem
 from memory.common.db.models.events import NO_ITEM_TYPE, NOT_COLLECTED, STORED, record_raw_event
@@ -40,7 +41,7 @@ SIGNATURE_FORMAT = re.compile(r"sha256=[0-9a-f]{64}")
 
 def signature_matches(secret: str, body: bytes, signature: str) -> bool:
     expected = "sha256=" + hmac.new(secret.encode(), body, hashlib.sha256).hexdigest()
-    return hmac.compare_digest(expected.encode(), signature.encode())
+    return same_secret(expected, signature)
 
 
 def accepted(status: str, **extra: Any) -> JSONResponse:

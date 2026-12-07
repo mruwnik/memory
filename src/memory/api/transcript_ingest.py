@@ -29,6 +29,7 @@ from memory.api.meetings import MAX_TRANSCRIPT_SIZE
 from memory.api.request_body import read_request_body_with_cap
 from memory.common.celery_app import INGEST_TRANSCRIPT_MEETING, PROCESS_MEETING
 from memory.common.celery_app import app as celery_app
+from memory.common.crypto import same_secret
 from memory.common.db.connection import get_session
 from memory.common.db.models import Event, JobType
 from memory.common.db.models.events import NO_ITEM_TYPE, NOT_COLLECTED, REJECTED, STORED, record_raw_event
@@ -97,12 +98,12 @@ def secret_matches(secret: str, body: bytes, request: Request) -> bool:
     if signature:
         expected = hmac.new(secret.encode(), body, hashlib.sha256).hexdigest()
         presented = signature.removeprefix("sha256=").lower()
-        return hmac.compare_digest(expected.encode(), presented.encode())
+        return same_secret(expected, presented)
 
     scheme, _, token = request.headers.get("authorization", "").partition(" ")
     if scheme.lower() != "bearer" or not token:
         return False
-    return hmac.compare_digest(secret.encode(), token.encode())
+    return same_secret(secret, token)
 
 
 # Records, committed, the push's raw event with an outcome (and whether the task it

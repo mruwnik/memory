@@ -5,7 +5,6 @@ via MCP tools in memory.api.MCP.servers.polling.
 """
 
 import html
-import secrets
 from collections import defaultdict
 from datetime import datetime, timezone
 from typing import Any
@@ -15,6 +14,7 @@ from pydantic import BaseModel
 from sqlalchemy.orm import Session as DBSession
 
 from memory.api.auth import get_session_user
+from memory.common.crypto import same_secret
 from memory.common.db.connection import get_session
 from memory.common.db.models import (
     AvailabilityPoll,
@@ -435,7 +435,7 @@ def update_response(
     if not response or response.poll_id != poll.id:
         raise HTTPException(status_code=404, detail="Response not found")
 
-    if not secrets.compare_digest(response.edit_token_hash, hash_token(x_edit_token)):
+    if not same_secret(response.edit_token_hash, hash_token(x_edit_token)):
         raise HTTPException(status_code=403, detail="Invalid edit token")
 
     if not poll.is_open:
