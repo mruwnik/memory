@@ -19,7 +19,12 @@ from memory.api.google_drive import (
     ReauthorizeRequest,
 )
 from memory.common import settings
-from memory.common.db.models.sources import GoogleAccount
+from memory.common.db.models.sources import (
+    GoogleAccount,
+    GoogleFolder,
+    GoogleOAuthConfig,
+    Project,
+)
 
 
 def test_get_available_scopes_returns_all_scopes():
@@ -284,8 +289,6 @@ def test_reauthorize_without_scopes_uses_defaults(mock_state, mock_flow_class, m
 def test_google_authorize_ignores_invalid_scope_keys():
     """Test that invalid scope keys are silently ignored."""
     # This is a unit test of the scope building logic
-    from memory.api.google_drive import AVAILABLE_GOOGLE_SCOPES, BASE_GOOGLE_SCOPES
-
     scopes = ["drive", "invalid_scope", "gmail_send"]
 
     requested_scopes = BASE_GOOGLE_SCOPES.copy()
@@ -485,8 +488,6 @@ def _credentials_json_bytes() -> bytes:
 
 def test_upload_oauth_config_forbidden_for_non_admin(regular_client, db_session):
     """A non-admin user must not be able to overwrite the global Google OAuth config."""
-    from memory.common.db.models.sources import GoogleOAuthConfig
-
     response = regular_client.post(
         "/google-drive/config",
         files={"file": ("creds.json", _credentials_json_bytes(), "application/json")},
@@ -504,8 +505,6 @@ def test_upload_oauth_config_forbidden_for_non_admin(regular_client, db_session)
 
 def test_delete_oauth_config_forbidden_for_non_admin(regular_client, db_session):
     """A non-admin user must not be able to delete the global Google OAuth config."""
-    from memory.common.db.models.sources import GoogleOAuthConfig
-
     config = GoogleOAuthConfig(
         name="default",
         client_id="legit-client-id",
@@ -529,8 +528,6 @@ def test_delete_oauth_config_forbidden_for_non_admin(regular_client, db_session)
 
 def test_upload_oauth_config_allowed_for_admin(client, db_session):
     """Admin (default test client uses scopes=['*']) can write the OAuth config."""
-    from memory.common.db.models.sources import GoogleOAuthConfig
-
     response = client.post(
         "/google-drive/config",
         files={"file": ("creds.json", _credentials_json_bytes(), "application/json")},
@@ -549,8 +546,6 @@ def test_upload_oauth_config_allowed_for_admin(client, db_session):
 
 def test_delete_oauth_config_allowed_for_admin(client, db_session):
     """Admin can delete the OAuth config."""
-    from memory.common.db.models.sources import GoogleOAuthConfig
-
     config = GoogleOAuthConfig(
         name="default",
         client_id="legit-client-id",
@@ -573,8 +568,6 @@ def test_delete_oauth_config_allowed_for_admin(client, db_session):
 
 
 def test_list_accounts_reports_folder_sync_failure(client, db_session, user):
-    from memory.common.db.models.sources import GoogleAccount, GoogleFolder
-
     since = datetime(2026, 10, 20, tzinfo=timezone.utc)
     account = GoogleAccount(user_id=user.id, name="Drive", email="drive@example.com")
     db_session.add(
@@ -631,8 +624,6 @@ def test_browsing_drive_holds_no_transaction(client, db_session, user, folder_id
 def test_update_folder_null_clears_project_and_omitted_keeps_it(
     client, db_session, user, body, keeps_project
 ):
-    from memory.common.db.models.sources import GoogleAccount, GoogleFolder, Project
-
     project = Project(title="Drive project", state="open")
     account = GoogleAccount(user_id=user.id, name="Drive", email="drive@example.com")
     folder = GoogleFolder(account=account, folder_id="f", folder_name="F", project=project)
@@ -649,8 +640,6 @@ def test_update_folder_null_clears_project_and_omitted_keeps_it(
 
 
 def test_update_folder_refuses_an_unknown_sensitivity(client, db_session, user):
-    from memory.common.db.models.sources import GoogleAccount, GoogleFolder
-
     account = GoogleAccount(user_id=user.id, name="Drive", email="drive@example.com")
     folder = GoogleFolder(account=account, folder_id="f", folder_name="F")
     db_session.add(folder)
@@ -664,8 +653,6 @@ def test_update_folder_refuses_an_unknown_sensitivity(client, db_session, user):
 
 
 def test_google_callback_escapes_error():
-    from memory.api.google_drive import google_callback
-
     response = google_callback(request=Mock(), error="<script>x</script>")
 
     assert "<script>x" not in bytes(response.body).decode()
