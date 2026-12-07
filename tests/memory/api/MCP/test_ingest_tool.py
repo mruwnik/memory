@@ -131,9 +131,9 @@ async def test_bad_type_rejected(db_session, admin_session):
 
 class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
-        if self.path == "/to-doc":
+        if self.path in REDIRECTS:
             self.send_response(302)
-            self.send_header("Location", "/doc.pdf")
+            self.send_header("Location", REDIRECTS[self.path])
             self.send_header("Content-Length", "0")
             self.end_headers()
             return
@@ -159,6 +159,10 @@ class Handler(BaseHTTPRequestHandler):
 
 
 PDF = b"%PDF-1.4 content"
+REDIRECTS = {
+    "/to-doc": "/doc.pdf",
+    "/to-bad-idna": "http://xn--a.com/doc.pdf",
+}
 PAGES = {
     "/doc.pdf": ("application/pdf", PDF),
     "/page.html": ("text/html; charset=utf-8", b"<html>"),
@@ -200,6 +204,7 @@ async def test_url_fetches_and_dispatches(db_session, admin_session, server, pat
         ("/page.html", "content-type"),
         ("/missing.pdf", "(?i)could not fetch"),
         ("/big.pdf", "maximum ingest size"),
+        ("/to-bad-idna", "(?i)could not fetch"),
     ],
 )
 async def test_url_fetch_problems_raise(db_session, admin_session, server, path, error):
@@ -227,8 +232,17 @@ async def test_slow_url_does_not_block_the_event_loop(db_session, admin_session,
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("url", ["http://127.0.0.1/doc.pdf", "http://10.0.0.1/doc.pdf", "http://169.254.169.254/"])
-async def test_private_urls_are_refused(db_session, admin_session, url):
+@pytest.mark.parametrize(
+    "url",
+    [
+        "http://127.0.0.1/doc.pdf",
+        "http://10.0.0.1/doc.pdf",
+        "http://169.254.169.254/",
+        "http://[::1/doc.pdf",
+        "http://xn--a.com/doc.pdf",
+    ],
+)
+async def test_private_or_malformed_urls_are_refused(db_session, admin_session, url):
     with mcp_auth_context(admin_session.token):
         with pytest.raises(ValueError, match="(?i)could not fetch"):
             await add_content.fn(type="application/pdf", name="doc.pdf", url=url)

@@ -70,7 +70,8 @@ async def fetch_url(url: str, max_bytes: int) -> tuple[str, bytes]:
                     return response.headers.get("content-type", ""), body
     except ResponseTooLarge:
         raise ValueError("URL content exceeds the maximum ingest size.")
-    except (TimeoutError, httpx.HTTPError, UnsafeURLError):
+    # InvalidURL and UnicodeError (IDNA): malformed caller URLs or Location headers.
+    except (TimeoutError, httpx.HTTPError, httpx.InvalidURL, UnicodeError, UnsafeURLError):
         raise ValueError(f"Could not fetch url: {url}")
 
 
