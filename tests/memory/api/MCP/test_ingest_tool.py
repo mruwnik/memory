@@ -200,7 +200,6 @@ async def test_url_fetches_and_dispatches(db_session, admin_session, server, pat
         ("/page.html", "content-type"),
         ("/missing.pdf", "(?i)could not fetch"),
         ("/big.pdf", "maximum ingest size"),
-        ("/drip.pdf", "(?i)could not fetch"),
     ],
 )
 async def test_url_fetch_problems_raise(db_session, admin_session, server, path, error):
@@ -221,7 +220,7 @@ async def test_slow_url_does_not_block_the_event_loop(db_session, admin_session,
 
     ticker = asyncio.create_task(tick())
     with mcp_auth_context(admin_session.token):
-        with pytest.raises(ValueError):
+        with pytest.raises(ValueError, match="(?i)could not fetch"):
             await add_content.fn(type="application/pdf", name="doc.pdf", url=server + "/drip.pdf")
     ticker.cancel()
     assert ticks > 10
@@ -288,10 +287,8 @@ def user_tokens(db, count: int) -> list[str]:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("calls_per_user", [1, 2])
-async def test_url_ingests_beyond_the_limit_wait_their_turn(db_session, monkeypatch, calls_per_user):
-    # Each holds up to max_ingest_bytes in memory until it has landed; a
-    # user's own run one at a time.
+async def test_url_ingests_beyond_the_limit_wait_their_turn(db_session, monkeypatch):
+    # Each holds up to max_ingest_bytes in memory until it has landed.
     active, peak = 0, 0
 
     async def slow_fetch(url, max_bytes):
@@ -311,9 +308,9 @@ async def test_url_ingests_beyond_the_limit_wait_their_turn(db_session, monkeypa
             return asyncio.create_task(add_content.fn(type="application/pdf", name="d.pdf", url=f"https://example.com/{i}.pdf"))
 
     tokens = user_tokens(db_session, 5)
-    results = await asyncio.gather(*(start(t, i) for t in tokens for i in range(calls_per_user)))
+    results = await asyncio.gather(*(start(t, i) for i, t in enumerate(tokens)))
 
-    assert ([r["status"] for r in results], peak) == (["queued"] * 5 * calls_per_user, 2)
+    assert ([r["status"] for r in results], peak) == (["queued"] * 5, 2)
 
 
 @pytest.mark.asyncio
@@ -346,3 +343,33 @@ async def test_one_users_slow_url_ingests_leave_a_slot_for_others(
     await asyncio.gather(*slow)
 
     assert done == {other}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("same_user", [True, False])
+async def test_url_ingest_refuses_when_no_slot_frees_up_in_time(
+    db_session, admin_session, user_session, monkeypatch, same_user
+):
+    release = asyncio.Event()
+
+    async def fetch(url, max_bytes):
+        await release.wait()
+        return "application/pdf", PDF
+
+    monkeypatch.setattr(ingest, "URL_INGESTS", asyncio.Semaphore(1))
+    monkeypatch.setattr(ingest, "URL_SLOT_WAIT_SECONDS", 0.1)
+    monkeypatch.setattr(ingest, "fetch_url", fetch)
+    monkeypatch.setattr(ingest, "land_and_dispatch", landed_on([]))
+
+    def start(session):
+        with mcp_auth_context(session.token):
+            return asyncio.create_task(add_content.fn(type="application/pdf", name="d.pdf", url="https://example.com/d.pdf"))
+
+    holder = start(admin_session)
+    await asyncio.sleep(0.02)
+    waiter = start(admin_session if same_user else user_session)
+
+    with pytest.raises(ValueError, match="(?i)busy"):
+        await asyncio.wait_for(waiter, timeout=2)
+    release.set()
+    assert (await holder)["status"] == "queued"
