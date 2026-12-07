@@ -9,7 +9,6 @@ import pytest
 
 from memory.agents import cancel
 from memory.agents.enqueue import TriggerInfo, enqueue_run
-from memory.agents.mcp_client import memory_tools
 from memory.agents.spec import AgentSpec
 from memory.api.MCP.servers import agent
 from memory.common import settings
@@ -23,6 +22,7 @@ from memory.common.db.models import (
     Subscription,
 )
 from tests.conftest import mcp_auth_context
+from tests.data.agent_runs import call_as_run
 
 SPEC = {"system_prompt": "x", "model": "anthropic/m", "reasoning": "high"}
 
@@ -673,11 +673,6 @@ def calling_parent(db, user) -> AgentRun:
     db.add(parent)
     db.commit()
     return parent
-
-
-async def call_as_run(token: str, run_id: str, tool: str, arguments: dict) -> tuple[str, bool]:
-    async with memory_tools(token, ["*"], run_id=run_id) as tools:
-        return await tools.call(tool, arguments)
 
 
 @pytest.mark.asyncio

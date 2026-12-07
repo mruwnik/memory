@@ -10,7 +10,6 @@ import pytest
 from memory.agents.caps import children_cost, daily_pools
 from memory.agents import cancel
 from memory.agents.enqueue import TriggerInfo, enqueue_run
-from memory.agents.mcp_client import memory_tools
 from memory.agents.runner import execute_run, finish, mint_session
 from memory.agents.spec import AgentSpec
 from memory.common import settings
@@ -19,6 +18,7 @@ from memory.api.MCP.servers import agent
 from memory.common.db.models import AgentDefinition, AgentRun, APIKey
 from memory.common.db.models.agents import RunStatus
 from tests.conftest import mcp_auth_context
+from tests.data.agent_runs import call_as_run
 from tests.memory.agents.fakes import DEFAULT_USAGE, PRICING, FakeHub, calls, reply
 
 D = Decimal
@@ -55,11 +55,6 @@ def add_run(db, user, *, tools=PARENT_TOOLS, status="running", **fields):
     db.add(run)
     db.commit()
     return run
-
-
-async def call_as_run(token: str, run_id: str, tool: str, arguments: dict) -> tuple[str, bool]:
-    async with memory_tools(token, ["*"], run_id=run_id) as tools:
-        return await tools.call(tool, arguments)
 
 
 async def submit(token: str, parent_id: str, agent=CHILD) -> AgentRun:
