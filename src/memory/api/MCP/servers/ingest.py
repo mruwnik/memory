@@ -4,6 +4,7 @@ import asyncio
 import base64
 import binascii
 import logging
+from collections import defaultdict
 
 import httpx
 from fastmcp import FastMCP
@@ -29,8 +30,10 @@ logger = logging.getLogger(__name__)
 ingest_mcp = FastMCP("memory-ingest")
 
 # Each URL ingest holds up to max_ingest_bytes in memory until it has landed,
-# so only a few may run at once; the rest wait their turn.
+# so only a few may run at once; the rest wait their turn. One per user at a
+# time, so one caller's slow servers can't take every slot.
 URL_INGESTS = asyncio.Semaphore(2)
+USER_URL_INGESTS: defaultdict[int | None, asyncio.Lock] = defaultdict(asyncio.Lock)
 
 
 async def fetch_url(url: str, max_bytes: int) -> tuple[str, bytes]:
@@ -136,7 +139,7 @@ async def add_content(
     )
 
     if url:
-        async with URL_INGESTS:
+        async with USER_URL_INGESTS[user_id], URL_INGESTS:
             fetched_type, raw = await fetch_url(url, ingest_routing.max_ingest_bytes())
             norm_fetched = ingest_routing.normalize_mime(fetched_type)
             norm_declared = ingest_routing.normalize_mime(type)

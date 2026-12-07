@@ -4,6 +4,7 @@ import asyncio
 import base64
 import threading
 import time
+from datetime import datetime, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from unittest.mock import patch
 
@@ -13,7 +14,7 @@ from memory.api.MCP.servers import ingest
 from memory.api.MCP.servers.ingest import add_content
 from memory.common import ingest_routing
 from memory.common.safe_http import NetworkPolicy, PinnedBackend
-from memory.common.db.models import APIKey
+from memory.common.db.models import APIKey, HumanUser, UserSession
 from tests.conftest import mcp_auth_context, on_event_loop
 
 SECRET = "test-secret-for-ingest-tool-tests"
@@ -276,9 +277,21 @@ async def test_content_lands_off_the_event_loop(db_session, admin_session, monke
     assert calls == [False]
 
 
+def user_tokens(db, count: int) -> list[str]:
+    users = [HumanUser(name=f"U{i}", email=f"u{i}@example.com", password_hash="x", scopes=["ingest"]) for i in range(count)]
+    db.add_all(users)
+    db.flush()
+    sessions = [UserSession(user_id=u.id, expires_at=datetime.now() + timedelta(days=1)) for u in users]
+    db.add_all(sessions)
+    db.commit()
+    return [s.token for s in sessions]
+
+
 @pytest.mark.asyncio
-async def test_url_ingests_beyond_the_limit_wait_their_turn(db_session, admin_session, monkeypatch):
-    # Each holds up to max_ingest_bytes in memory until it has landed.
+@pytest.mark.parametrize("calls_per_user", [1, 2])
+async def test_url_ingests_beyond_the_limit_wait_their_turn(db_session, monkeypatch, calls_per_user):
+    # Each holds up to max_ingest_bytes in memory until it has landed; a
+    # user's own run one at a time.
     active, peak = 0, 0
 
     async def slow_fetch(url, max_bytes):
@@ -293,9 +306,43 @@ async def test_url_ingests_beyond_the_limit_wait_their_turn(db_session, admin_se
     monkeypatch.setattr(ingest, "fetch_url", slow_fetch)
     monkeypatch.setattr(ingest, "land_and_dispatch", landed_on([]))
 
-    with mcp_auth_context(admin_session.token):
-        results = await asyncio.gather(
-            *(add_content.fn(type="application/pdf", name="d.pdf", url=f"https://example.com/{i}.pdf") for i in range(5))
-        )
+    def start(token, i):
+        with mcp_auth_context(token):
+            return asyncio.create_task(add_content.fn(type="application/pdf", name="d.pdf", url=f"https://example.com/{i}.pdf"))
 
-    assert ([r["status"] for r in results], peak) == (["queued"] * 5, 2)
+    tokens = user_tokens(db_session, 5)
+    results = await asyncio.gather(*(start(t, i) for t in tokens for i in range(calls_per_user)))
+
+    assert ([r["status"] for r in results], peak) == (["queued"] * 5 * calls_per_user, 2)
+
+
+@pytest.mark.asyncio
+async def test_one_users_slow_url_ingests_leave_a_slot_for_others(
+    db_session, admin_session, user_session, monkeypatch
+):
+    release, open_gate = asyncio.Event(), asyncio.Event()
+    open_gate.set()
+    slow_urls = [f"https://example.com/slow{i}.pdf" for i in range(2)]
+    gates = dict.fromkeys(slow_urls, release)
+
+    async def fetch(url, max_bytes):
+        await gates.get(url, open_gate).wait()
+        return "application/pdf", PDF
+
+    monkeypatch.setattr(ingest, "URL_INGESTS", asyncio.Semaphore(2))
+    monkeypatch.setattr(ingest, "fetch_url", fetch)
+    monkeypatch.setattr(ingest, "land_and_dispatch", landed_on([]))
+
+    def start(session, url):
+        with mcp_auth_context(session.token):
+            return asyncio.create_task(add_content.fn(type="application/pdf", name="d.pdf", url=url))
+
+    slow = [start(admin_session, url) for url in slow_urls]
+    await asyncio.sleep(0.05)
+    other = start(user_session, "https://example.com/quick.pdf")
+
+    done, _ = await asyncio.wait([other], timeout=2)
+    release.set()
+    await asyncio.gather(*slow)
+
+    assert done == {other}
