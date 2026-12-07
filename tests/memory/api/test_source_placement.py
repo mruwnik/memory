@@ -204,6 +204,36 @@ def test_a_contributor_cannot_hide_an_email_account_filed_above_their_role(
     assert member_client.patch(path, json={"sensitivity": "hidden"}).status_code == 403
 
 
+def hide(mine):
+    return {"sensitivity": "hidden"}
+
+
+def lower(mine):
+    return {"sensitivity": "basic"}
+
+
+def move_to_own_project(mine):
+    return {"project_id": mine}
+
+
+@pytest.mark.parametrize(
+    "source, body",
+    [(source, body) for source in SOURCES for body in [lower, move_to_own_project]]
+    + [(email, hide), (drive_folder, hide)],
+)
+def test_an_owner_outside_their_sources_project_cannot_move_it(
+    member_client, db_session, user, projects, source, body
+):
+    """Hiding isn't exempt: unhiding is checked only against the new level."""
+    path = source(db_session, user.id, projects[1], "confidential")
+
+    response = member_client.patch(path, json=body(projects[0]))
+
+    assert (response.status_code, response.json()["detail"]) == (
+        403, "Your role in this source's current project can't move it"
+    )
+
+
 @pytest.mark.parametrize("tree", TREES)
 def test_a_contributor_cannot_lower_a_shared_source_filed_above_their_role(
     member_client, db_session, user, projects, tree

@@ -697,23 +697,30 @@ def get_user_account(db: DBSession, model: type[T], account_id: int, user: User)
     return account
 
 
+def placement_refusal(
+    db: DBSession, user: User, project_id: int | None, sensitivity: str
+) -> str | None:
+    """Why `user` may not file content in `project_id` at `sensitivity`, or
+    None if they may: an admin, or a member whose role there allows that
+    sensitivity. Without a project the content is its creator's, so there is
+    nothing to check."""
+    if project_id is None or has_admin_scope(user):
+        return None
+    roles = get_user_project_roles(db, user)
+    if project_id not in roles:
+        return "Not a member of target project"
+    # "hidden" takes content out of every read, so filing at it grants no one anything.
+    if sensitivity != "hidden" and not user_can_create_in_project(user, project_id, sensitivity, roles):
+        return f"Your role in this project can't file {sensitivity} content"
+    return None
+
+
 def assert_can_place(
     db: DBSession, user: User, project_id: int | None, sensitivity: str
 ) -> None:
-    """Raise 403 unless `user` may file content in `project_id` at `sensitivity`:
-    an admin, or a member whose role there allows that sensitivity. Without a
-    project the content is its creator's, so there is nothing to check."""
-    if project_id is None or has_admin_scope(user):
-        return
-    roles = get_user_project_roles(db, user)
-    if project_id not in roles:
-        raise HTTPException(status_code=403, detail="Not a member of target project")
-    # "hidden" takes content out of every read, so filing at it grants no one anything.
-    if sensitivity != "hidden" and not user_can_create_in_project(user, project_id, sensitivity, roles):
-        raise HTTPException(
-            status_code=403,
-            detail=f"Your role in this project can't file {sensitivity} content",
-        )
+    """Raise 403 unless `user` may file content in `project_id` at `sensitivity`."""
+    if reason := placement_refusal(db, user, project_id, sensitivity):
+        raise HTTPException(status_code=403, detail=reason)
 
 
 @contextmanager
@@ -724,7 +731,8 @@ def placement_checked(db: DBSession, user: User, chains: list[list[Any]]) -> Ite
     they were need no role, so saving other settings of a source an admin
     filed higher still works, but moving it out of there, even to "hidden",
     needs the role to have filed it there: a hidden source can be unhidden to
-    any level the role allows."""
+    any level the role allows. That holds for owners too: one who has left the
+    source's project needs an admin to move it."""
     before = [chain_placement(chain) for chain in chains]
     yield
     moves = {
@@ -732,7 +740,13 @@ def placement_checked(db: DBSession, user: User, chains: list[list[Any]]) -> Ite
         for chain, old in zip(chains, before)
         if (new := chain_placement(chain)) != old
     }
-    for project_id, sensitivity in {placement for move in moves for placement in move}:
+    for project_id, sensitivity in {old for old, _ in moves}:
+        if placement_refusal(db, user, project_id, cast(str, sensitivity)):
+            raise HTTPException(
+                status_code=403,
+                detail="Your role in this source's current project can't move it",
+            )
+    for project_id, sensitivity in {new for _, new in moves}:
         assert_can_place(db, user, project_id, cast(str, sensitivity))
 
 
