@@ -224,7 +224,7 @@ def live_session(db: DBSession, token: str) -> UserSession | None:
         return None
     if session.api_key_id is not None and not session_key_is_valid(session):
         return None
-    # Tokens issued before the redirect rules tightened would otherwise outlive them.
+    # A client the current redirect rules refuse loses its existing tokens too, not just new grants.
     client = session_oauth_client(db, session)
     if client is not None and client_redirects_refused(client):
         return None

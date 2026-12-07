@@ -133,7 +133,7 @@ def keyless_run_token(db_session, user) -> str:
         (setup_token, 200),
         (lambda db, u: oauth_token(db, u, THIRD_PARTY, refreshed=False), 403),
         (lambda db, u: oauth_token(db, u, THIRD_PARTY, refreshed=True), 403),
-        # Current redirect rules refuse this client, so its tokens no longer authenticate.
+        # Current redirect rules refuse this client, so its tokens don't authenticate.
         (lambda db, u: oauth_token(db, u, report_redirect(), refreshed=False), 401),
         (lambda db, u: oauth_token(db, u, report_redirect(), refreshed=True), 401),
         (agent_run_token, 403),
