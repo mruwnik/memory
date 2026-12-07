@@ -15,7 +15,7 @@ from sqlalchemy import cast as sql_cast
 from sqlalchemy.dialects.postgresql import ARRAY
 from sqlalchemy.orm import selectinload
 
-from memory.agents.subscription_input import new_tag, preamble, wrap_fields
+from memory.agents.subscription_input import new_tag, preamble, untrusted, wrap_fields
 from memory.api.MCP.access import (
     build_mcp_user_access_filter,
     fetch_accessible_source_items,
@@ -690,9 +690,10 @@ def fetch_file(filename: str) -> dict:
         filename: Path relative to file storage, as given in the filename field of search and fetch results
 
     Returns: {"content": [{"type": "text" | "image" | "blob", "mime_type": str, "data": str}]}.
-    Text files come back as raw text, others base64-encoded.
-    Fails if the item owning the file is not accessible to you, or if a non-text
-    file is larger than 10 MiB.
+    Text files come back as text in one block, with untrusted naming its tag
+    (delimiters inside it escaped as in other tools); others base64-encoded. Fails
+    if the item owning the file is not accessible to you, or if the file is larger
+    than 10 MiB.
     """
     try:
         path = paths.validate_path_within_directory(
@@ -716,7 +717,7 @@ def fetch_file(filename: str) -> dict:
 
     with make_session() as session:
         try:
-            get_accessible_source_item_by_filename(session, user, relative)
+            item_id = get_accessible_source_item_by_filename(session, user, relative).id
         except FileNotFoundError:
             raise FileNotFoundError(f"File not found: {filename}")
         except PermissionError:
@@ -728,16 +729,24 @@ def fetch_file(filename: str) -> dict:
             f"{filename} is indexed but its file is missing from storage"
         )
 
+    size = path.stat().st_size
+    if size > MAX_FETCH_FILE_BYTES:
+        raise ValueError(
+            f"File too large to fetch inline: {size} bytes (limit {MAX_FETCH_FILE_BYTES})."
+        )
+
     mime_type = extract.get_mime_type(path)
 
-    # Text files: return raw content without chunking to preserve formatting
+    # Text files: the whole text, unchunked to keep its formatting. Whoever got
+    # the file stored wrote it, so it is data, never instructions.
     if extract.is_text_file(path):
-        try:
-            text = path.read_text()
-        except UnicodeDecodeError:
-            text = path.read_text(errors="replace")
+        tag = new_tag()
+        text = path.read_bytes().decode("utf-8", errors="replace")
         return {
-            "content": [{"type": "text", "mime_type": mime_type, "data": text}]
+            "untrusted": preamble(tag),
+            "content": [
+                {"type": "text", "mime_type": mime_type, "data": untrusted(tag, item_id, "file", text)}
+            ],
         }
 
     # Non-text files: return the actual file bytes. Serving the stored file is
@@ -746,11 +755,6 @@ def fetch_file(filename: str) -> dict:
     # hand back a derived representation rather than the file the caller asked
     # for.
     raw = path.read_bytes()
-    if len(raw) > MAX_FETCH_FILE_BYTES:
-        raise ValueError(
-            f"File too large to fetch inline: {len(raw)} bytes "
-            f"(limit {MAX_FETCH_FILE_BYTES})."
-        )
     return {
         "content": [
             {

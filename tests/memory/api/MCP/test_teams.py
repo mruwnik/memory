@@ -302,6 +302,56 @@ async def test_team_add_member_access_control_success(
     assert result.get("success") is True or result.get("already_member") is True
 
 
+REMOVE_PERSON2 = [
+    lambda: get_fn(team_remove_member)("team-beta", "person2"),
+    lambda: get_fn(upsert)(name="Team Beta", slug="team-beta", members=["person1"]),
+]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("remove", REMOVE_PERSON2, ids=["remove-member", "upsert-members"])
+@pytest.mark.parametrize("role, stays", [("admin", True), ("lead", False), ("member", False)])
+async def test_a_lead_cannot_remove_someone_who_outranks_them(
+    db_session, user_session, teams_and_projects, remove, role, stays
+):
+    # A team admin is a project admin, so a lead removing one would take away more than a lead may grant.
+    team_id = db_session.query(Team.id).filter(Team.slug == "team-beta").scalar()
+    db_session.execute(
+        team_members.insert().values(team_id=team_id, person_id=teams_and_projects["person2"].id, role=role)
+    )
+    db_session.commit()
+
+    with mcp_auth_context(user_session.token):
+        await remove()
+
+    remaining = db_session.execute(
+        team_members.select().where(
+            team_members.c.team_id == team_id, team_members.c.person_id == teams_and_projects["person2"].id
+        )
+    ).first()
+    assert (remaining is not None) == stays
+
+
+@pytest.mark.asyncio
+async def test_a_refused_member_removal_changes_nothing_else(db_session, user_session, teams_and_projects):
+    team = db_session.query(Team).filter(Team.slug == "team-beta").one()
+    team_id, description = team.id, team.description
+    db_session.execute(
+        team_members.insert().values(team_id=team_id, person_id=teams_and_projects["person2"].id, role="admin")
+    )
+    db_session.commit()
+
+    with mcp_auth_context(user_session.token):
+        result = await get_fn(upsert)(
+            name="Team Beta", slug="team-beta", description="changed", members=["person1", "brand-new-person"]
+        )
+
+    assert "error" in result
+    db_session.expire_all()
+    assert db_session.get(Team, team_id).description == description
+    assert db_session.query(Person).filter(Person.identifier == "brand-new-person").first() is None
+
+
 @pytest.mark.asyncio
 async def test_team_add_member_access_control_denied(
     db_session, user_session, teams_and_projects
@@ -417,7 +467,7 @@ def test_set_team_members_finds_by_display_name(db_session, admin_session):
     db_session.flush()
 
     # Use display name (not identifier) - should match the existing person
-    result = set_team_members(db_session, team, ["Alice Chen"], admin_session.user_id)
+    result = set_team_members(db_session, team, ["Alice Chen"], admin_session.user_id, "admin")
 
     assert result["added"] == ["alice_chen"]
     assert result["created_people"] == []
@@ -435,7 +485,7 @@ def test_set_team_members_finds_by_alias(db_session, admin_session):
     db_session.flush()
 
     # Use alias - should match the existing person
-    result = set_team_members(db_session, team, ["Bob Smith"], admin_session.user_id)
+    result = set_team_members(db_session, team, ["Bob Smith"], admin_session.user_id, "admin")
 
     assert result["added"] == ["bob_smith"]
     assert result["created_people"] == []
@@ -455,7 +505,7 @@ def test_set_team_members_finds_by_email(db_session, admin_session):
     db_session.flush()
 
     # Use email - should match the existing person
-    result = set_team_members(db_session, team, ["carol@example.com"], admin_session.user_id)
+    result = set_team_members(db_session, team, ["carol@example.com"], admin_session.user_id, "admin")
 
     assert result["added"] == ["carol_jones"]
     assert result["created_people"] == []
@@ -470,7 +520,7 @@ def test_set_team_members_no_duplicate_from_display_name(db_session, admin_sessi
     db_session.flush()
 
     # Pass display_name — should find existing, not create a new "dedup_person" + "Dedup Person"
-    result = set_team_members(db_session, team, ["Dedup Person"], admin_session.user_id)
+    result = set_team_members(db_session, team, ["Dedup Person"], admin_session.user_id, "admin")
 
     assert result["created_people"] == []
     assert len(team.members) == 1
@@ -488,7 +538,7 @@ def test_set_team_members_records_the_caller_on_new_people(db_session, admin_ses
     db_session.add(team)
     db_session.flush()
 
-    set_team_members(db_session, team, ["Brand New"], admin_session.user_id)
+    set_team_members(db_session, team, ["Brand New"], admin_session.user_id, "admin")
 
     assert [p.creator_id for p in team.members] == [admin_session.user_id]
 
@@ -500,7 +550,7 @@ def test_set_team_members_dedup_identifier_and_display_name(db_session, admin_se
     db_session.add_all([team, person])
     db_session.flush()
 
-    result = set_team_members(db_session, team, ["same_person", "Same Person"], admin_session.user_id)
+    result = set_team_members(db_session, team, ["same_person", "Same Person"], admin_session.user_id, "admin")
 
     assert len(team.members) == 1
     assert team.members[0].id == person.id

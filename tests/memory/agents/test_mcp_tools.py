@@ -9,7 +9,6 @@ import pytest
 
 from memory.agents import cancel
 from memory.agents.enqueue import TriggerInfo, enqueue_run
-from memory.agents.mcp_client import memory_tools
 from memory.agents.spec import AgentSpec
 from memory.api.MCP.servers import agent
 from memory.common import settings
@@ -23,6 +22,7 @@ from memory.common.db.models import (
     Subscription,
 )
 from tests.conftest import mcp_auth_context
+from tests.data.agent_runs import call_as_run
 
 SPEC = {"system_prompt": "x", "model": "anthropic/m", "reasoning": "high"}
 
@@ -675,11 +675,6 @@ def calling_parent(db, user) -> AgentRun:
     return parent
 
 
-async def call_as_run(token: str, run_id: str, tool: str, arguments: dict) -> tuple[str, bool]:
-    async with memory_tools(token, ["*"], run_id=run_id) as tools:
-        return await tools.call(tool, arguments)
-
-
 @pytest.mark.asyncio
 async def test_a_run_cannot_ask_to_notify(db_session, admin_user, admin_session, fake_providers):
     parent = calling_parent(db_session, admin_user)
@@ -691,6 +686,28 @@ async def test_a_run_cannot_ask_to_notify(db_session, admin_user, admin_session,
     assert is_error
     assert "runs started by runs can't ask to notify" in text
     assert db_session.query(AgentRun).count() == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "tool,arguments",
+    [
+        ("teams_upsert", {"name": "t"}),
+        ("teams_team_add_member", {"team": "t", "person": "p"}),
+        ("teams_team_remove_member", {"team": "t", "person": "p"}),
+        ("projects_upsert", {"title": "p"}),
+        ("projects_delete", {"project_id": 1}),
+        ("people_delete", {"identifier": "p"}),
+        ("people_merge", {"identifiers": ["a", "b"]}),
+    ],
+)
+async def test_runs_cannot_change_access(db_session, admin_user, admin_session, tool, arguments):
+    parent = calling_parent(db_session, admin_user)
+
+    text, is_error = await call_as_run(admin_session.token, parent.id, tool, arguments)
+
+    assert is_error
+    assert "can't be called inside an agent run" in text
 
 
 def ended_run(db, user, status="done", **fields) -> AgentRun:

@@ -28,9 +28,10 @@ from sqlalchemy.orm import Session
 from sqlalchemy.orm.attributes import set_committed_value
 
 from memory.api.auth import (
-    assert_project_membership,
     get_interactive_user,
+    placement_checked,
     resolve_user_filter,
+    tree_chains,
 )
 from memory.api.https_url import HttpsUrl, require_chat_url
 from memory.api.request_body import read_request_body_with_cap
@@ -54,6 +55,7 @@ from memory.common.celery_app import (
     UPDATE_SLACK_REACTIONS,
 )
 from memory.common.celery_app import app as celery_app
+from memory.common.crypto import same_secret
 from memory.common.db.connection import get_session
 from memory.common.db.models import User
 from memory.common.db.models.events import NO_ITEM_TYPE, NOT_COLLECTED, REJECTED, STORED, record_raw_event
@@ -781,12 +783,11 @@ def update_workspace(
         workspace.event_reconcile_interval_seconds = updates.event_reconcile_interval_seconds
     if updates.sync_interval_seconds is not None:
         workspace.sync_interval_seconds = updates.sync_interval_seconds
-    if "project_id" in updates.model_fields_set:
-        if updates.project_id is not None:
-            assert_project_membership(db, user, updates.project_id)
-        workspace.project_id = updates.project_id
-    if updates.sensitivity is not None:
-        workspace.sensitivity = updates.sensitivity
+    with placement_checked(db, user, tree_chains(workspace, workspace.channels)):
+        if "project_id" in updates.model_fields_set:
+            workspace.project_id = updates.project_id
+        if updates.sensitivity is not None:
+            workspace.sensitivity = updates.sensitivity
     apply_llm_key(db, user, workspace, updates.llm_key)
     if updates.owner_id is not None and updates.owner_id != workspace.owner_id:
         workspace.owner_id = connected_member_id(db, workspace.id, updates.owner_id)
@@ -935,12 +936,11 @@ def update_channel(
 
     if "collect_messages" in updates.model_fields_set:
         channel.collect_messages = updates.collect_messages
-    if "project_id" in updates.model_fields_set:
-        if updates.project_id is not None:
-            assert_project_membership(db, user, updates.project_id)
-        channel.project_id = updates.project_id
-    if updates.sensitivity is not None:
-        channel.sensitivity = updates.sensitivity
+    with placement_checked(db, user, [[channel, channel.workspace]]):
+        if "project_id" in updates.model_fields_set:
+            channel.project_id = updates.project_id
+        if updates.sensitivity is not None:
+            channel.sensitivity = updates.sensitivity
 
     db.commit()
     db.refresh(channel)
@@ -1188,8 +1188,7 @@ def _verify_slack_signature(
     """HMAC-SHA256 verification of the Slack request envelope.
 
     Per Slack's docs the basestring is ``v0:{timestamp}:{body}``. The
-    signature header is ``v0=<hex>``. ``hmac.compare_digest`` is used to
-    avoid timing leaks; the ``v0=`` prefix is verified explicitly.
+    signature header is ``v0=<hex>``.
     """
     if not signature_header.startswith("v0="):
         return False
@@ -1200,7 +1199,7 @@ def _verify_slack_signature(
         basestring,
         hashlib.sha256,
     ).hexdigest()
-    return hmac.compare_digest(digest, expected_hex)
+    return same_secret(digest, expected_hex)
 
 
 def app_has_workspace(db: Session, slack_app_id: int, team_id: str | None) -> bool:
@@ -1537,7 +1536,7 @@ async def slack_events(
             stored_nonce = _get_wizard_nonce(slack_app_id)
             if stored_nonce is None:
                 return _uniform_401()
-            if not hmac.compare_digest(stored_nonce, nonce_qs):
+            if not same_secret(stored_nonce, nonce_qs):
                 return _uniform_401()
 
         record("url_verification", NO_ITEM_TYPE)

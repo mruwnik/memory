@@ -265,8 +265,12 @@ def link_github_user_to_person(
     return github_user
 
 
-def new_person_for_user(session: DBSession, user: User) -> Person:
-    """A new, bare Person linked to ``user``, named after them. Flushed, not committed."""
+def new_person_for_user(session: DBSession, user: User, email: str | None = None) -> Person:
+    """A new, bare Person linked to ``user``, named after them. Flushed, not committed.
+
+    ``email`` goes into its contact info, so ingest links that address's mail
+    and calendar items to it: pass only an address an admin set.
+    """
     name = user.name or user.email.split("@")[0]
     identifier = make_identifier(name)
     if session.query(Person).filter(Person.identifier == identifier).first():
@@ -275,7 +279,7 @@ def new_person_for_user(session: DBSession, user: User) -> Person:
         identifier=identifier,
         display_name=name,
         aliases=[name],
-        contact_info={"email": user.email},
+        contact_info={"email": email} if email else {},
         creator_id=user.id,
         user_id=user.id,
     )
@@ -301,7 +305,7 @@ def link_person_to_user(session: DBSession, user: User) -> Person | None:
     """
     matches = people_with_email(session, user.email).filter(Person.creator_trusted).limit(2).all()
     if len(matches) != 1:
-        person = new_person_for_user(session, user)
+        person = new_person_for_user(session, user, email=user.email)
         session.commit()
         return person
     person = matches[0]

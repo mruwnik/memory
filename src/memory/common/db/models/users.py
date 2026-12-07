@@ -532,7 +532,7 @@ class OAuthRefreshToken(Base, OAuthToken):
 
     # Optional: link to the access token session that was created with this refresh token
     access_token_session_id: Mapped[str | None] = mapped_column(
-        String, ForeignKey("user_sessions.id", ondelete="SET NULL"), nullable=True
+        String, ForeignKey("user_sessions.id", ondelete="SET NULL"), nullable=True, index=True
     )
 
     # Relationships

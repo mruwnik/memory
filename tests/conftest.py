@@ -652,7 +652,7 @@ def tracking_sessions():
 
 
 @contextmanager
-def mcp_auth_context(session_token: str, scopes: list[str] | None = None):
+def mcp_auth_context(session_token: str, scopes: list[str] | None = None, claims: dict | None = None):
     """Set up FastMCP auth context for testing.
 
     This sets the auth_context_var that FastMCP's get_access_token() reads from,
@@ -662,6 +662,7 @@ def mcp_auth_context(session_token: str, scopes: list[str] | None = None):
     gives the credential (``system_scopes``), so an ``admin_session`` is admin.
     A session can't be narrowed in production: pass ``scopes`` only with an API
     key's token.
+    ``claims`` marks the caller, e.g. ``{RUN_CLAIM: ...}`` for a run's tool calls.
 
     Usage:
         with mcp_auth_context(admin_session.token):
@@ -685,6 +686,7 @@ def mcp_auth_context(session_token: str, scopes: list[str] | None = None):
         token=session_token,
         client_id="test-client",
         scopes=scopes,
+        claims=claims or {},
     )
     auth_user = AuthenticatedUser(access_token)
     token = auth_context_var.set(auth_user)

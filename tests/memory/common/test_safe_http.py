@@ -1,6 +1,8 @@
 import asyncio
 import gzip
 import ipaddress
+import socket
+from unittest.mock import Mock
 
 import httpcore
 import httpx
@@ -77,6 +79,8 @@ class resolver_for:
         "192.0.0.192",  # Oracle Cloud metadata
         "168.63.129.16",  # Azure WireServer
         "fec0::1",  # deprecated site-local
+        "::ffff:0:7f00:1",  # SIIT IPv4-translated 127.0.0.1
+        "::ffff:0:a9fe:a9fe",  # SIIT IPv4-translated 169.254.169.254
     ],
 )
 def test_always_blocked_addresses_are_refused(address):
@@ -163,6 +167,11 @@ def test_connected_networks_are_read_from_the_route_tables():
     assert connected_networks_v6(ROUTES_V6) == [
         ipaddress.ip_network("fd4d:6169:706f:6400::/64")
     ]
+
+
+@pytest.fixture(autouse=True)
+def fresh_sync_stack(monkeypatch):
+    monkeypatch.setattr(safe_http, "SYNC_STACK", safe_http.StackCache())
 
 
 @pytest.fixture
@@ -415,12 +424,12 @@ async def test_one_oversized_event_is_aborted():
 
 
 def test_sync_backend_pins_checked_address_across_dns_rebinding(monkeypatch):
-    from unittest.mock import Mock
-    import socket
     answers = iter(["93.184.216.34", "127.0.0.1"])
     calls = []
 
     def resolve(host, port, **kwargs):
+        if host != "rebind.example":
+            raise socket.gaierror(host)
         calls.append(host)
         return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", (next(answers), port))]
 
@@ -437,8 +446,6 @@ def test_sync_backend_pins_checked_address_across_dns_rebinding(monkeypatch):
 
 @pytest.mark.parametrize("address", ["10.0.0.1", "127.0.0.1", "169.254.169.254", "::1", "192.168.1.1"])
 def test_sync_backend_denies_nonpublic_addresses(monkeypatch, address):
-    from unittest.mock import Mock
-    import socket
     monkeypatch.setattr(socket, "getaddrinfo", lambda *a, **kw: [(2, 1, 6, "", (address, 80))])
     inner = Mock()
     with pytest.raises(BlockedDestination):
@@ -447,7 +454,6 @@ def test_sync_backend_denies_nonpublic_addresses(monkeypatch, address):
 
 
 def test_sync_transport_enforces_stream_cap_and_preserves_tls_hostname():
-    from unittest.mock import Mock
     class Stream(httpcore.NetworkStream):
         def __init__(self):
             self.raw = b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello"
@@ -471,3 +477,20 @@ def test_sync_transport_enforces_stream_cap_and_preserves_tls_hostname():
         with pytest.raises(ResponseTooLarge):
             client.get("https://original.example/file")
     assert stream.server_hostname == "original.example"
+
+
+@pytest.mark.parametrize("host", ["93.184.216.34", "memory.example.com", "alias.example.com"])
+def test_sync_backend_refuses_the_instances_own_host(monkeypatch, fresh_policy, host):
+    monkeypatch.setattr(settings, "SERVER_URL", "https://memory.example.com")
+    names = dict.fromkeys(["memory.example.com", "alias.example.com", "93.184.216.34"], "93.184.216.34")
+
+    def resolve(name, port, **kwargs):
+        if name not in names:
+            raise socket.gaierror(name)
+        return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", (names[name], port))]
+
+    monkeypatch.setattr(socket, "getaddrinfo", resolve)
+    inner = Mock()
+    with pytest.raises(BlockedDestination):
+        safe_http.PinnedSyncBackend(inner=inner).connect_tcp(host, 8080)
+    inner.connect_tcp.assert_not_called()

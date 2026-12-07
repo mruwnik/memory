@@ -17,7 +17,7 @@ from memory.common.db.models import EmailAccount, MailMessage, is_backfill, item
 from memory.common.db.models.source_item import clean_filename
 from memory.common.email_sender import PASSWORD_RESET_HEADER, PASSWORD_RESET_SUBJECT
 from memory.common.redis_lock import Lock, distributed_lock
-from memory.parsers.email import EmailMessage, parse_email_message
+from memory.parsers.email import EmailMessage, MimeTooDeep, parse_email_message
 from memory.workers.email import (
     FolderMessage,
     create_mail_message,
@@ -32,7 +32,6 @@ from memory.workers.email import (
     process_folder,
     vectorize_email,
 )
-from memory.common.content_processing import check_content_exists
 from memory.common.jobs import killed_its_worker, tracked_task
 
 logger = logging.getLogger(__name__)
@@ -138,24 +137,15 @@ def read_spooled_email(filename: str) -> str | None:
 def find_stored_message(
     db: DBSession, account_id: int, parsed_email: EmailMessage
 ) -> MailMessage | None:
-    """The stored copy of this email, matched by Message-ID or content hash.
-
-    Message-ID is unique across all accounts, so a re-delivery with a changed
-    body (GitHub re-sends notifications this way) can't be stored again.
-    """
-    existing = check_content_exists(
-        db,
-        MailMessage,
-        message_id=parsed_email["message_id"],
-        sha256=parsed_email["hash"],
+    """This account's stored copy of this email, matched by Message-ID, so a
+    re-delivery with a changed body (GitHub re-sends notifications this way)
+    isn't stored again. Other accounts' mail never counts: anyone can put any
+    Message-ID on mail they send."""
+    return (
+        db.query(MailMessage)
+        .filter_by(email_account_id=account_id, message_id=parsed_email["message_id"])
+        .first()
     )
-    if existing and existing.email_account_id != account_id:
-        # INFO, not WARNING: every sync of the second account repeats this.
-        logger.info(
-            f"Mail message {existing.id} of account {existing.email_account_id} "
-            f"also arrived in account {account_id}; keeping the first copy only"
-        )
-    return existing
 
 
 def store_email_message(
@@ -174,7 +164,11 @@ def store_email_message(
                 logger.error(f"Account {account_id} not found")
                 return {"status": "error", "error": "Account not found"}
 
-            parsed_email = parse_email_message(raw_email)
+            try:
+                parsed_email = parse_email_message(raw_email)
+            except MimeTooDeep:
+                logger.warning("Not storing message %s of account %s: MIME nested too deeply", message_id, account_id)
+                return {"status": "skipped", "reason": "unparseable", "message_id": message_id}
             if find_stored_message(db, account_id, parsed_email):
                 return {"status": "already_exists", "message_id": message_id}
 
@@ -288,16 +282,19 @@ class QueueOutcome(enum.Enum):
 
     QUEUED = "queued"
     STORED_HERE = "stored_here"
-    STORED_ELSEWHERE = "stored_elsewhere"
     PASSWORD_RESET = "password_reset"
     KILLS_WORKER = "kills_worker"
+    UNPARSEABLE = "unparseable"
 
 
-# Declines a later sync would repeat for as long as the message exists. A copy
-# stored by another account is not among them: deleting that copy (or that
-# account) makes this account's own copy needed.
+# Declines a later sync would repeat for as long as the message exists.
 LASTING_DECLINES = frozenset(
-    {QueueOutcome.STORED_HERE, QueueOutcome.PASSWORD_RESET, QueueOutcome.KILLS_WORKER}
+    {
+        QueueOutcome.STORED_HERE,
+        QueueOutcome.PASSWORD_RESET,
+        QueueOutcome.KILLS_WORKER,
+        QueueOutcome.UNPARSEABLE,
+    }
 )
 
 
@@ -312,23 +309,26 @@ def queue_message(
     """Parse, dedup, spool, and queue a single message for async processing.
 
     Returns QUEUED if the message was newly queued, else why it was not: a
-    copy is already stored (by this account or another), it is password-reset
-    mail, or it killed its worker before. On any failure the shared session is rolled back
-    before the exception propagates: a dropped connection (e.g. Postgres'
-    idle-in-transaction timeout firing mid-sync) otherwise poisons the
-    transaction and every subsequent statement cascades into
-    PendingRollbackError. pool_pre_ping then hands out a live connection
-    on the next statement.
+    copy is already stored by this account, it is password-reset mail, it
+    killed its worker before, or it is nested too deeply to parse.
+
+    On any failure the shared session is rolled back before the exception
+    propagates: a dropped connection (e.g. Postgres' idle-in-transaction
+    timeout firing mid-sync) otherwise poisons the transaction and every
+    subsequent statement cascades into PendingRollbackError. pool_pre_ping
+    then hands out a live connection on the next statement.
     """
     if is_password_reset_mail(raw_email):
         return QueueOutcome.PASSWORD_RESET
-    spooled: str | None = None
     try:
         parsed_email = parse_email_message(raw_email, with_attachments=False)
-        if stored := find_stored_message(db, account_id, parsed_email):
-            if stored.email_account_id == account_id:
-                return QueueOutcome.STORED_HERE
-            return QueueOutcome.STORED_ELSEWHERE
+    except MimeTooDeep:
+        logger.warning("Not queueing message %s of account %s: MIME nested too deeply", message_id, account_id)
+        return QueueOutcome.UNPARSEABLE
+    spooled: str | None = None
+    try:
+        if find_stored_message(db, account_id, parsed_email):
+            return QueueOutcome.STORED_HERE
         if killed_its_worker(db, "process_message", account_id=account_id, message_id=message_id):
             logger.warning(
                 "Not queueing message %s of account %s: it keeps killing its worker",

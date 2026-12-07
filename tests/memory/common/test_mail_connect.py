@@ -4,7 +4,7 @@ import socket
 
 import pytest
 
-from memory.common import mail_connect
+from memory.common import mail_connect, safe_http, settings
 from memory.common.db.models import EmailAccount
 from memory.common.email_sender import SmtpConfig, send_via_smtp
 from memory.workers.email import imap_connection
@@ -15,21 +15,25 @@ BLOCKED = ["127.0.0.1", "10.1.2.3", "192.168.0.7", "169.254.169.254", "::1"]
 
 
 class Network:
-    """Fake DNS answering `answers` for every host, and a dialer that records
-    each (address, port) dialed and then fails."""
+    """Fake DNS answering `answers` for the mail server and `others` for the
+    hosts it names, and a dialer that records each (address, port) dialed and
+    then fails. Every other host (the stack's) doesn't resolve."""
 
-    def __init__(self, answers: list[str]):
+    def __init__(self, answers: list[str], others: dict[str, list[str]] | None = None):
         self.answers = answers
+        self.others = others or {}
         self.lookups = 0
         self.dialed: list[tuple[str, int]] = []
 
     def getaddrinfo(self, host, port, *args, **kwargs):
-        self.lookups += 1
+        if host not in (HOST, *self.others):
+            raise socket.gaierror(host)
+        self.lookups += host == HOST
         return [
             (socket.AF_INET6, socket.SOCK_STREAM, 6, "", (a, 0, 0, 0))
             if ":" in a
             else (socket.AF_INET, socket.SOCK_STREAM, 6, "", (a, 0))
-            for a in self.answers
+            for a in self.others.get(host, self.answers)
         ]
 
     def create_connection(self, address, *args, **kwargs):
@@ -37,10 +41,18 @@ class Network:
         raise ConnectionRefusedError("test network dials nowhere")
 
 
+@pytest.fixture(autouse=True)
+def fresh_policy(monkeypatch):
+    monkeypatch.setattr(safe_http, "SYNC_STACK", safe_http.StackCache())
+    safe_http.default_policy.cache_clear()
+    yield
+    safe_http.default_policy.cache_clear()
+
+
 @pytest.fixture
 def network(monkeypatch):
-    def install(answers: list[str]) -> Network:
-        net = Network(answers)
+    def install(answers: list[str], others: dict[str, list[str]] | None = None) -> Network:
+        net = Network(answers, others)
         monkeypatch.setattr(socket, "getaddrinfo", net.getaddrinfo)
         monkeypatch.setattr(socket, "create_connection", net.create_connection)
         return net
@@ -175,3 +187,65 @@ def test_implicit_tls_verifies_the_hostname_not_the_dialed_address(
         peer.close()
     assert net.dialed[0][0] == PUBLIC
     assert context.server_hostnames == [HOST]
+
+
+@pytest.mark.parametrize(
+    "server_url, blocked_networks, others",
+    [
+        ("https://mail.example.com", "", {}),
+        ("https://memory.example.com", "", {"memory.example.com": [PUBLIC]}),
+        ("https://memory.example.com", "93.184.0.0/16", {}),
+    ],
+    ids=["own-hostname", "own-address", "operator-blocked-network"],
+)
+def test_the_instances_own_host_and_blocked_networks_are_refused(
+    network, monkeypatch, server_url, blocked_networks, others
+):
+    # Services bound on the host's public address would otherwise be reachable as a "mail server".
+    monkeypatch.setattr(settings, "SERVER_URL", server_url)
+    monkeypatch.setattr(settings, "MCP_BLOCKED_NETWORKS", blocked_networks)
+    net = network([PUBLIC], others)
+
+    with pytest.raises(mail_connect.BlockedMailHost):
+        mail_connect.connect_public(HOST, 993, 5)
+
+    assert net.dialed == []
+
+
+@pytest.mark.parametrize(
+    "server_url, others",
+    [
+        ("https://mail.example.com", {}),
+        ("https://memory.example.com", {"memory.example.com": [PUBLIC]}),
+    ],
+    ids=["own-hostname", "own-address"],
+)
+@pytest.mark.parametrize("port", [25, 993])
+def test_operators_can_allow_a_mail_server_on_their_own_host(network, monkeypatch, server_url, others, port):
+    monkeypatch.setattr(settings, "SERVER_URL", server_url)
+    monkeypatch.setattr(settings, "MAIL_ALLOW_OWN_HOST", True)
+    net = network([PUBLIC], others)
+
+    with pytest.raises(ConnectionRefusedError, match="dials nowhere"):
+        mail_connect.connect_public(HOST, port, 5)
+
+    assert net.dialed == [(PUBLIC, port)]
+
+
+@pytest.mark.parametrize(
+    "port, others",
+    [
+        (6379, {"memory.example.com": [PUBLIC]}),
+        (993, {"memory.example.com": [PUBLIC], "postgres": [PUBLIC]}),
+    ],
+    ids=["non-mail-port", "shared-with-a-stack-service"],
+)
+def test_allowing_the_own_host_for_mail_keeps_the_rest_refused(network, monkeypatch, port, others):
+    monkeypatch.setattr(settings, "SERVER_URL", "https://memory.example.com")
+    monkeypatch.setattr(settings, "MAIL_ALLOW_OWN_HOST", True)
+    net = network([PUBLIC], others)
+
+    with pytest.raises(mail_connect.BlockedMailHost):
+        mail_connect.connect_public(HOST, port, 5)
+
+    assert net.dialed == []

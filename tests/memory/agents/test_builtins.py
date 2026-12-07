@@ -75,7 +75,7 @@ def server(monkeypatch):
     httpd.daemon_threads = True
     threading.Thread(target=httpd.serve_forever, daemon=True).start()
     policy = NetworkPolicy(loopback_allowed=True, public_only=True)
-    monkeypatch.setattr(builtins, "fetch_backend", lambda: PinnedBackend(policy=policy))
+    monkeypatch.setattr(builtins, "public_only_backend", lambda: PinnedBackend(policy=policy))
     yield f"http://127.0.0.1:{httpd.server_port}"
     httpd.shutdown()
     httpd.server_close()

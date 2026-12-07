@@ -16,8 +16,10 @@ from memory.parsers.email import (
     extract_body,
     extract_date,
     extract_recipients,
+    MimeTooDeep,
     parse_email_message,
 )
+from tests.data.mime import DIGEST, MULTIPART, RFC822, nested
 
 
 # Use a simple counter to generate unique message IDs without calling make_msgid
@@ -458,3 +460,28 @@ def test_parse_email_decodes_only_the_start_of_a_huge_subject():
     result = parse_email_message(raw)
 
     assert len(result["subject"]) <= settings.MAX_EMAIL_HEADER_CHARS
+
+
+@pytest.mark.parametrize("depth", [1, 50])
+def test_parse_email_message_reads_nested_parts(depth):
+    assert parse_email_message(nested(depth))["body"].strip() == "x"
+
+
+# Python's own recursion limit lets ~950 levels parse from a shallow stack and
+# fail from a deep one, so the bound must reject well before it whatever the caller.
+@pytest.mark.parametrize("depth", [150, 950, 3000])
+@pytest.mark.parametrize("wrapper", [MULTIPART, RFC822, DIGEST], ids=["multipart", "rfc822", "digest"])
+def test_parse_email_message_refuses_mime_nested_too_deep(depth, wrapper):
+    with pytest.raises(MimeTooDeep):
+        parse_email_message(nested(depth, wrapper), with_attachments=False)
+
+
+def test_parse_email_message_reads_many_forwarded_messages_side_by_side():
+    forwarded = "".join(
+        f"--b\nContent-Type: message/rfc822\n\nContent-Type: multipart/alternative; boundary=\"i{i}\"\n\n"
+        f"--i{i}\nContent-Type: text/plain\n\nfwd {i}\n--i{i}--\n"
+        for i in range(300)
+    )
+    raw = f'Message-ID: <many@x>\nContent-Type: multipart/mixed; boundary="b"\n\n--b\nContent-Type: text/plain\n\nhello\n{forwarded}--b--\n'
+
+    assert parse_email_message(raw, with_attachments=False)["body"].startswith("hello")

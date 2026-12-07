@@ -26,12 +26,13 @@ from memory.common.db.models.sources import (
     GoogleFolder,
     GoogleOAuthConfig,
 )
-from memory.common.scopes import SCOPE_ADMIN
+from memory.common.scopes import SCOPE_ADMIN, SensitivityLevelLiteral, StorableSensitivityLiteral
 from memory.api.auth import (
-    assert_project_membership,
+    assert_can_place,
     get_interactive_user,
     get_session_user,
     get_user_account,
+    placement_checked,
     require_scope,
     resolve_user_filter,
 )
@@ -81,7 +82,7 @@ class FolderCreate(BaseModel):
     check_interval: int = Field(60, ge=1, description="Minutes between syncs")
     # Access control
     project_id: int | None = None
-    sensitivity: str = "basic"
+    sensitivity: SensitivityLevelLiteral = "basic"
     llm_key: LLMKeyInput | None = None
 
 
@@ -95,7 +96,7 @@ class FolderUpdate(BaseModel):
     exclude_folder_ids: list[str] | None = None
     # Access control: an explicit null project_id clears it, an omitted one is unchanged
     project_id: int | None = None
-    sensitivity: str | None = None
+    sensitivity: StorableSensitivityLiteral | None = None
     llm_key: LLMKeyInput | None = None
 
 
@@ -703,8 +704,7 @@ def add_folder(
     if existing:
         raise HTTPException(status_code=400, detail="Folder already added")
 
-    # Block non-admins from tagging folders into projects they aren't in.
-    assert_project_membership(db, user, folder.project_id)
+    assert_can_place(db, user, folder.project_id, folder.sensitivity)
 
     new_folder = GoogleFolder(
         account=account,
@@ -762,12 +762,11 @@ def update_folder(
     if updates.exclude_folder_ids is not None:
         folder.exclude_folder_ids = updates.exclude_folder_ids
 
-    if "project_id" in updates.model_fields_set:
-        if updates.project_id is not None:
-            assert_project_membership(db, user, updates.project_id)
-        folder.project_id = updates.project_id
-    if updates.sensitivity is not None:
-        folder.sensitivity = updates.sensitivity
+    with placement_checked(db, user, [[folder]]):
+        if "project_id" in updates.model_fields_set:
+            folder.project_id = updates.project_id
+        if updates.sensitivity is not None:
+            folder.sensitivity = updates.sensitivity
     apply_llm_key(db, user, folder, updates.llm_key)
 
     db.commit()

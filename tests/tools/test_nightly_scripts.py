@@ -235,7 +235,9 @@ def test_configure_renders_ssm_config_units_and_caddy(host):
         "AWS_DEFAULT_REGION=eu-west-1",
         "DISK_PATH=/srv/memory",
     ]
-    assert (tmp / "Caddyfile").read_text() == "memory.example.com {\n\treverse_proxy 127.0.0.1:8000\n}\n"
+    assert (tmp / "Caddyfile").read_text() == (
+        "{\n\tkey_type p384\n}\nmemory.example.com {\n\treverse_proxy 127.0.0.1:8000\n}\n"
+    )
     units = sorted(p.name for p in (REPO_ROOT / "deploy" / "aws" / "host").glob("memory-*"))
     assert sorted(p.name for p in (tmp / "units").iterdir()) == sorted(
         [*units, "apt-daily-upgrade.service.d"]

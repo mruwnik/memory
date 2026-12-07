@@ -1,6 +1,5 @@
 """First-run setup: claiming a fresh instance, and what the setup wizard checks."""
 
-import hmac
 import logging
 import secrets
 import threading
@@ -18,6 +17,7 @@ from memory.api.password_reset import require_rate_limit
 from memory.api.users import validate_password_strength
 from memory.common.people import link_person_to_user
 from memory.common import settings
+from memory.common.crypto import same_secret
 from memory.common.db.connection import get_session, make_session
 from memory.common.db.counts import count_rows
 from memory.common.db.models import (
@@ -171,7 +171,7 @@ def create_account(data: AccountCreate, request: Request, db: Session = Depends(
     db.execute(text("SELECT pg_advisory_xact_lock(:key)"), {"key": SETUP_LOCK_KEY})
     if not needs_account(db):
         raise HTTPException(status_code=404, detail="Not found")
-    if not hmac.compare_digest(data.token.encode(), setup_token().encode()):
+    if not same_secret(data.token, setup_token()):
         raise HTTPException(status_code=403, detail="That setup token is not the one in the server log")
     validate_password_strength(data.password)
 

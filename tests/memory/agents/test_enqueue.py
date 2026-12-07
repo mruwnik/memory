@@ -636,32 +636,36 @@ def test_enqueue_refuses_what_stops_an_agent(db_session, regular_user, fake_prov
 
 
 @pytest.mark.parametrize(
-    "modules, disabled, expected",
+    "tools, modules, disabled, expected",
     [
         (
+            ["notes_upsert", "teams_fetch", "projects_fetch"],
             frozenset(),
             frozenset(),
             [
-                "tools unavailable, module teams is off: teams_upsert",
+                "tools unavailable, module teams is off: teams_fetch",
                 "tools unavailable, module teams is off: projects_fetch",
             ],
         ),
-        (frozenset({TEAMS}), frozenset(), []),
+        (["notes_upsert", "teams_fetch", "projects_fetch"], frozenset({TEAMS}), frozenset(), []),
         (
+            ["notes_upsert", "teams_fetch", "projects_fetch"],
             frozenset({TEAMS}),
             frozenset({"notes"}),
             ["tools unavailable, server notes is disabled: notes_upsert"],
         ),
-        (frozenset({TEAMS}), frozenset({"people"}), []),
+        (["notes_upsert", "teams_fetch", "projects_fetch"], frozenset({TEAMS}), frozenset({"people"}), []),
+        (["teams_upsert"], frozenset(), frozenset(), ["tool 'teams_upsert' can never be used inside a run"]),
     ],
+    ids=["module-off", "module-on", "server-disabled", "other-server-disabled", "denied-and-module-off"],
 )
 def test_tools_of_a_disabled_server_are_a_problem(
-    db_session, regular_user, fake_providers, set_modules, modules, disabled, expected
+    db_session, regular_user, fake_providers, set_modules, tools, modules, disabled, expected
 ):
     set_modules(modules)
     db_session.add(InstanceSetting(key="disabled_mcp_servers", value=sorted(disabled)))
     db_session.commit()
-    stored = SPEC | {"tools": ["notes_upsert", "teams_upsert", "projects_fetch"]}
+    stored = SPEC | {"tools": tools}
     problems = stored_spec_problems(db_session, regular_user.id, stored)
 
     assert sorted(problems) == sorted(expected)
@@ -676,7 +680,7 @@ def test_enqueue_refuses_tools_of_a_disabled_module(
         enqueue_run(
             db_session,
             user_id=regular_user.id,
-            spec=spec(tools=["teams_upsert"]),
+            spec=spec(tools=["teams_fetch"]),
             input="hi",
             trigger=MANUAL,
         )

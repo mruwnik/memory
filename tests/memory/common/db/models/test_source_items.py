@@ -1,4 +1,3 @@
-import hashlib
 import pathlib
 from sqlalchemy import text
 from sqlalchemy.orm import Session
@@ -33,6 +32,7 @@ from memory.common.content_processing import embed_source_item
 from memory.common.embedding import estimated_tokens
 from tests.conftest import discord_image_name, unique_sha256
 from tests.data.contents import SAMPLE_MARKDOWN
+from tests.data.mime import nested
 
 
 @pytest.fixture
@@ -85,16 +85,21 @@ def test_mail_message_attachments_path(sender, folder, expected_path):
         sha256=b"test",
         content="test",
         message_id="<a@example.com>",
+        email_account_id=7,
         sender=sender,
         folder=folder,
     )
 
-    message_dir = hashlib.sha256(b"<a@example.com>").hexdigest()[:16]
-    result = mail_message.attachments_path
-    assert (
-        str(result)
-        == f"{settings.FILE_STORAGE_DIR}/emails/{expected_path}/{message_dir}"
-    )
+    assert mail_message.attachments_path.parent == settings.FILE_STORAGE_DIR / "emails" / expected_path
+
+
+def test_the_same_message_id_in_two_accounts_gets_two_attachment_dirs():
+    """Else a mail forged with another account's Message-ID overwrites its attachments."""
+    paths = {
+        MailMessage(message_id="<a@example.com>", email_account_id=account, sender="s@example.com").attachments_path
+        for account in (1, 2)
+    }
+    assert len(paths) == 2
 
 
 @pytest.mark.parametrize(
@@ -113,16 +118,12 @@ def test_mail_message_safe_filename(tmp_path, filename, expected):
         sha256=b"test",
         content="test",
         message_id="<a@example.com>",
+        email_account_id=7,
         sender="user@example.com",
         folder="INBOX",
     )
 
-    message_dir = hashlib.sha256(b"<a@example.com>").hexdigest()[:16]
-    expected = (
-        settings.FILE_STORAGE_DIR
-        / f"emails/user_example_com/INBOX/{message_dir}/{expected}"
-    )
-    assert mail_message.safe_filename(filename) == expected
+    assert mail_message.safe_filename(filename) == mail_message.attachments_path / expected
 
 
 @pytest.mark.parametrize(
@@ -1042,6 +1043,12 @@ def test_git_commit_preview_text_none_both():
 
 
 # ====== MailMessage.preview_text tests ======
+
+
+def test_mail_message_too_deeply_nested_to_parse_reads_as_subject_only():
+    msg = MailMessage(sha256=b"deep", content=nested(3000), subject="Deep")
+
+    assert (msg.body, msg.preview_text) == ("", "Deep")
 
 
 def test_mail_message_preview_text_falls_back_to_subject_when_no_body():

@@ -9,6 +9,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
+from starlette.requests import Request
 
 from memory.api import auth
 from memory.api.auth import is_whitelisted_path
@@ -813,3 +814,61 @@ def test_me_queries_off_the_event_loop_one_session_at_a_time(db_session, monkeyp
 
     assert response.json()["setup_warnings"] == ["voyage_api_key"]
     assert set(sessions.begins) == {(False, 1)}
+
+
+def csrf_probe_app() -> FastAPI:
+    app = FastAPI()
+    app.add_middleware(auth.AuthenticationMiddleware)
+
+    @app.api_route("/api/thing", methods=["GET", "POST"])
+    def thing():
+        return {"ok": True}
+
+    return app
+
+
+@pytest.mark.parametrize(
+    "method, carrier, headers, status",
+    [
+        ("POST", "cookie", lambda: {"Sec-Fetch-Site": "same-origin"}, 200),
+        ("POST", "cookie", lambda: {"Sec-Fetch-Site": "none"}, 200),
+        ("POST", "cookie", lambda: {"Origin": settings.SERVER_URL.rstrip("/")}, 200),
+        ("POST", "cookie", lambda: {}, 200),
+        ("POST", "cookie", lambda: {"Sec-Fetch-Site": "same-site"}, 403),
+        ("POST", "cookie", lambda: {"Sec-Fetch-Site": "cross-site"}, 403),
+        ("POST", "cookie", lambda: {"Origin": "https://sibling.example.org"}, 403),
+        ("POST", "cookie", lambda: {"Origin": "null"}, 403),
+        ("GET", "cookie", lambda: {"Sec-Fetch-Site": "same-site"}, 200),
+        ("POST", "bearer", lambda: {"Sec-Fetch-Site": "cross-site", "Origin": "https://sibling.example.org"}, 200),
+    ],
+    ids=[
+        "same-origin", "typed-url", "own-origin", "no-browser-headers", "sibling-site", "cross-site",
+        "foreign-origin", "opaque-origin", "cookie-get", "bearer-cross-site",
+    ],
+)
+def test_cookie_authenticated_writes_must_come_from_the_ui_origin(
+    db_session, monkeypatch, method, carrier, headers, status
+):
+    # Cookies ride along on requests a sibling site's page makes, so a cookie alone can't vouch for a write.
+    monkeypatch.setattr(settings, "DISABLE_AUTH", False)
+    token = make_token(db_session, ["*"], None, "session")
+    cookies, auth_headers = {
+        "cookie": ({settings.SESSION_COOKIE_NAME: token}, {}),
+        "bearer": ({}, {"Authorization": f"Bearer {token}"}),
+    }[carrier]
+    client = TestClient(csrf_probe_app(), cookies=cookies)
+
+    response = client.request(method, "/api/thing", headers=auth_headers | headers())
+
+    assert response.status_code == status
+
+
+@pytest.mark.parametrize(
+    "cookies, refused",
+    [([], False), ([f"{settings.SESSION_COOKIE_NAME}=tok"], True), (["access_token=tok"], True)],
+)
+def test_cross_origin_write_is_about_cookie_credentials(cookies, refused):
+    headers = [(b"sec-fetch-site", b"cross-site")] + [(b"cookie", c.encode()) for c in cookies]
+    request = Request({"type": "http", "method": "POST", "path": "/api/thing", "headers": headers})
+
+    assert auth.cross_origin_cookie_write(request) is refused

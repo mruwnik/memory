@@ -36,6 +36,20 @@ MAX_NAME_CHARS = 100
 # A run must not manage agents, runs or subscriptions, which would escape its
 # caps and let content it read plant lasting work.
 DENIED_TOOL_PREFIXES = ("agent_", "subscription_")
+# Nor change team or project membership, or merge or delete people (taking
+# one Person's teams and items into another, or dropping them), which would
+# let that content grant or revoke someone's lasting access.
+# Each also refuses itself in a run (mcp_client.refuse_in_run), and
+# people_upsert refuses identity changes in runs.
+DENIED_TOOLS = frozenset({
+    "teams_upsert",
+    "teams_team_add_member",
+    "teams_team_remove_member",
+    "projects_upsert",
+    "projects_delete",
+    "people_merge",
+    "people_delete",
+})
 # 64: the strictest provider limit on tool names (OpenAI function names).
 TOOL_NAME = re.compile(r"^[a-zA-Z0-9_-]{1,64}$")
 MAX_RESULT_SCHEMA_BYTES = 64 * 1024
@@ -163,7 +177,7 @@ def uses_server(spec: AgentSpec) -> bool:
 
 def is_denied(tool: str) -> bool:
     """Tools a run may never call, whichever server exposes them."""
-    return tool.startswith(DENIED_TOOL_PREFIXES)
+    return tool.startswith(DENIED_TOOL_PREFIXES) or tool in DENIED_TOOLS
 
 
 # Memory's own child-run tools, which a spec may opt in to: they act only on the

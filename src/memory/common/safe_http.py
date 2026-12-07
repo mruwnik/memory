@@ -22,7 +22,8 @@ import re
 import socket
 import time
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterable
-from dataclasses import dataclass
+from contextlib import asynccontextmanager
+from dataclasses import dataclass, replace
 from typing import Any, cast
 from urllib.parse import urlparse
 
@@ -66,6 +67,8 @@ ALWAYS_BLOCKED_NETWORKS = CLOUD_INTERNAL_NETWORKS + tuple(
 )
 NAT64 = ipaddress.ip_network("64:ff9b::/96")
 IPV4_COMPATIBLE = ipaddress.ip_network("::/96")
+# SIIT (RFC 6145) IPv4-translated addresses, ::ffff:0:a.b.c.d
+IPV4_TRANSLATED = ipaddress.ip_network("::ffff:0:0:0/96")
 STACK_TTL_SEC = 30.0
 GENERIC_REFUSAL = "connection refused: destination not allowed"
 
@@ -88,7 +91,8 @@ class UnsupportedEncoding(httpx.DecodingError):
 
 def embedded_ipv4(address: IPAddress) -> ipaddress.IPv4Address | None:
     """The IPv4 address a translation or tunnelling scheme routes `address`
-    to: v4-mapped, v4-compatible, well-known NAT64, 6to4 or the Teredo client."""
+    to: v4-mapped, v4-compatible, SIIT-translated, well-known NAT64, 6to4 or
+    the Teredo client."""
     if not isinstance(address, ipaddress.IPv6Address):
         return None
     if address.ipv4_mapped:
@@ -97,7 +101,7 @@ def embedded_ipv4(address: IPAddress) -> ipaddress.IPv4Address | None:
         return address.sixtofour
     if address.teredo:
         return address.teredo[1]
-    if address in NAT64 or address in IPV4_COMPATIBLE:
+    if address in NAT64 or address in IPV4_COMPATIBLE or address in IPV4_TRANSLATED:
         return ipaddress.IPv4Address(int(address) & 0xFFFFFFFF)
     return None
 
@@ -226,10 +230,13 @@ def container_networks() -> list[IPNetwork]:
     )
 
 
+def own_host() -> str:
+    return normalize_host(urlparse(settings.SERVER_URL).hostname or "")
+
+
 @functools.cache
 def default_policy() -> NetworkPolicy:
     """Static parts only; the stack's addresses are resolved per dial."""
-    own_host = urlparse(settings.SERVER_URL).hostname or ""
     hosts = {
         normalize_host(h)
         for h in (
@@ -237,7 +244,7 @@ def default_policy() -> NetworkPolicy:
             settings.DB_HOST,
             settings.REDIS_HOST,
             settings.QDRANT_HOST,
-            own_host,
+            own_host(),
         )
         if h
     }
@@ -250,40 +257,53 @@ def default_policy() -> NetworkPolicy:
     )
 
 
+def public_policy() -> NetworkPolicy:
+    return replace(default_policy(), public_only=True)
+
+
+def distinct_addresses(infos: Iterable[tuple]) -> list[IPAddress]:
+    """getaddrinfo's answers as addresses, scope ids dropped, first-seen order."""
+    return list(dict.fromkeys(ipaddress.ip_address(str(info[4][0]).split("%", 1)[0]) for info in infos))
+
+
 async def resolve(host: str) -> list[IPAddress]:
     try:
         return [ipaddress.ip_address(host)]
     except ValueError:
         pass
     try:
-        infos = await asyncio.get_running_loop().getaddrinfo(
-            host, None, type=socket.SOCK_STREAM
-        )
+        infos = await asyncio.get_running_loop().getaddrinfo(host, None, type=socket.SOCK_STREAM)
     except (socket.gaierror, UnicodeError):
         return []
-    return list(
-        dict.fromkeys(
-            ipaddress.ip_address(str(info[4][0]).split("%", 1)[0]) for info in infos
-        )
-    )
+    return distinct_addresses(infos)
 
 
-class StackAddresses:
+class StackCache:
     """What the blocked hosts resolve to, re-resolved every STACK_TTL_SEC so a
     recreated container with a new address stays blocked."""
 
-    def __init__(self, resolve: Resolver):
-        self.resolve = resolve
+    def __init__(self):
         self.cached: dict[frozenset[str], tuple[float, frozenset[IPAddress]]] = {}
 
-    async def get(self, hosts: frozenset[str]) -> frozenset[IPAddress]:
-        hit = self.cached.get(hosts)
-        if hit and hit[0] > time.monotonic():
-            return hit[1]
-        answers = await asyncio.gather(*(self.resolve(h) for h in sorted(hosts)))
+    def hit(self, hosts: frozenset[str]) -> frozenset[IPAddress] | None:
+        entry = self.cached.get(hosts)
+        return entry[1] if entry and entry[0] > time.monotonic() else None
+
+    def remember(self, hosts: frozenset[str], answers: Iterable[list[IPAddress]]) -> frozenset[IPAddress]:
         addresses = frozenset(a for answer in answers for a in answer)
         self.cached[hosts] = (time.monotonic() + STACK_TTL_SEC, addresses)
         return addresses
+
+
+class StackAddresses:
+    def __init__(self, resolve: Resolver):
+        self.resolve = resolve
+        self.cache = StackCache()
+
+    async def get(self, hosts: frozenset[str]) -> frozenset[IPAddress]:
+        if (hit := self.cache.hit(hosts)) is not None:
+            return hit
+        return self.cache.remember(hosts, await asyncio.gather(*(self.resolve(h) for h in sorted(hosts))))
 
 
 class PinnedBackend(httpcore.AsyncNetworkBackend):
@@ -492,6 +512,27 @@ def public_http_client(
     )
 
 
+def public_only_backend() -> PinnedBackend:
+    """For fetching pages and files, which are public; unlike MCP servers,
+    which users may run on their LAN."""
+    return PinnedBackend(policy=public_policy())
+
+
+@asynccontextmanager
+async def stream_following_redirects(
+    client: httpx.AsyncClient, url: str, max_redirects: int
+) -> AsyncIterator[httpx.Response]:
+    """GET ``url`` as a stream, following redirects; each hop dials through
+    ``client``'s transport, so every hop gets its check."""
+    for _ in range(max_redirects + 1):
+        async with client.stream("GET", url) as response:
+            if not response.is_redirect:
+                yield response
+                return
+            url = str(response.url.join(response.headers["location"]))
+    raise httpx.TooManyRedirects(f"more than {max_redirects} redirects")
+
+
 def mcp_http_client(
     headers: dict[str, str] | None = None,
     timeout: httpx.Timeout | float | None = None,
@@ -502,21 +543,38 @@ def mcp_http_client(
     return public_http_client(headers, timeout, auth, per_event=True, **kwargs)
 
 
+def resolve_sync(host: str) -> list[IPAddress]:
+    try:
+        return distinct_addresses(socket.getaddrinfo(host, None, type=socket.SOCK_STREAM))
+    except (socket.gaierror, UnicodeError):
+        return []
+
+
+# Shared by every sync client, since downloads build one per call. Worker
+# threads share it without a lock: a race costs at most a redundant resolve.
+SYNC_STACK = StackCache()
+
+
+def sync_stack_addresses(hosts: frozenset[str]) -> frozenset[IPAddress]:
+    if (hit := SYNC_STACK.hit(hosts)) is not None:
+        return hit
+    return SYNC_STACK.remember(hosts, (resolve_sync(h) for h in sorted(hosts)))
+
+
 class PinnedSyncBackend(httpcore.NetworkBackend):
-    """Synchronous download backend; only checked numeric addresses are dialed."""
+    """Synchronous download backend; only checked numeric addresses are dialed.
+    Public-only by default, with the stack and this instance's own hosts
+    refused as for public_only_backend."""
 
     def __init__(self, policy: NetworkPolicy | None = None, inner=None):
-        self.policy = policy or NetworkPolicy(public_only=True)
+        self.policy = policy or public_policy()
         self.inner = inner or httpcore.SyncBackend()
 
     def connect_tcp(self, host, port, timeout=None, local_address=None, socket_options=None):
+        addresses = resolve_sync(host)
         try:
-            infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
-            addresses = list(dict.fromkeys(
-                ipaddress.ip_address(str(info[4][0]).split("%", 1)[0]) for info in infos
-            ))
-            self.policy.check(host, addresses)
-        except (socket.gaierror, UnicodeError, UnsafeURLError) as exc:
+            self.policy.check(host, addresses, sync_stack_addresses(self.policy.blocked_hosts))
+        except UnsafeURLError as exc:
             raise BlockedDestination() from exc
         last_error = None
         for address in addresses:

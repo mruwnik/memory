@@ -44,7 +44,7 @@ from memory.agents.external import (
     refresh_tool_cache,
     save,
 )
-from memory.agents.mcp_client import calling_run, memory_tools
+from memory.agents.mcp_client import calling_run, in_run, memory_tools
 from memory.agents.prebuilt import PREBUILT_AGENTS, code_agent
 from memory.agents.queues import backlog, claimable_queues, is_delivery, ready_to_claim, take_from_queue
 from memory.agents.provider_keys import (
@@ -78,11 +78,12 @@ from memory.agents.subscriptions import (
     source_types,
 )
 from memory.agents.work import HELD_OUT
-from memory.api.auth import token_api_key
+from memory.api.auth import lookup_principal, token_api_key
 from memory.api.MCP.access import get_mcp_current_user
 from memory.api.MCP.visibility import READ_ONLY, require_scopes, visible_when
 from memory.common import settings
-from memory.common.access_control import has_admin_scope
+from memory.common.access_control import credential_scopes, has_admin_scope
+from memory.common.crypto import same_secret
 from memory.common.db.connection import DBSession, make_session
 from memory.common.db.models import (
     AgentDefinition,
@@ -109,7 +110,7 @@ from memory.common.llms.registry import PROVIDERS, all_models, split_model
 from memory.common.mcp_oauth import MCPServerError, describe, revoke
 from memory.common.notify import channel_problems, get_notification_channel, user_info_for
 from memory.common.rate_limit import check_rate_limit
-from memory.common.scopes import SCOPE_AGENTS, SCOPE_AGENTS_WORK, SCOPE_WRITE
+from memory.common.scopes import SCOPE_AGENTS, SCOPE_AGENTS_WORK, SCOPE_WRITE, has_scope
 
 logger = logging.getLogger(__name__)
 
@@ -297,6 +298,31 @@ def provider_key_errors(spec: AgentSpec) -> list[str]:
         return []
 
 
+def narrowed_credential() -> bool:
+    """Whether the caller acts through a key with fewer scopes than its account."""
+    token, scopes = caller_token()
+    with make_session() as db:
+        principal = lookup_principal(token, db, record_use=False)
+        if principal is None:
+            raise ValueError("Not authenticated")
+        account = credential_scopes(principal.user, None)
+    return not all(has_scope(scopes, s) for s in account)
+
+
+def check_worker_placement(spec: AgentSpec) -> None:
+    """Workers run a spec with their own tools and credentials (a shell on the
+    worker's host, say), unchecked against the caller's, so a caller who chooses
+    what they run can reach execution there. Narrowed keys are refused so they
+    can't widen themselves that way. Unlike REST's get_interactive_user, any
+    credential holding all the account's scopes is accepted, connectors and API
+    keys included: such a token already acts for the whole account, and the web
+    UI can't set placement yet, so it is the only way to create worker agents."""
+    if spec.placement != "server_only" and narrowed_credential():
+        raise ValueError(
+            "only a credential holding all your account's scopes can put an agent on workers"
+        )
+
+
 async def check_spec(spec: AgentSpec) -> None:
     """Workers act with their own credentials, so a spec only they run isn't held to
     the caller's keys, tools or servers."""
@@ -337,8 +363,11 @@ async def upsert(
     server_first / runner_first, which move a run nobody has claimed fallback_after
     minutes (1..720) after it was placed to the other side; omit fallback_after for never), requires (what a worker
     needs to take its runs: {"models": [globs], "tools": ["server:tool" globs],
-    "flags": [...]}). A spec only workers run isn't checked against your keys or tools.
-    Errors name every problem at once.
+    "flags": [...]}). A spec only workers run isn't checked against your keys or tools;
+    any placement but server_only takes a credential holding all your account's
+    scopes. Errors name every problem at once. `warnings` says when an ingest
+    subscription feeds the agent outside content while its tools can write or reach
+    outside memory.
     """
     user_id, _ = caller()
     name = name.strip()
@@ -348,6 +377,7 @@ async def upsert(
         raise ValueError(f"name must be at most {MAX_NAME_CHARS} characters")
     with make_session() as db:
         parsed = keyed_spec(db, user_id, spec)
+    check_worker_placement(parsed)
     await check_spec(parsed)
     with make_session() as db:
         if definition_id is None:
@@ -363,7 +393,13 @@ async def upsert(
             db.flush()
         except IntegrityError as e:
             raise ValueError(f"you already have an agent named {name!r}") from e
-        return definition.serialize()
+        saved = definition.serialize()
+        fed = definition_id is not None and db.query(
+            db.query(Subscription)
+            .filter(Subscription.definition_id == definition_id, Subscription.kind == INGEST)
+            .exists()
+        ).scalar()
+    return saved | {"warnings": await exposure_warnings(parsed) if fed else []}
 
 
 @agent_mcp.tool()
@@ -582,6 +618,8 @@ async def run(
             require_notify_channel(db, user_id)
         if overrides:
             parsed = parse_spec(parsed.model_dump(mode="json") | overrides)
+        if overrides or (definition is None and slug is None):
+            check_worker_placement(parsed)
         await check_spec(parsed)
         parent = None
         if parent_id is not None:
@@ -631,7 +669,7 @@ async def wait(
     Called by a run, it reaches only that run's children.
     """
     user_id, is_admin = caller()
-    by_run = calling_run(get_access_token()) is not None
+    by_run = in_run()
     deadline = time.monotonic() + min(max(wait, 0), settings.AGENT_MAX_WAIT_SEC)
     while True:
         with make_session() as db:
@@ -684,7 +722,7 @@ async def list_runs(
     run, it marks nothing seen.
     """
     user_id, _ = caller()
-    by_run = calling_run(get_access_token()) is not None
+    by_run = in_run()
     with make_session() as db:
         query = db.query(AgentRun).filter(AgentRun.user_id == user_id)
         if unseen:
@@ -779,7 +817,7 @@ WORKER_SPEC_FIELDS = (
 
 def worker_caller() -> int:
     """The calling worker's user id; runs may never take work, which would escape their caps."""
-    if calling_run(get_access_token()) is not None:
+    if in_run():
         raise ValueError("runs can't claim or submit work")
     user_id, _ = caller()
     return user_id
@@ -823,7 +861,7 @@ def leased_run(db: DBSession, run_id: str, lease_token: str, user_id: int) -> Ag
         or run.lease_token is None
     ):
         raise ValueError(f"unknown run {run_id}")
-    if run.worker_user_id != user_id or not secrets.compare_digest(run.lease_token, lease_token):
+    if run.worker_user_id != user_id or not same_secret(run.lease_token, lease_token):
         raise ValueError("lease token does not match this run's current claim")
     return run
 
@@ -1201,7 +1239,7 @@ async def catalog() -> dict:
 
 
 async def exposure_warnings(spec: AgentSpec) -> list[str]:
-    """Tools a subscription would hand to content nobody vetted: writes and egress."""
+    """Tools an ingest subscription would hand to content nobody vetted: writes and egress."""
     egress = sorted(set(spec.tools) & BUILTIN_TOOLS)
     names = [n for n in spec.tools if n not in BUILTIN_TOOLS]
     writes = []
@@ -1214,7 +1252,7 @@ async def exposure_warnings(spec: AgentSpec) -> list[str]:
     if not (egress or writes):
         return []
     return [
-        "this subscription feeds external content to an agent that can "
+        "an ingest subscription feeds external content to an agent that can "
         f"write or reach outside memory ({', '.join(writes + egress)}); "
         "content could steer those tools, so keep the caps tight"
     ]

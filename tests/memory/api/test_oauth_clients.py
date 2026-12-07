@@ -1,27 +1,27 @@
 """What an OAuth client's session may do, and what the login page tells the user
 about the client asking for access."""
 
-import uuid
 from urllib.parse import urlsplit
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timedelta
 
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from memory.agents.runner import mint_session
-from memory.api import auth, users
-from memory.api.MCP.oauth_provider import make_token_from_data
+from memory.api import auth, instance_settings, users
 from memory.common import settings
 from memory.common.db.models import APIKey, HumanUser, UserSession
-from memory.common.db.models.users import OAuthClientInformation, OAuthState
+from tests.data.oauth import (
+    THIRD_PARTY,
+    authorization,
+    oauth_token,
+    register_client,
+    registration,
+    web_ui_redirect,
+)
 
 PASSWORD = "current-pass-123"
-THIRD_PARTY = "https://claude.ai/api/mcp/auth_callback"
-
-
-def web_ui_redirect() -> str:
-    return settings.SERVER_URL.rstrip("/") + "/"
 
 
 def report_redirect() -> str:
@@ -48,49 +48,8 @@ def api(db_session, monkeypatch):
     app = FastAPI()
     app.add_middleware(auth.AuthenticationMiddleware)
     app.include_router(users.router)
+    app.include_router(instance_settings.router)
     return TestClient(app)
-
-
-def register_client(db_session, redirect_uri: str, name: str = "Some Client") -> str:
-    client_id = uuid.uuid4().hex
-    db_session.add(
-        OAuthClientInformation(
-            client_id=client_id,
-            client_id_issued_at=0,
-            redirect_uris=[redirect_uri],
-            token_endpoint_auth_method="none",
-            grant_types=["authorization_code", "refresh_token"],
-            response_types=["code"],
-            scope="read write",
-            client_name=name,
-        )
-    )
-    db_session.flush()
-    return client_id
-
-
-def authorization(db_session, client_id: str, redirect_uri: str, user_id: int | None = None) -> OAuthState:
-    state = OAuthState(
-        state=uuid.uuid4().hex,
-        client_id=client_id,
-        redirect_uri=redirect_uri,
-        redirect_uri_provided_explicitly=True,
-        code_challenge="c",
-        scopes=["read"],
-        user_id=user_id,
-        expires_at=datetime.now(timezone.utc).replace(tzinfo=None) + timedelta(minutes=10),
-    )
-    db_session.add(state)
-    db_session.commit()
-    return state
-
-
-def oauth_token(db_session, user, redirect_uri: str, refreshed: bool) -> str:
-    client_id = register_client(db_session, redirect_uri)
-    state = authorization(db_session, client_id, redirect_uri, user.id)
-    # A refresh exchange issues a session with no authorization of its own.
-    state_id = None if refreshed else state.id
-    return make_token_from_data(db_session, state_id, user.id, client_id, ["read"]).access_token
 
 
 def agent_run_token(db_session, user) -> str:
@@ -132,8 +91,9 @@ def keyless_run_token(db_session, user) -> str:
         (setup_token, 200),
         (lambda db, u: oauth_token(db, u, THIRD_PARTY, refreshed=False), 403),
         (lambda db, u: oauth_token(db, u, THIRD_PARTY, refreshed=True), 403),
-        (lambda db, u: oauth_token(db, u, report_redirect(), refreshed=False), 403),
-        (lambda db, u: oauth_token(db, u, report_redirect(), refreshed=True), 403),
+        # Current redirect rules refuse this client, so its tokens don't authenticate.
+        (lambda db, u: oauth_token(db, u, report_redirect(), refreshed=False), 401),
+        (lambda db, u: oauth_token(db, u, report_redirect(), refreshed=True), 401),
         (agent_run_token, 403),
         (keyless_run_token, 403),
         (unmarked_session_token, 403),
@@ -145,21 +105,25 @@ def keyless_run_token(db_session, user) -> str:
         "clientless-not-setup", "api-key",
     ],
 )
-def test_only_web_ui_logins_create_api_keys(api, db_session, human, make_token, status):
+@pytest.mark.parametrize(
+    "method, path, body",
+    [
+        ("POST", "/api/users/{id}/api-keys", {"name": "k", "scopes": ["read"]}),
+        ("GET", "/api/users/me", None),
+        ("POST", "/api/users", {"name": "N", "email": "n@example.com", "user_type": "bot", "scopes": ["*"]}),
+        ("GET", "/api/settings", None),
+    ],
+    ids=["create-key", "read-account", "create-user", "server-settings"],
+)
+def test_only_web_ui_logins_manage_accounts(api, db_session, human, make_token, status, method, path, body):
     token = make_token(db_session, human)
-    response = api.post(
-        f"/api/users/{human.id}/api-keys",
+    response = api.request(
+        method,
+        path.format(id=human.id),
         headers={"Authorization": f"Bearer {token}"},
-        json={"name": "k", "scopes": ["read"]},
+        json=body,
     )
     assert response.status_code == status
-
-
-def test_connector_session_still_reads_user_details(api, db_session, human):
-    """Connectors keep their full scopes; only key creation is held back."""
-    token = oauth_token(db_session, human, THIRD_PARTY, refreshed=False)
-    response = api.get("/api/users/me", headers={"Authorization": f"Bearer {token}"})
-    assert response.status_code == 200
 
 
 @pytest.fixture
@@ -240,17 +204,6 @@ def test_login_page_names_a_client_redirecting_elsewhere_on_this_server(
     response = login_page(client, db_session, redirect, "React Memory App")
 
     assert ("wants access to your Memory" in response.text) == host_shown
-
-
-def registration(redirect_uri: str) -> dict:
-    return {
-        "client_name": "React Memory App",
-        "redirect_uris": [redirect_uri],
-        "grant_types": ["authorization_code", "refresh_token"],
-        "response_types": ["code"],
-        "scope": "read write",
-        "token_endpoint_auth_method": "none",
-    }
 
 
 @pytest.mark.parametrize(
@@ -354,3 +307,11 @@ def test_web_ui_callback_compares_the_origin_a_browser_loads(monkeypatch, uri, e
     monkeypatch.setattr(settings, "ALLOW_LOCALHOST_CORS", False)
 
     assert auth.is_web_ui_callback(uri) is expected
+
+
+def test_admin_cannot_reset_own_password(api, human, web_ui_headers):
+    response = api.post(
+        f"/api/users/{human.id}/reset-password", headers=web_ui_headers, json={"new_password": "brand-new-pass-99"}
+    )
+
+    assert response.status_code == 400

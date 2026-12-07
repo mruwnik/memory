@@ -46,14 +46,16 @@ def secret_env(key: str, default: str = "") -> str:
 # Loopback: RFC 8252 native-app clients (Claude Code/Desktop, Cursor,
 # mcp-inspector) bind an ephemeral localhost port for the OAuth redirect, so the
 # port is unknowable at config time and the matcher relaxes loopback to
-# (scheme, host). The rest are the hosted chat apps' connector callbacks.
+# (scheme, host). The rest are the hosted chat apps' documented connector
+# callbacks, matched by exact path because those hosts also serve pages their
+# users publish; a trailing ``/*`` stands for one opaque path segment.
 OAUTH_REDIRECT_DEFAULTS = [
     "http://localhost",
     "http://127.0.0.1",
-    "https://claude.ai",
-    "https://claude.com",
-    "https://chatgpt.com",
-    "https://grok.com",
+    "https://claude.ai/api/mcp/auth_callback",
+    "https://claude.com/api/mcp/auth_callback",
+    "https://chatgpt.com/connector_platform_oauth_redirect",
+    "https://chatgpt.com/connector/oauth/*",
 ]
 
 
@@ -357,6 +359,10 @@ MCP_BLOCKED_NETWORKS = os.getenv("MCP_BLOCKED_NETWORKS", "")
 # Set in the container images: also block every network this container is
 # attached to, failing closed if the route table can't be read.
 MCP_BLOCK_CONTAINER_NETWORKS = boolean_env("MCP_BLOCK_CONTAINER_NETWORKS", False)
+# IMAP/SMTP may reach SERVER_URL's host on mail ports, for a mail server on the
+# same box. Off by default: such a server may trust local connections, and any
+# user who adds a mail account chooses the host.
+MAIL_ALLOW_OWN_HOST = boolean_env("MAIL_ALLOW_OWN_HOST", False)
 
 
 # Search settings. The ENABLE_* ceilings are None when unset: their defaults are in
@@ -379,9 +385,11 @@ MAX_NON_PREVIEW_LENGTH = int(os.getenv("MAX_NON_PREVIEW_LENGTH", 2000))
 SERVER_URL = os.getenv("SERVER_URL", "http://localhost:8000")
 
 # OAuth settings
-# Comma-separated list of redirect-URI origins permitted in dynamic client
+# Comma-separated list of redirect URIs permitted in dynamic client
 # registration, ADDED to the always-present defaults (see
-# OAUTH_REDIRECT_DEFAULTS) so adding a web origin can't lock out other clients. Set to "*" to allow any redirect_uri (not recommended for production).
+# OAUTH_REDIRECT_DEFAULTS) so adding a web origin can't lock out other clients.
+# An entry without a path allows its whole origin; one with a path allows only
+# that path. Set to "*" to allow any redirect_uri (not recommended for production).
 # Example: "https://app.example.com"
 OAUTH_REDIRECT_URI_ALLOWLIST: list[str] = build_redirect_allowlist(
     os.getenv("OAUTH_REDIRECT_URI_ALLOWLIST", ""), SERVER_URL
@@ -544,6 +552,9 @@ MUPDF_MEMORY_BYTES = int(os.getenv("MUPDF_MEMORY_BYTES", 1536 * 1024 * 1024))
 MUPDF_CPU_SECONDS = int(os.getenv("MUPDF_CPU_SECONDS", 300))
 MUPDF_TIMEOUT_SECONDS = int(os.getenv("MUPDF_TIMEOUT_SECONDS", 360))
 MUPDF_OUTPUT_BYTES = int(os.getenv("MUPDF_OUTPUT_BYTES", 512 * 1024 * 1024))
+# Text one parse may extract, all pages together (UTF-8): the worker holds it
+# all and chunks and embeds it, and a small PDF can repeat one stream on every page.
+MUPDF_MAX_TEXT_BYTES = int(os.getenv("MUPDF_MAX_TEXT_BYTES", 32 * 1024 * 1024))
 # Images fetched for one web page or HTML report: <img> tags past the count,
 # or once the byte total is stored, keep their remote URLs.
 MAX_DOCUMENT_IMAGES = int(os.getenv("MAX_DOCUMENT_IMAGES", 100))

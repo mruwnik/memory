@@ -10,6 +10,7 @@ from sqlalchemy import Text, cast, or_, select
 from sqlalchemy.dialects.postgresql import ARRAY as PG_ARRAY
 from sqlalchemy.orm import Session, scoped_session, selectinload
 
+from memory.agents.mcp_client import refuse_in_run
 from memory.api.MCP.access import get_mcp_current_user
 from memory.api.MCP.audit import audit_call
 from memory.api.MCP.visibility import READ_ONLY, require_scopes, visible_when
@@ -47,6 +48,14 @@ def resolve_person(
     if isinstance(identifier, int) or (isinstance(identifier, str) and identifier.isdigit()):
         return session.query(Person).filter(Person.id == int(identifier)).first()
     return find_person(session, str(identifier))
+
+
+def team_roles(session: Session | scoped_session[Session], team_id: int) -> dict[int, str]:
+    """Each member's role in the team, by person id."""
+    rows = session.execute(
+        select(team_members.c.person_id, team_members.c.role).where(team_members.c.team_id == team_id)
+    )
+    return {row.person_id: row.role for row in rows}
 
 
 def team_to_dict(
@@ -228,6 +237,7 @@ async def upsert(
     Returns:
         Dict with team data and membership changes
     """
+    refuse_in_run()
     derived_slug = not slug
     slug = slug or make_slug(name)
     if not slug:
@@ -260,6 +270,7 @@ async def upsert(
                 "another name: pass `slug` explicitly to create a new team, or that "
                 "team's slug to update it"
             }
+        caller_role = None
         if existing_team:
             caller_role = get_caller_team_role(session, user, existing_team.id)
             if caller_role not in ("lead", "admin"):
@@ -291,7 +302,14 @@ async def upsert(
                 .first()
             )
             if team:
-                result["membership_changes"] = set_team_members(session, team, members, user.id)
+                try:
+                    result["membership_changes"] = set_team_members(
+                        session, team, members, user.id, caller_role
+                    )
+                except OutrankedRemoval as e:
+                    # make_session commits on exit, so undo the team record changes too.
+                    session.rollback()
+                    return {"error": str(e)}
 
         session.commit()
 
@@ -308,15 +326,22 @@ async def upsert(
     return result
 
 
+class OutrankedRemoval(ValueError):
+    pass
+
+
 def set_team_members(
     session: Session | scoped_session[Session],
     team: Team,
     member_identifiers: list[str],
     creator_id: int | None,
+    caller_role: str | None,
 ) -> dict[str, Any]:
     """Set team to exactly these members.
 
-    Returns dict with added/removed counts and any warnings.
+    Raises OutrankedRemoval, before changing membership, if that would remove a member
+    whose role outranks ``caller_role``. Returns dict with added/removed
+    counts and any warnings.
     """
     current_member_list = list(team.members)
     current_member_ids = {p.id for p in current_member_list}
@@ -347,6 +372,13 @@ def set_team_members(
 
     to_add_ids = set(target_people) - current_member_ids
     to_remove_ids = current_member_ids - set(target_people)
+
+    roles = team_roles(session, team.id)
+    if outranked := [
+        p.identifier for p in current_member_list
+        if p.id in to_remove_ids and outranks(roles.get(p.id), caller_role)
+    ]:
+        raise OutrankedRemoval(f"Can't remove {', '.join(outranked)}: their team role outranks yours")
 
     for person in current_member_list:
         if person.id in to_remove_ids:
@@ -409,14 +441,7 @@ async def fetch(
         if not team_obj:
             return {"error": f"Team not found: {team}"}
 
-        # Fetch member roles from junction table if including members
-        member_roles: dict[int, str] | None = None
-        if include_members:
-            role_query = session.execute(
-                select(team_members.c.person_id, team_members.c.role)
-                .where(team_members.c.team_id == team_obj.id)
-            )
-            member_roles = {row.person_id: row.role for row in role_query}
+        member_roles = team_roles(session, team_obj.id) if include_members else None
 
         return {
             "team": team_to_dict(
@@ -507,6 +532,7 @@ async def team_add_member(
     Returns:
         Result, or error if team not found/accessible
     """
+    refuse_in_run()
     logger.info(f"MCP: Adding {person} to team {team}")
 
     if role not in ("member", "lead", "admin"):
@@ -540,10 +566,7 @@ async def team_add_member(
         if caller_role not in ("lead", "admin"):
             return {"error": "Only team leads and admins can add members"}
 
-        # Verify caller cannot assign a role higher than their own.
-        caller_rank = _ROLE_RANK.get(caller_role, -1)
-        target_rank = _ROLE_RANK.get(role, -1)
-        if target_rank > caller_rank:
+        if outranks(role, caller_role):
             return {
                 "error": (
                     f"Cannot assign role '{role}' — "
@@ -595,6 +618,7 @@ async def team_remove_member(
     Returns:
         Result, or error if team not found/accessible
     """
+    refuse_in_run()
     logger.info(f"MCP: Removing {person} from team {team}")
 
     with make_session() as session:
@@ -631,6 +655,14 @@ async def team_remove_member(
                 "message": f"{person_obj.identifier} is not a member of {team_obj.slug}",
                 "was_not_member": True,
             }
+
+        target_role = session.execute(
+            select(team_members.c.role).where(
+                team_members.c.team_id == team_obj.id, team_members.c.person_id == person_obj.id
+            )
+        ).scalar_one()
+        if outranks(target_role, caller_role):
+            return {"error": f"Can't remove a team {target_role} — your team role is '{caller_role}'"}
 
         # Remove from team
         team_obj.members.remove(person_obj)
@@ -707,6 +739,10 @@ async def project_list_access(
 
 # Role ordering for privilege checks — higher index = higher privilege.
 _ROLE_RANK = {"member": 0, "lead": 1, "admin": 2}
+
+
+def outranks(role: str | None, other: str | None) -> bool:
+    return _ROLE_RANK.get(role or "", -1) > _ROLE_RANK.get(other or "", -1)
 
 
 def get_caller_team_role(

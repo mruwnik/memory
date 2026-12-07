@@ -154,6 +154,17 @@ def test_a_download_outlasting_its_time_cap_fails(tmp_path: pathlib.Path):
     assert (ok, dest.exists()) == (False, False)
 
 
+def test_a_download_to_bytes_outlasting_its_time_cap_fails():
+    """A server trickling bytes inside every read timeout still can't hold the download open."""
+    clock = itertools.count(step=100)
+    with (
+        patch("memory.common.downloads.checked_get", return_value=_FakeChunkResponse([b"x"] * 5)),
+        patch("memory.common.downloads.time.monotonic", side_effect=lambda: next(clock)),
+    ):
+        result = stream_download_to_bytes("http://example.com/f", max_bytes=1024)
+    assert result is None
+
+
 @pytest.mark.parametrize(
     "reply",
     [

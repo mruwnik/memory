@@ -1,5 +1,5 @@
 # Backend base stage
-FROM python:3.12-slim AS backend-base
+FROM python:3.12-slim-trixie AS backend-base
 
 WORKDIR /app
 

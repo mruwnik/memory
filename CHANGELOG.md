@@ -22,6 +22,41 @@ a new, empty `## Unreleased` above it.
 
 ## Unreleased
 
+### Changes
+- Requests that change something and are authenticated only by the session cookie are refused (403) when the browser says they come from another origin, including sibling subdomains; requests with an `Authorization` header are unaffected.
+- Synchronous downloads (URL ingest, Slack files, CalDAV) and IMAP/SMTP connections refuse this instance's own host, the stack's services and `MCP_BLOCKED_NETWORKS` like the async client does, and every outbound check treats SIIT-translated IPv6 addresses (`::ffff:0:a.b.c.d`) as the IPv4 address they carry.
+- The Discord bot's confirm prompt for a link code names the Memory account by its id and the instance's host instead of the account's self-chosen name and email, and warns to confirm only codes you made yourself.
+- Creating or moving an email, calendar, transcript, Drive folder, Discord, Slack or Beeper source into a project, or changing its sensitivity, needs a role in that project that allows the sensitivity, as the MCP tools already required (a contributor can file only public and basic content). Only a change is checked: saving other settings of a source already filed higher than your role still works, but moving, lowering or hiding it needs a role that allows where it was; a project member can still hide an email account filed within their role.
+- `organizer_create_task` matches an existing task by title only among the caller's own tasks, so another user's same-titled task is neither returned nor blocks creation. Tasks created before this release aren't matched, so re-creating one by title makes a new task once.
+- A team lead can no longer remove a team admin, either with `teams_team_remove_member` or by leaving them out of `teams_upsert` members.
+- A PDF or book whose pages together yield more than `MUPDF_MAX_TEXT_BYTES` (default 32 MiB) of text is refused, and a PDF sent as an ebook keeps the `MAX_PDF_PAGES` limit.
+- `core_fetch_file` returns text files inside an untrusted-data block, like `core_fetch` and search, so stored text isn't read as instructions; the web UI unwraps it as before.
+- `core_fetch_file` applies its 10 MiB limit to text files too, checked before the file is read.
+- Each email account stores its own copy of mail, deduplicated by Message-ID within that account only, so mail another account (or another user) stored first under the same Message-ID no longer stops it being stored.
+- Signatures, nonces and tokens containing non-ASCII characters are rejected like any other mismatch instead of causing a server error.
+- Putting an agent spec on workers (any placement but `server_only`, by `agent_upsert`, an inline `agent_run` or a placement override) needs a credential with all the account's scopes (a login, or a connector or API key granted every scope); a narrower key can still run saved worker agents.
+- The MCP `add_content` tool fetches URLs and stores content without blocking the API, under one overall deadline, and runs at most two URL ingests at a time per API process and one per user (others wait up to 20s, then get a "busy" error), so slow or large URLs can't stall other requests or exhaust the API's memory. Worker downloads into memory (comics) get the same overall deadline as downloads to disk.
+- Email whose MIME parts are nested more than 100 deep is skipped for good, instead of being re-downloaded and failing on every Gmail sync or holding an IMAP account's cutoff back. Such mail stored earlier reads with an empty body instead of failing search and fetch.
+- OAuth client registration and authorization accept only the documented connector callback paths on claude.ai, claude.com and chatgpt.com, not any page on those hosts. Grok is no longer allowed by default: operators who use its connector add `https://grok.com` to `OAUTH_REDIRECT_URI_ALLOWLIST`. Connectors registered earlier with a redirect URI these rules now refuse are cut off at upgrade: their access tokens stop working on MCP and the API, code and refresh exchanges fail (a refresh attempt also revokes the client's refresh tokens), and the user reconnects them. The same applies whenever the rules change later: changing `SERVER_URL`'s scheme or host signs everyone out of the web UI, and each user must clear the site's storage in their browser before they can sign in again, because the web UI keeps reusing its old, now-refused client.
+- Images build on `python:3.12-slim-trixie` (OpenSSL 3.5, hybrid post-quantum TLS) instead of the floating `3.12-slim` tag.
+- Caddy on AWS boxes requests P-384 certificates instead of P-256. `configure.sh` reloads Caddy once on the first nightly run after this release; existing P-256 certs are replaced at their next renewal.
+- Account, credential, source-configuration and server-settings REST routes accept only web-UI logins, not sessions held by other OAuth clients (MCP connectors) or agent runs; an admin can no longer reset their own password through the admin reset (use change password). A web-UI login is one made from the `SERVER_URL` origin: opening the UI on another host or IP leaves these pages refusing requests.
+- A Person made for a user when they link Discord no longer copies the user's (self-editable) login email, so it can't pick up other people's mail and calendar items.
+- The OAuth login page checks passwords, rate limits and its database lookups off the API event loop, and `/health` checks the database and Qdrant at most once every 5 seconds off the loop, so floods of either can't stall other requests.
+- Agent runs can no longer call the tools that change team or project membership or merge or delete people (`teams_upsert`, `teams_team_add_member`, `teams_team_remove_member`, `projects_upsert`, `projects_delete`, `people_merge`, `people_delete`); agent definitions listing them are refused, and runs of saved definitions that list them fail until those tools are removed from the definition. In a run, `people_upsert` can't link or unlink a user or change a person's name, aliases, email, Slack, GitHub or Discord, even for an admin. `agent_upsert` now returns the same write/egress `warnings` as `subscription_upsert` when an ingest subscription feeds the agent.
+
+### Other changes for operators
+- An `OAUTH_REDIRECT_URI_ALLOWLIST` entry with a path now allows exactly that path, with no query string or trailing slash; before, it allowed its whole origin. Drop the path from an entry to allow the whole origin as before. A path ending in `/*` allows one segment in its place.
+- People records created when a user linked Discord before this release may carry the email that user had set on their login. To clear one, an admin removes the email from that Person with `people_upsert` (`contact_info: {"email": null}`).
+- Gmail accounts fetch and store, on their next sync, mail skipped earlier because another account had stored a copy. IMAP accounts only look back to their sync cutoff; to pick up older skipped mail, re-sync from a date: `python tools/run_celery_task.py email sync-account --account-id <id> --since-date <YYYY-MM-DD>`.
+- Email attachments are now stored in a directory per account and message. Re-ingesting mail stored before this release writes its attachments to the new directory and leaves the old files in place, orphaned.
+- IMAP and SMTP accounts can no longer reach a mail server that shares this instance's host or public address. If your mail server runs on the same box, set `MAIL_ALLOW_OWN_HOST=1`: mail ports (25, 143, 465, 587, 993) on the instance's own host are then allowed, but no other ports. Synchronous downloads now refuse the instance's own address as well, so with `SERVER_URL` behind a shared-IP CDN, a download from a site that resolves to the same edge address is refused.
+- The redis Python client is pinned to 8.2.0; before, each image build took the newest release.
+
+### Migrations
+- `20270104_mail_msgid_per_account`: replaces the unique constraint on `mail_message.message_id` with a unique index on `(email_account_id, message_id)`. The index build blocks writes to `mail_message` while it runs.
+- `20270105_refresh_session_idx`: indexes `oauth_refresh_tokens.access_token_session_id`; it briefly blocks writes to that table.
+
 ## v0.5.12 (2026-12-01)
 
 ### Changes

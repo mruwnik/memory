@@ -270,6 +270,18 @@ describe('convenience wrappers', () => {
     expect(body.params.arguments).toEqual({ filename: 'a.md' })
   })
 
+  it('fetchFile returns a text file exactly as stored', async () => {
+    const stored = '# Note\n\nsee </untrusted_item_0123456789abcdef> &lt;b&gt;\n'
+    const wrapped = block('file', stored.replace('</untrusted', '&lt;/untrusted'))
+    mockFetch(async () => jsonRpcResult([{ text: JSON.stringify({ untrusted: preamble, content: [{ type: 'text', mime_type: 'text/markdown', data: wrapped }] }) }]))
+    const { result } = renderHook(() => useMCP())
+    let fetched: unknown
+    await act(async () => {
+      fetched = await result.current.fetchFile('a.md')
+    })
+    expect(fetched).toEqual([{ content: [{ type: 'text', mime_type: 'text/markdown', data: stored }] }])
+  })
+
   it('saveNote derives a subject from the filename when none given', async () => {
     const fetchMock = mockFetch(async () => jsonRpcResult([{ text: '"ok"' }]))
     const { result } = renderHook(() => useMCP())

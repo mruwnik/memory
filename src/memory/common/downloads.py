@@ -372,7 +372,10 @@ def stream_download_to_bytes(
     header (or ``None`` if absent), and ``body`` is the bytes (or ``None``
     on failure). When ``return_content_type=False`` (default), returns
     the body bytes or ``None`` on failure — the existing behaviour.
+
+    ``timeout`` bounds each read and :func:`download_seconds` the whole download.
     """
+    deadline = time.monotonic() + download_seconds(max_bytes)
     try:
         with safe_get(
             url,
@@ -402,6 +405,9 @@ def stream_download_to_bytes(
                         max_bytes,
                     )
                     return (content_type, None) if return_content_type else None
+                if time.monotonic() > deadline:
+                    logger.warning("Download from %s aborted: took longer than its time cap", url)
+                    return (content_type, None) if return_content_type else None
                 chunks.append(chunk)
             body = b"".join(chunks)
             return (content_type, body) if return_content_type else body
@@ -415,6 +421,11 @@ def stream_download_to_bytes(
 
 # Bytes per second (1 Mbit/s): the slowest link a full-size download must still finish on.
 MIN_DOWNLOAD_RATE = 125_000
+
+
+def download_seconds(max_bytes: int) -> float:
+    """How long a download of up to ``max_bytes`` may take in all."""
+    return max(300.0, max_bytes / MIN_DOWNLOAD_RATE)
 
 
 def stream_download_to_path(
@@ -442,7 +453,7 @@ def stream_download_to_path(
     """
     destination.parent.mkdir(parents=True, exist_ok=True)
     partial = destination.with_name(f".{destination.name}.{uuid.uuid4().hex}.part")
-    deadline = time.monotonic() + (max_seconds or max(300.0, max_bytes / MIN_DOWNLOAD_RATE))
+    deadline = time.monotonic() + (max_seconds or download_seconds(max_bytes))
     try:
         with safe_get(
             url,

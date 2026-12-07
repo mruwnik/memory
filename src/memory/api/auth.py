@@ -1,15 +1,18 @@
 import logging
+import re
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from functools import cache
-from typing import Any, TypeVar, cast
+from typing import Any, Iterator, TypeVar, cast
 from urllib.parse import urlsplit
 
 import bcrypt
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
+from mcp.shared.auth import OAuthClientInformationFull
 from sqlalchemy import update
 from sqlalchemy.exc import IntegrityError
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, joinedload
 from starlette.concurrency import run_in_threadpool
 from starlette.middleware.base import BaseHTTPMiddleware
 
@@ -22,6 +25,7 @@ from memory.common.db.models import (
     HumanUser,
     OAuthClientInformation,
     OAuthRefreshToken,
+    OAuthState,
     User,
     UserSession,
 )
@@ -29,8 +33,10 @@ from memory.common.access_control import (
     credential_scopes,
     get_user_project_roles,
     has_admin_scope,
+    user_can_create_in_project,
 )
 from memory.common.db.models.base import Base
+from memory.common.db.models.source_item import chain_placement
 from memory.common.db.models.users import hash_token
 from memory.common.scopes import has_scope
 
@@ -203,18 +209,24 @@ def is_expired(expires_at: datetime | None) -> bool:
 
 def get_user_session(request: Request, db: DBSession) -> UserSession | None:
     """Get session ID from request"""
-    session_id = get_token(request)
+    token = get_token(request)
+    return live_session(db, token) if token else None
 
-    if not session_id:
-        return None
 
-    session = db.get(UserSession, hash_token(session_id))
-    if not session:
-        return None
-
-    if is_expired(session.expires_at):
+def live_session(db: DBSession, token: str) -> UserSession | None:
+    """The session a token names, if it and the credential behind it still hold."""
+    session = db.get(
+        UserSession,
+        hash_token(token),
+        options=[joinedload(UserSession.oauth_state).joinedload(OAuthState.client)],
+    )
+    if session is None or is_expired(session.expires_at) or session.user is None:
         return None
     if session.api_key_id is not None and not session_key_is_valid(session):
+        return None
+    # A client the current redirect rules refuse loses its existing tokens too, not just new grants.
+    client = session_oauth_client(db, session)
+    if client is not None and client_redirects_refused(client):
         return None
     return session
 
@@ -307,10 +319,9 @@ def lookup_principal(
 
     Returns ``None`` on:
     * unknown token
-    * expired UserSession (uses :func:`is_expired` so a tz-aware
-      ``expires_at`` from a non-UTC pool doesn't crash, addressing the
-      naive-vs-aware comparison bug noted in audit 7affa983)
-    * UserSession with no attached User (fail-closed)
+    * a UserSession that :func:`live_session` refuses: expired, without a
+      User, bound to a dead API key, or issued to an OAuth client whose
+      redirect URIs the current rules refuse
     * APIKey not in valid state per ``is_valid``
     * APIKey with no attached User (fail-closed; symmetric with the
       session-path guard above. Schema-level FK constraints make this
@@ -318,14 +329,7 @@ def lookup_principal(
       cascade-delete race from turning into a 500 — and lets downstream
       ``principal.user.id`` be a non-Optional access without comment.)
     """
-    user_session = session.get(UserSession, hash_token(token))
-    if user_session is not None:
-        if is_expired(user_session.expires_at):
-            return None
-        if user_session.user is None:
-            return None
-        if user_session.api_key_id is not None and not session_key_is_valid(user_session):
-            return None
+    if user_session := live_session(session, token):
         return TokenLookup(
             user=user_session.user,
             user_session=user_session,
@@ -445,17 +449,6 @@ def get_current_user(request: Request, db: DBSession = Depends(get_session)) -> 
     return credential_user(user, key)
 
 
-def get_interactive_user(
-    request: Request,
-    user: User = Depends(get_current_user),
-    db: DBSession = Depends(get_session),
-) -> User:
-    """Account recovery and stored credentials require a login session."""
-    if request_api_key(request, db) is not None:
-        raise HTTPException(status_code=403, detail="Interactive session required")
-    return user
-
-
 DEFAULT_PORTS = {"http": 80, "https": 443}
 
 
@@ -505,14 +498,89 @@ def is_web_ui_callback(uri: str) -> bool:
     )
 
 
+# Per RFC 8252 §7.3, native-app OAuth clients (Claude Code, Claude Desktop,
+# mcp-inspector, …) bind a loopback HTTP listener on an OS-assigned ephemeral
+# port and use that port in the redirect_uri. The port is unknowable at
+# allowlist-config time, so we match loopback by (scheme, host) and ignore
+# the port. Non-loopback hosts keep strict (scheme, host, port) matching so
+# lookalikes such as localhost.evil.com are rejected.
+LOOPBACK_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
+# One path segment that cannot climb out of its parent once a browser resolves it.
+OPAQUE_SEGMENT = re.compile(r"[A-Za-z0-9_-]+")
+
+
+def same_origin(uri: str, entry: str) -> bool:
+    uri_origin, entry_origin = origin_of(uri), origin_of(entry)
+    if uri_origin == entry_origin:
+        return True
+    scheme, host, _ = uri_origin
+    return host in LOOPBACK_HOSTS and (scheme, host) == entry_origin[:2]
+
+
+def is_redirect_uri_allowed(uri: str, allowlist: list[str]) -> bool:
+    """Whether ``uri`` matches an entry of ``allowlist``.
+
+    An entry without a path allows any URI on its origin (loopback on any
+    port). An entry with a path allows exactly that path with no query or
+    fragment; a trailing ``/*`` allows one opaque segment in its place.
+    """
+    parts = urlsplit(uri)
+    has_extras = bool(parts.query or parts.fragment)
+
+    def matches(entry: str) -> bool:
+        if not same_origin(uri, entry):
+            return False
+        path = urlsplit(entry).path
+        if path in ("", "/"):
+            return True
+        if has_extras:
+            return False
+        if path.endswith("/*"):
+            prefix = path[:-1]
+            return parts.path.startswith(prefix) and bool(OPAQUE_SEGMENT.fullmatch(parts.path[len(prefix):]))
+        return parts.path == path
+
+    return any(matches(entry) for entry in allowlist)
+
+
+def redirect_allowed(uri: str) -> bool:
+    allowlist = settings.OAUTH_REDIRECT_URI_ALLOWLIST
+    return allowlist == ["*"] or is_redirect_uri_allowed(uri, allowlist)
+
+
+def is_misplaced_on_web_ui_origin(uri: str) -> bool:
+    """Whether ``uri`` is on the web UI's origin but not its OAuth callback.
+
+    The rest of that origin serves pages users upload, which could pass on a
+    code sent there, and a redirect on it would pass for the web UI's own.
+    """
+    return on_web_ui_origin(uri) and not is_web_ui_callback(uri)
+
+
+def redirect_refused(uri: str) -> bool:
+    return has_userinfo(uri) or is_misplaced_on_web_ui_origin(uri) or not redirect_allowed(uri)
+
+
+def client_redirects_refused(client: OAuthClientInformation | OAuthClientInformationFull) -> bool:
+    """Whether any of a stored client's redirect URIs is refused under the current rules.
+
+    Its registrant controls all of them, so one refused URI taints the client.
+    """
+    return any(redirect_refused(str(uri)) for uri in client.redirect_uris or [])
+
+
 def session_oauth_client(db: DBSession, session: UserSession) -> OAuthClientInformation | None:
     """The OAuth client a session was issued to: through its authorization, or
     through the refresh token issued with it (refreshed sessions have no
-    authorization of their own)."""
+    authorization of their own). Sessions acting through an API key are minted
+    for runs, never issued to a client, so they skip the lookup."""
     if session.oauth_state is not None:
         return session.oauth_state.client
+    if session.api_key_id is not None:
+        return None
     refresh = (
         db.query(OAuthRefreshToken)
+        .options(joinedload(OAuthRefreshToken.client))
         .filter(OAuthRefreshToken.access_token_session_id == session.id)
         .first()
     )
@@ -536,13 +604,14 @@ def is_web_ui_session(db: DBSession, session: UserSession) -> bool:
     return bool(uris) and all(is_web_ui_callback(str(uri)) for uri in uris)
 
 
-def require_web_ui_session(
+def get_interactive_user(
     request: Request,
     user: User = Depends(get_current_user),
     db: DBSession = Depends(get_session),
 ) -> User:
-    """Some actions (creating API keys) are for a person at the web UI only:
-    not API keys, agent runs or other OAuth clients such as MCP connectors."""
+    """Account management, API keys and stored credentials are for a person at
+    the web UI only: not API keys, agent runs or other OAuth clients such as
+    MCP connectors, which a third party holds."""
     if settings.DISABLE_AUTH:
         return user
     session = None if request_api_key(request, db) else get_user_session(request, db)
@@ -631,27 +700,62 @@ def get_user_account(db: DBSession, model: type[T], account_id: int, user: User)
     return account
 
 
-def assert_project_membership(
-    db: DBSession, user: User, project_id: int | None
-) -> None:
-    """Raise 403 unless `user` is admin or a member of `project_id`.
-
-    Mirrors the membership check PR #74 added to tidbit_add/tidbit_update.
-    Non-members assigning content to a project violates the access invariant
-    in both directions: (a) attacker plants content into a confidential
-    project, (b) the access-filter pipeline then surfaces it to legitimate
-    members. ``project_id=None`` is a no-op (NULL → admin-only by convention,
-    handled at read time).
-    """
-    if project_id is None:
-        return
-    if has_admin_scope(user):
-        return
+def placement_refusal(
+    db: DBSession, user: User, project_id: int | None, sensitivity: str
+) -> str | None:
+    """Why `user` may not file content in `project_id` at `sensitivity`, or
+    None if they may: an admin, or a member whose role there allows that
+    sensitivity. Without a project the content is its creator's, so there is
+    nothing to check."""
+    if project_id is None or has_admin_scope(user):
+        return None
     roles = get_user_project_roles(db, user)
     if project_id not in roles:
-        raise HTTPException(
-            status_code=403, detail="Not a member of target project"
-        )
+        return "Not a member of target project"
+    # "hidden" takes content out of every read, so filing at it grants no one anything.
+    if sensitivity != "hidden" and not user_can_create_in_project(user, project_id, sensitivity, roles):
+        return f"Your role in this project can't file {sensitivity} content"
+    return None
+
+
+def assert_can_place(
+    db: DBSession, user: User, project_id: int | None, sensitivity: str
+) -> None:
+    """Raise 403 unless `user` may file content in `project_id` at `sensitivity`."""
+    if reason := placement_refusal(db, user, project_id, sensitivity):
+        raise HTTPException(status_code=403, detail=reason)
+
+
+@contextmanager
+def placement_checked(db: DBSession, user: User, chains: list[list[Any]]) -> Iterator[None]:
+    """`assert_can_place` for each data-source chain (a source, or a channel
+    followed by the sources it inherits from) whose effective placement the
+    body changes, at both its new and its old placement. Placements left as
+    they were need no role, so saving other settings of a source an admin
+    filed higher still works, but moving it out of there, even to "hidden",
+    needs the role to have filed it there: a hidden source can be unhidden to
+    any level the role allows. That holds for owners too: one who has left the
+    source's project needs an admin to move it."""
+    before = [chain_placement(chain) for chain in chains]
+    yield
+    moves = {
+        (old, new)
+        for chain, old in zip(chains, before)
+        if (new := chain_placement(chain)) != old
+    }
+    for project_id, sensitivity in {old for old, _ in moves}:
+        if placement_refusal(db, user, project_id, cast(str, sensitivity)):
+            raise HTTPException(
+                status_code=403,
+                detail="Your role in this source's current project can't move it",
+            )
+    for project_id, sensitivity in {new for _, new in moves}:
+        assert_can_place(db, user, project_id, cast(str, sensitivity))
+
+
+def tree_chains(source: Any, children: list[Any]) -> list[list[Any]]:
+    """The chains of a source and of each channel inheriting from it."""
+    return [[source], *([child, source] for child in children)]
 
 
 def resolve_user_filter(
@@ -826,6 +930,26 @@ def get_me(user: User = Depends(get_current_user), db: Session = Depends(get_ses
     }
 
 
+SAFE_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
+
+
+def cross_origin_cookie_write(request: Request) -> bool:
+    """A state-changing request authenticated by cookie alone, from a page not
+    on this origin. Cookies are SameSite=Lax, which still sends them from
+    sibling subdomains. Browsers send Sec-Fetch-Site or Origin on such requests;
+    a client sending neither isn't a browser some other page could drive."""
+    cookie_auth = request.cookies.get(settings.SESSION_COOKIE_NAME) or request.cookies.get("access_token")
+    if request.method in SAFE_METHODS or get_bearer_token(request) or not cookie_auth:
+        return False
+    if fetch_site := request.headers.get("sec-fetch-site"):
+        return fetch_site not in ("same-origin", "none")
+    origin = request.headers.get("origin")
+    if origin is None:
+        return False
+    server = urlsplit(settings.SERVER_URL)
+    return origin != f"{server.scheme}://{server.netloc}" and urlsplit(origin).netloc != request.headers.get("host")
+
+
 class AuthenticationMiddleware(BaseHTTPMiddleware):
     """Middleware to require authentication for all endpoints except whitelisted ones."""
 
@@ -858,6 +982,9 @@ class AuthenticationMiddleware(BaseHTTPMiddleware):
                 status_code=401,
                 headers={"WWW-Authenticate": "Bearer"},
             )
+
+        if cross_origin_cookie_write(request):
+            return Response(content="Cross-origin request refused", status_code=403)
 
         # A pool checkout on the event loop blocks it until a connection is free, and
         # with the pool exhausted no finished request could then give its own back.

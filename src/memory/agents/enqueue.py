@@ -22,6 +22,7 @@ from memory.agents.spec import (
     MAX_TEXT_CHARS,
     AgentSpec,
     exposed_tools,
+    memory_tool_denied,
     model_info,
     resolve_max_output_tokens,
     spec_errors,
@@ -89,9 +90,10 @@ def disabled_server_errors(spec: AgentSpec) -> list[str]:
 
     disabled = effective_disabled_servers()
     off: dict[str, list[str]] = {}
+    # A denied tool is reported as denied; turning its server on wouldn't help.
     for tool in spec.tools:
         server = tool_server(tool)
-        if server is not None and server in disabled:
+        if server is not None and server in disabled and not memory_tool_denied(tool):
             off.setdefault(server, []).append(tool)
     return [
         f"tools unavailable, {cause(server)}: {', '.join(tools)}"

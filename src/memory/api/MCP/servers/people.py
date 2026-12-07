@@ -12,6 +12,7 @@ from sqlalchemy.dialects.postgresql import ARRAY
 from sqlalchemy.orm import selectinload
 from sqlalchemy.orm.query import RowReturningQuery
 
+from memory.agents.mcp_client import in_run, refuse_in_run
 from memory.agents.subscription_input import new_tag, preamble, wrap_fields
 from memory.api.MCP.access import (
     ALLOWED_SENSITIVITIES,
@@ -377,7 +378,9 @@ async def upsert(
     # Get current user for creator_id
     user = get_mcp_current_user()
     creator_id = user.id if user else None
-    caller_is_admin = has_admin_scope(user) if user else False
+    # A run's input may be anyone's content, so in a run even an admin can't
+    # change who a Person is, which decides who sees what.
+    caller_is_admin = bool(user) and has_admin_scope(user) and not in_run()
     if (user_id is not None or clear_user_id) and not caller_is_admin:
         raise PermissionError("Only an admin can set or clear a person's user link")
     if user_id is not None and clear_user_id:
@@ -754,6 +757,7 @@ async def delete(identifier: str) -> dict:
     Returns:
         Confirmation of deletion
     """
+    refuse_in_run()
     logger.info(f"MCP: Deleting person: {identifier}")
 
     # Only admins can delete people
@@ -815,6 +819,7 @@ async def merge(
     Returns:
         Summary of the merge operation including counts of updated records.
     """
+    refuse_in_run()
     logger.info(f"MCP: Merging people: {identifiers} -> {primary_identifier or identifiers[0]}")
 
     if len(identifiers) < 2:

@@ -13,6 +13,15 @@ from memory.common.html_text import html_to_markdown
 
 logger = logging.getLogger(__name__)
 
+# Python's recursion limit makes where the parser fails depend on the caller's
+# stack, so parsing could succeed when mail is queued and fail in the worker.
+# A fixed depth bound far below that limit gives every caller the same answer.
+MAX_MIME_DEPTH = 100
+
+
+class MimeTooDeep(ValueError):
+    """The mail has more nested MIME parts than is safe to parse."""
+
 
 class Attachment(TypedDict):
     filename: str
@@ -249,6 +258,19 @@ def generated_message_id(raw_email: str) -> str:
     return f"generated-{hashlib.sha256(raw_email.encode()).hexdigest()}"
 
 
+def mime_depth(msg: email.message.Message) -> int:
+    """How deeply the parts nest, walked without recursion."""
+    deepest = 0
+    stack = [(msg, 0)]
+    while stack:
+        part, depth = stack.pop()
+        deepest = max(deepest, depth)
+        if depth <= MAX_MIME_DEPTH and part.is_multipart():
+            children = cast(list[email.message.Message], part.get_payload())
+            stack.extend((child, depth + 1) for child in children)
+    return deepest
+
+
 def parse_email_message(raw_email: str, with_attachments: bool = True) -> EmailMessage:
     """
     Parse raw email into structured data.
@@ -261,7 +283,12 @@ def parse_email_message(raw_email: str, with_attachments: bool = True) -> EmailM
     Returns:
         Dict with parsed email data
     """
-    msg = email.message_from_string(raw_email)
+    try:
+        msg = email.message_from_string(raw_email)
+    except RecursionError as e:
+        raise MimeTooDeep() from e
+    if mime_depth(msg) > MAX_MIME_DEPTH:
+        raise MimeTooDeep()
     message_id = msg.get("Message-ID") or generated_message_id(raw_email)
     subject = msg.get("Subject", "")
     from_ = msg.get("From", "")

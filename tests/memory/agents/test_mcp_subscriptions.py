@@ -591,6 +591,30 @@ async def test_write_and_egress_tools_are_flagged(
     assert len(created["warnings"]) == len(warned[:1])
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "subscriptions, tools, warnings",
+    [
+        (lambda d: [subscribed(d)], ["web_fetch"], 1),
+        (lambda d: [subscribed(d, enabled=False)], ["web_fetch"], 1),
+        (lambda d: [subscribed(d)], [], 0),
+        (lambda d: [], ["web_fetch"], 0),
+    ],
+    ids=["subscribed", "subscription-paused", "no-tools", "unsubscribed"],
+)
+async def test_giving_a_subscribed_agent_write_or_egress_tools_is_flagged(
+    db_session, admin_user, admin_session, fake_providers, admin_keys, subscriptions, tools, warnings
+):
+    d = definition(db_session, admin_user)
+    db_session.add_all(subscriptions(d))
+    db_session.commit()
+
+    with mcp_auth_context(admin_session.token):
+        saved = await agent.upsert.fn(name="d", spec=SPEC | {"tools": tools}, definition_id=d.id)
+
+    assert ["web_fetch" in w for w in saved["warnings"]] == [True] * warnings
+
+
 # --- Enabling, tripping and resuming --------------------------------------
 
 

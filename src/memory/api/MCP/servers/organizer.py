@@ -294,24 +294,18 @@ async def create_task(
     if user is None or user.id is None:
         raise ValueError("Authentication required")
 
-    # Hash based on title - same title means same task
-    task_sha256 = hashlib.sha256(f"task:{title}".encode()).digest()
+    # The same title from the same user is the same task; the user is part of
+    # the hash so another user's titles neither collide nor show through. NULs
+    # keep it apart from the title-only "task:<title>" hashes of older rows.
+    task_sha256 = hashlib.sha256(f"task\0{user.id}\0{title}".encode()).digest()
 
     with make_session() as session:
-        # Check if task with this title already exists. Note: we return the
-        # existing task to the caller regardless of who created it, but ONLY
-        # if the caller can access it — otherwise we re-raise as a sha256
-        # collision is a side channel for task-title enumeration.
-        existing = session.query(Task).filter(Task.sha256 == task_sha256).first()
+        existing = (
+            session.query(Task)
+            .filter(Task.sha256 == task_sha256, Task.creator_id == user.id)
+            .first()
+        )
         if existing:
-            if not has_admin_scope(user):
-                project_roles = get_project_roles_by_user_id(user.id, session)
-                if not user_can_access(user, existing, project_roles):
-                    # Don't leak that a colliding title exists in someone
-                    # else's project; behave as if creation failed.
-                    raise ValueError(
-                        "Task with this title already exists or cannot be created"
-                    )
             return task_to_dict(existing)
 
         task = Task(

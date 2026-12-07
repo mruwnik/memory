@@ -39,7 +39,6 @@ from memory.api.auth import (
     get_interactive_user,
     get_token,
     require_scope,
-    require_web_ui_session,
 )
 from memory.api.field_errors import field_error
 from memory.common.access_control import credential_scopes, has_admin_scope, narrow_scopes
@@ -441,7 +440,11 @@ def reset_password(
     user: User = require_scope(SCOPE_ADMIN),
     db: Session = Depends(get_session),
 ):
-    """Reset a user's password (admin only). Does not require current password."""
+    """Reset another user's password (admin only). Does not require current password."""
+    # Without a current-password check this would let any admin credential
+    # lock out its own account; changing your own goes through change-password.
+    if user_id == user.id:
+        raise HTTPException(status_code=400, detail="Use change-password for your own account")
     # Must fetch as HumanUser to access password_hash
     human_user = db.get(HumanUser, user_id)
     if not human_user:
@@ -543,7 +546,7 @@ def scopes_beyond(holder: User, requested: list[str]) -> list[str]:
 def create_user_api_key(
     user_id: int,
     data: APIKeyCreate,
-    user: User = Depends(require_web_ui_session),
+    user: User = Depends(get_interactive_user),
     db: Session = Depends(get_session),
 ) -> APIKeyCreateResponse:
     """Create an API key for a user. Admins can create keys for any user. Only a

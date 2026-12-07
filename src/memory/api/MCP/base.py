@@ -1,12 +1,16 @@
 import logging
 import pathlib
+import time
 import uuid
 from dataclasses import dataclass
 from urllib.parse import urlsplit
 
+from anyio import CapacityLimiter, to_thread
 from fastmcp import FastMCP
 from fastmcp.server.dependencies import get_access_token
 from sqlalchemy import text
+from sqlalchemy.orm import Session
+from starlette.concurrency import run_in_threadpool
 from starlette.requests import Request
 from starlette.responses import JSONResponse, RedirectResponse
 from starlette.templating import Jinja2Templates
@@ -40,6 +44,15 @@ from memory.common.version import db_revision, version_info
 logger = logging.getLogger(__name__)
 engine = get_engine()
 BOOT_ID = uuid.uuid4().hex
+
+# Logins are bcrypt-bound: a few threads of their own keep a login flood from
+# taking the pool every sync route shares.
+LOGIN_THREADS = CapacityLimiter(4)
+# One check at a time, so a burst of /health requests waits for one result
+# instead of each opening a DB connection.
+HEALTH_THREADS = CapacityLimiter(1)
+HEALTH_CACHE_SECONDS = 5.0
+health_cache: tuple[float, tuple[dict, str | None]] | None = None
 
 # OAuth parameters that are safe to pass through to the login form
 ALLOWED_OAUTH_PARAMS = frozenset([
@@ -123,24 +136,29 @@ class Requester:
     host: str
 
 
-def requester_for(state: object) -> Requester | None:
+def requester_for(session: Session, state: object) -> Requester | None:
     """The client behind the authorization ``state``, unless it is this server's
     own web UI (or there is no such authorization)."""
     if not isinstance(state, str) or not state:
         return None
-    with make_session() as session:
-        oauth_state = session.query(OAuthState).filter(OAuthState.state == state).first()
-        if oauth_state is None or is_web_ui_callback(oauth_state.redirect_uri):
-            return None
-        client = oauth_state.client
-        name = (client.client_name if client else None) or oauth_state.client_id
-        host = urlsplit(oauth_state.redirect_uri).netloc or oauth_state.redirect_uri
-        return Requester(name=name[:MAX_CLIENT_NAME_CHARS], host=host)
+    oauth_state = session.query(OAuthState).filter(OAuthState.state == state).first()
+    if oauth_state is None or is_web_ui_callback(oauth_state.redirect_uri):
+        return None
+    client = oauth_state.client
+    name = (client.client_name if client else None) or oauth_state.client_id
+    host = urlsplit(oauth_state.redirect_uri).netloc or oauth_state.redirect_uri
+    return Requester(name=name[:MAX_CLIENT_NAME_CHARS], host=host)
 
 
-def login_form(request: Request, form_data: dict, error: str | None = None):
+def login_context(state: object) -> dict:
     with make_session() as session:
-        reset_available = sender_account(session) is not None
+        return {
+            "reset_available": sender_account(session) is not None,
+            "requester": requester_for(session, state),
+        }
+
+
+async def login_form(request: Request, form_data: dict, error: str | None = None):
     return templates.TemplateResponse(
         request,
         "login.html",
@@ -148,10 +166,14 @@ def login_form(request: Request, form_data: dict, error: str | None = None):
             "form_data": form_data,
             "error": error,
             "action": "/oauth/login",
-            "reset_available": reset_available,
-            "requester": requester_for(form_data.get("state")),
-        },
+        }
+        | await run_in_threadpool(login_context, form_data.get("state")),
     )
+
+
+def oauth_state_exists(state: str | None) -> bool:
+    with make_session() as session:
+        return session.query(OAuthState.state).filter(OAuthState.state == state).first() is not None
 
 
 @mcp.custom_route("/oauth/login", methods=["GET"])
@@ -164,17 +186,44 @@ async def login_page(request: Request):
     }
 
     state = form_data.get("state")
-    with make_session() as session:
-        oauth_state = (
-            session.query(OAuthState).filter(OAuthState.state == state).first()
+    if not await run_in_threadpool(oauth_state_exists, state):
+        logger.warning("OAuth login_page: state %r not found in database", state)
+        return await login_form(
+            request, form_data, "Session expired or invalid — please try again."
         )
-        if not oauth_state:
-            logger.warning("OAuth login_page: state %r not found in database", state)
-            return login_form(
-                request, form_data, "Session expired or invalid — please try again."
-            )
 
-    return login_form(request, form_data, None)
+    return await login_form(request, form_data, None)
+
+
+def attempt_login(request: Request, email_raw: str, password: str) -> int | str:
+    """The id of the user these credentials sign in, else the error to show.
+    Blocks on Redis, the DB and bcrypt."""
+    # Lower-case for the bucket key only; the DB query stays case-sensitive
+    # because that's the existing behaviour and CI auth code paths key on it.
+    email_key = email_raw.lower()
+    ip_key = rate_limit_key(request)
+    failures_key = f"login:email:{email_key}"
+    # The exemption is for this exact address, not every address counted with it.
+    known_key = f"login:known:{email_key}:{client_identity(client_address(request))}"
+    ip_limited = not check_rate_limit_spec(f"login:ip:{ip_key}", settings.API_RATE_LIMIT_AUTH)
+    account_limited = (
+        bool(email_key)
+        and rate_limit_reached(failures_key, settings.API_RATE_LIMIT_AUTH)
+        and not remembered(known_key)
+    )
+    if ip_limited or account_limited:
+        logger.warning("Login rate-limit exceeded (ip=%s, account=%s)", ip_limited, account_limited)
+        return "Too many login attempts. Please wait a minute and try again."
+
+    with make_session() as session:
+        user = authenticate_user(email_raw, password, session)
+        if not user:
+            logger.warning("Login failed - invalid credentials")
+            if email_key:
+                check_rate_limit_spec(failures_key, settings.API_RATE_LIMIT_AUTH)
+            return "Invalid email or password"
+        remember(known_key, settings.LOGIN_KNOWN_ADDRESS_DAYS * 86400)
+        return user.id
 
 
 @mcp.custom_route("/oauth/login", methods=["POST"])
@@ -209,38 +258,11 @@ async def handle_login(request: Request):
 
     email_raw = str(form.get("email") or "").strip()
     password = str(form.get("password", ""))
-    # Lower-case for the bucket key only; the DB query stays case-sensitive
-    # because that's the existing behaviour and CI auth code paths key on it.
-    email_key = email_raw.lower()
-    ip_key = rate_limit_key(request)
-    failures_key = f"login:email:{email_key}"
-    # The exemption is for this exact address, not every address counted with it.
-    known_key = f"login:known:{email_key}:{client_identity(client_address(request))}"
-    ip_limited = not check_rate_limit_spec(f"login:ip:{ip_key}", settings.API_RATE_LIMIT_AUTH)
-    account_limited = (
-        bool(email_key)
-        and rate_limit_reached(failures_key, settings.API_RATE_LIMIT_AUTH)
-        and not remembered(known_key)
-    )
-    if ip_limited or account_limited:
-        logger.warning("Login rate-limit exceeded (ip=%s, account=%s)", ip_limited, account_limited)
-        return login_form(
-            request,
-            oauth_params,
-            "Too many login attempts. Please wait a minute and try again.",
-        )
+    outcome = await to_thread.run_sync(attempt_login, request, email_raw, password, limiter=LOGIN_THREADS)
+    if isinstance(outcome, str):
+        return await login_form(request, oauth_params, outcome)
 
-    with make_session() as session:
-        user = authenticate_user(email_raw, password, session)
-        if not user:
-            logger.warning("Login failed - invalid credentials")
-            if email_key:
-                check_rate_limit_spec(failures_key, settings.API_RATE_LIMIT_AUTH)
-            return login_form(request, oauth_params, "Invalid email or password")
-        remember(known_key, settings.LOGIN_KNOWN_ADDRESS_DAYS * 86400)
-        user_id = user.id
-
-    redirect_url = await oauth_provider.complete_authorization(oauth_params, user_id)
+    redirect_url = await oauth_provider.complete_authorization(oauth_params, outcome)
     if redirect_url.startswith("http://anysphere.cursor-retrieval"):
         redirect_url = redirect_url.replace("http://", "cursor://")
     return RedirectResponse(url=redirect_url, status_code=302)
@@ -254,8 +276,29 @@ async def health_check(request: Request):
     poll it without credentials, and it exposes only the release tag and
     migration ids, never content.
     """
+    checks, db_rev = await to_thread.run_sync(_cached_dependency_health, limiter=HEALTH_THREADS)
+    all_healthy = "unhealthy" not in checks.values()
+    checks |= await version_info(db_rev)
+    # The restart flow waits for a new one to know the api came back.
+    checks["boot_id"] = BOOT_ID
+    checks["status"] = "healthy" if all_healthy else "degraded"
+    status_code = 200 if all_healthy else 503
+    return JSONResponse(checks, status_code=status_code)
+
+
+def _cached_dependency_health() -> tuple[dict, str | None]:
+    """Reads and writes health_cache unlocked: run it only under HEALTH_THREADS."""
+    global health_cache
+    if health_cache is None or time.monotonic() - health_cache[0] >= HEALTH_CACHE_SECONDS:
+        # Stamped once done: a check slower than the interval would otherwise be stale on arrival.
+        result = dependency_health()
+        health_cache = (time.monotonic(), result)
+    checks, db_rev = health_cache[1]
+    return dict(checks), db_rev
+
+
+def dependency_health() -> tuple[dict, str | None]:
     checks = {"mcp_oauth": "enabled"}
-    all_healthy = True
     db_rev = None
 
     try:
@@ -266,7 +309,6 @@ async def health_check(request: Request):
     except Exception:
         logger.exception("Database health check failed")
         checks["database"] = "unhealthy"
-        all_healthy = False
 
     # Check Qdrant connection
     try:
@@ -276,14 +318,8 @@ async def health_check(request: Request):
     except Exception:
         logger.exception("Qdrant health check failed")
         checks["qdrant"] = "unhealthy"
-        all_healthy = False
 
-    checks |= await version_info(db_rev)
-    # The restart flow waits for a new one to know the api came back.
-    checks["boot_id"] = BOOT_ID
-    checks["status"] = "healthy" if all_healthy else "degraded"
-    status_code = 200 if all_healthy else 503
-    return JSONResponse(checks, status_code=status_code)
+    return checks, db_rev
 
 
 # Mount only enabled subservers onto the main MCP server
