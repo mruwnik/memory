@@ -113,9 +113,9 @@ resource "aws_instance" "site" {
     basic_auth_hash = var.basic_auth_hash
   })
 
-  # Setup was finished by hand after the first boot; don't rebuild the box for template edits.
+  # Setup was finished by hand after the first boot; don't rebuild the box for template edits or new AMIs.
   lifecycle {
-    ignore_changes = [user_data]
+    ignore_changes = [user_data, ami]
   }
 
   tags = { Name = "notes-site" }
