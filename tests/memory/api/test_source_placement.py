@@ -186,7 +186,28 @@ def test_raising_a_source_to_its_channels_sensitivity_is_checked(
     assert member_client.patch(parent, json={"sensitivity": "confidential"}).status_code == 403
 
 
-def test_a_member_can_hide_an_email_account_filed_in_their_project(member_client, db_session, user, projects):
-    path = email(db_session, user.id, projects[0])
+@pytest.mark.parametrize("source", SOURCES)
+def test_a_contributor_cannot_lower_a_source_filed_above_their_role(
+    member_client, db_session, user, projects, source
+):
+    path = source(db_session, user.id, projects[0], "confidential")
+
+    assert member_client.patch(path, json={"sensitivity": "basic"}).status_code == 403
+
+
+@pytest.mark.parametrize("tree", TREES)
+def test_a_contributor_cannot_lower_a_shared_source_filed_above_their_role(
+    member_client, db_session, user, projects, tree
+):
+    parent, _ = tree(db_session, user.id, projects[0], "basic", "confidential")
+
+    assert member_client.patch(parent, json={"sensitivity": "basic"}).status_code == 403
+
+
+@pytest.mark.parametrize("filed_at", ["basic", "confidential"])
+def test_a_member_can_hide_an_email_account_filed_in_their_project(
+    member_client, db_session, user, projects, filed_at
+):
+    path = email(db_session, user.id, projects[0], filed_at)
 
     assert member_client.patch(path, json={"sensitivity": "hidden"}).status_code == 200

@@ -720,16 +720,19 @@ def assert_can_place(
 def placement_checked(db: DBSession, user: User, chains: list[list[Any]]) -> Iterator[None]:
     """`assert_can_place` for each data-source chain (a source, or a channel
     followed by the sources it inherits from) whose effective placement the
-    body changes. Placements left as they were need no role, so saving other
-    settings of a source an admin filed higher still works."""
+    body changes, at both its new and its old placement. Placements left as
+    they were need no role, so saving other settings of a source an admin
+    filed higher still works, but moving it out of there needs the role to
+    have filed it there. Hiding is the exception: it only narrows who reads."""
     before = [chain_placement(chain) for chain in chains]
     yield
-    moved = {
-        placement
+    moves = {
+        (old, new)
         for chain, old in zip(chains, before)
-        if (placement := chain_placement(chain)) != old
+        if (new := chain_placement(chain)) != old
     }
-    for project_id, sensitivity in moved:
+    checked = {new for _, new in moves} | {old for old, new in moves if new[1] != "hidden"}
+    for project_id, sensitivity in checked:
         assert_can_place(db, user, project_id, cast(str, sensitivity))
 
 
