@@ -100,7 +100,8 @@ class TextBudget:
         self.left = max_bytes
 
     def spend(self, text: str | None) -> str | None:
-        self.left -= len(text.encode()) if text else 0
+        # json.dumps writes a lone surrogate, so counting it must not raise either.
+        self.left -= len(text.encode(errors="surrogatepass")) if text else 0
         if self.left < 0:
             raise Refused("too_much_text")
         return text
