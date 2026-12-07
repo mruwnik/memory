@@ -261,40 +261,49 @@ def public_policy() -> NetworkPolicy:
     return replace(default_policy(), public_only=True)
 
 
+def distinct_addresses(infos: Iterable[tuple]) -> list[IPAddress]:
+    """getaddrinfo's answers as addresses, scope ids dropped, first-seen order."""
+    return list(dict.fromkeys(ipaddress.ip_address(str(info[4][0]).split("%", 1)[0]) for info in infos))
+
+
 async def resolve(host: str) -> list[IPAddress]:
     try:
         return [ipaddress.ip_address(host)]
     except ValueError:
         pass
     try:
-        infos = await asyncio.get_running_loop().getaddrinfo(
-            host, None, type=socket.SOCK_STREAM
-        )
+        infos = await asyncio.get_running_loop().getaddrinfo(host, None, type=socket.SOCK_STREAM)
     except (socket.gaierror, UnicodeError):
         return []
-    return list(
-        dict.fromkeys(
-            ipaddress.ip_address(str(info[4][0]).split("%", 1)[0]) for info in infos
-        )
-    )
+    return distinct_addresses(infos)
 
 
-class StackAddresses:
+class StackCache:
     """What the blocked hosts resolve to, re-resolved every STACK_TTL_SEC so a
     recreated container with a new address stays blocked."""
 
-    def __init__(self, resolve: Resolver):
-        self.resolve = resolve
+    def __init__(self):
         self.cached: dict[frozenset[str], tuple[float, frozenset[IPAddress]]] = {}
 
-    async def get(self, hosts: frozenset[str]) -> frozenset[IPAddress]:
-        hit = self.cached.get(hosts)
-        if hit and hit[0] > time.monotonic():
-            return hit[1]
-        answers = await asyncio.gather(*(self.resolve(h) for h in sorted(hosts)))
+    def hit(self, hosts: frozenset[str]) -> frozenset[IPAddress] | None:
+        entry = self.cached.get(hosts)
+        return entry[1] if entry and entry[0] > time.monotonic() else None
+
+    def remember(self, hosts: frozenset[str], answers: Iterable[list[IPAddress]]) -> frozenset[IPAddress]:
         addresses = frozenset(a for answer in answers for a in answer)
         self.cached[hosts] = (time.monotonic() + STACK_TTL_SEC, addresses)
         return addresses
+
+
+class StackAddresses:
+    def __init__(self, resolve: Resolver):
+        self.resolve = resolve
+        self.cache = StackCache()
+
+    async def get(self, hosts: frozenset[str]) -> frozenset[IPAddress]:
+        if (hit := self.cache.hit(hosts)) is not None:
+            return hit
+        return self.cache.remember(hosts, await asyncio.gather(*(self.resolve(h) for h in sorted(hosts))))
 
 
 class PinnedBackend(httpcore.AsyncNetworkBackend):
@@ -536,28 +545,20 @@ def mcp_http_client(
 
 def resolve_sync(host: str) -> list[IPAddress]:
     try:
-        infos = socket.getaddrinfo(host, None, type=socket.SOCK_STREAM)
+        return distinct_addresses(socket.getaddrinfo(host, None, type=socket.SOCK_STREAM))
     except (socket.gaierror, UnicodeError):
         return []
-    return list(
-        dict.fromkeys(
-            ipaddress.ip_address(str(info[4][0]).split("%", 1)[0]) for info in infos
-        )
-    )
 
 
-# Shared by every sync client: downloads build one per call.
-SYNC_STACK_CACHE: dict[frozenset[str], tuple[float, frozenset[IPAddress]]] = {}
+# Shared by every sync client, since downloads build one per call. Worker
+# threads share it without a lock: a race costs at most a redundant resolve.
+SYNC_STACK = StackCache()
 
 
 def sync_stack_addresses(hosts: frozenset[str]) -> frozenset[IPAddress]:
-    """What the blocked hosts resolve to, re-resolved every STACK_TTL_SEC."""
-    hit = SYNC_STACK_CACHE.get(hosts)
-    if hit and hit[0] > time.monotonic():
-        return hit[1]
-    addresses = frozenset(a for h in sorted(hosts) for a in resolve_sync(h))
-    SYNC_STACK_CACHE[hosts] = (time.monotonic() + STACK_TTL_SEC, addresses)
-    return addresses
+    if (hit := SYNC_STACK.hit(hosts)) is not None:
+        return hit
+    return SYNC_STACK.remember(hosts, (resolve_sync(h) for h in sorted(hosts)))
 
 
 class PinnedSyncBackend(httpcore.NetworkBackend):
@@ -566,14 +567,13 @@ class PinnedSyncBackend(httpcore.NetworkBackend):
     refused as for public_only_backend."""
 
     def __init__(self, policy: NetworkPolicy | None = None, inner=None):
-        self.policy = policy
+        self.policy = policy or public_policy()
         self.inner = inner or httpcore.SyncBackend()
 
     def connect_tcp(self, host, port, timeout=None, local_address=None, socket_options=None):
-        policy = self.policy or public_policy()
         addresses = resolve_sync(host)
         try:
-            policy.check(host, addresses, sync_stack_addresses(policy.blocked_hosts))
+            self.policy.check(host, addresses, sync_stack_addresses(self.policy.blocked_hosts))
         except UnsafeURLError as exc:
             raise BlockedDestination() from exc
         last_error = None

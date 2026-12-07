@@ -43,7 +43,7 @@ class Network:
 
 @pytest.fixture(autouse=True)
 def fresh_policy(monkeypatch):
-    monkeypatch.setattr(safe_http, "SYNC_STACK_CACHE", {})
+    monkeypatch.setattr(safe_http, "SYNC_STACK", safe_http.StackCache())
     safe_http.default_policy.cache_clear()
     yield
     safe_http.default_policy.cache_clear()
