@@ -879,3 +879,58 @@ async def test_system_agents_stay_on_the_server(
     with mcp_auth_context(user_session.token):
         with pytest.raises(ValueError, match="system agents run on the server"):
             await agent.run.fn(input="hi", agent="system:summarise", placement="runner_only")
+
+
+def key_token(db, user, scopes) -> str:
+    key = APIKey.create(user_id=user.id, name="script", scopes=scopes)
+    db.add(key)
+    db.commit()
+    return key.key
+
+
+ON_WORKERS = [
+    {"placement": "runner_only"},
+    {"placement": "runner_first"},
+    {"placement": "server_first", "fallback_after": 30},
+]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("placement", ON_WORKERS)
+async def test_a_narrowed_key_cannot_put_its_own_spec_on_workers(
+    db_session, regular_user, fake_providers, no_celery_dispatch, placement
+):
+    token = key_token(db_session, regular_user, ["agents"])
+    with mcp_auth_context(token):
+        with pytest.raises(ValueError, match="workers"):
+            await agent.upsert.fn(name="w", spec=BASE | placement)
+        with pytest.raises(ValueError, match="workers"):
+            await agent.run.fn(input="hi", agent=BASE | placement)
+        with pytest.raises(ValueError, match="workers"):
+            await agent.run.fn(input="hi", agent=BASE, **placement)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("scopes", [None, ["*"]])
+async def test_a_key_with_its_accounts_scopes_may_put_specs_on_workers(
+    db_session, regular_user, fake_providers, no_celery_dispatch, scopes
+):
+    token = key_token(db_session, regular_user, scopes)
+    with mcp_auth_context(token):
+        await agent.upsert.fn(name="w", spec=BASE | WORKERS)
+        started = await agent.run.fn(input="hi", agent=BASE | WORKERS)
+
+    assert stored(db_session, started["run_id"]).executor == "workers"
+
+
+@pytest.mark.asyncio
+async def test_a_narrowed_key_may_run_a_saved_worker_definition(
+    db_session, regular_user, user_session, fake_providers, no_celery_dispatch
+):
+    with mcp_auth_context(user_session.token):
+        saved = await agent.upsert.fn(name="w", spec=BASE | WORKERS)
+    token = key_token(db_session, regular_user, ["agents"])
+    with mcp_auth_context(token):
+        started = await agent.run.fn(input="hi", agent=saved["id"])
+
+    assert stored(db_session, started["run_id"]).executor == "workers"

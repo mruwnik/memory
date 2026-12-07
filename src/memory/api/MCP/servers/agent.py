@@ -78,11 +78,11 @@ from memory.agents.subscriptions import (
     source_types,
 )
 from memory.agents.work import HELD_OUT
-from memory.api.auth import token_api_key
+from memory.api.auth import lookup_principal, token_api_key
 from memory.api.MCP.access import get_mcp_current_user
 from memory.api.MCP.visibility import READ_ONLY, require_scopes, visible_when
 from memory.common import settings
-from memory.common.access_control import has_admin_scope
+from memory.common.access_control import credential_scopes, has_admin_scope
 from memory.common.db.connection import DBSession, make_session
 from memory.common.db.models import (
     AgentDefinition,
@@ -109,7 +109,7 @@ from memory.common.llms.registry import PROVIDERS, all_models, split_model
 from memory.common.mcp_oauth import MCPServerError, describe, revoke
 from memory.common.notify import channel_problems, get_notification_channel, user_info_for
 from memory.common.rate_limit import check_rate_limit
-from memory.common.scopes import SCOPE_AGENTS, SCOPE_AGENTS_WORK, SCOPE_WRITE
+from memory.common.scopes import SCOPE_AGENTS, SCOPE_AGENTS_WORK, SCOPE_WRITE, has_scope
 
 logger = logging.getLogger(__name__)
 
@@ -297,6 +297,26 @@ def provider_key_errors(spec: AgentSpec) -> list[str]:
         return []
 
 
+def narrowed_credential() -> bool:
+    """Whether the caller acts through a key with fewer scopes than its account."""
+    token, scopes = caller_token()
+    with make_session() as db:
+        principal = lookup_principal(token, db, record_use=False)
+        if principal is None:
+            raise ValueError("Not authenticated")
+        account = credential_scopes(principal.user, None)
+    return not all(has_scope(scopes, s) for s in account)
+
+
+def check_worker_placement(spec: AgentSpec) -> None:
+    """Workers run a spec with their own tools and credentials, unchecked against
+    the caller's, so choosing what they run takes the caller's whole account."""
+    if spec.placement != "server_only" and narrowed_credential():
+        raise ValueError(
+            "only your login or a key with all your account's scopes can put an agent on workers"
+        )
+
+
 async def check_spec(spec: AgentSpec) -> None:
     """Workers act with their own credentials, so a spec only they run isn't held to
     the caller's keys, tools or servers."""
@@ -337,8 +357,9 @@ async def upsert(
     server_first / runner_first, which move a run nobody has claimed fallback_after
     minutes (1..720) after it was placed to the other side; omit fallback_after for never), requires (what a worker
     needs to take its runs: {"models": [globs], "tools": ["server:tool" globs],
-    "flags": [...]}). A spec only workers run isn't checked against your keys or tools.
-    Errors name every problem at once.
+    "flags": [...]}). A spec only workers run isn't checked against your keys or tools;
+    any placement but server_only takes your login or a key with all your account's
+    scopes. Errors name every problem at once.
     """
     user_id, _ = caller()
     name = name.strip()
@@ -348,6 +369,7 @@ async def upsert(
         raise ValueError(f"name must be at most {MAX_NAME_CHARS} characters")
     with make_session() as db:
         parsed = keyed_spec(db, user_id, spec)
+    check_worker_placement(parsed)
     await check_spec(parsed)
     with make_session() as db:
         if definition_id is None:
@@ -582,6 +604,8 @@ async def run(
             require_notify_channel(db, user_id)
         if overrides:
             parsed = parse_spec(parsed.model_dump(mode="json") | overrides)
+        if overrides or (definition is None and slug is None):
+            check_worker_placement(parsed)
         await check_spec(parsed)
         parent = None
         if parent_id is not None:

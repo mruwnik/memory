@@ -23,6 +23,7 @@ a new, empty `## Unreleased` above it.
 ## Unreleased
 
 ### Changes
+- Putting an agent spec on workers (any placement but `server_only`, by `agent_upsert`, an inline `agent_run` or a placement override) needs a login or an API key with all the account's scopes; a narrower key can still run saved worker agents.
 - The MCP `add_content` tool fetches URLs without blocking the API, under one overall deadline, so a slow server can't stall other requests.
 - Email whose MIME parts are nested too deeply to parse is skipped for good instead of being re-downloaded and failing on every Gmail sync or holding an IMAP account's cutoff back.
 - OAuth client registration and authorization accept only the documented connector callback paths on claude.ai, claude.com and chatgpt.com, not any page on those hosts. Grok is no longer allowed by default: operators who use its connector add `https://grok.com` to `OAUTH_REDIRECT_URI_ALLOWLIST`.
