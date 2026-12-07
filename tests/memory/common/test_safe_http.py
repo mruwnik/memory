@@ -167,6 +167,13 @@ def test_connected_networks_are_read_from_the_route_tables():
     ]
 
 
+@pytest.fixture(autouse=True)
+def fresh_sync_stack():
+    safe_http.SYNC_STACK_CACHE.clear()
+    yield
+    safe_http.SYNC_STACK_CACHE.clear()
+
+
 @pytest.fixture
 def fresh_policy():
     default_policy.cache_clear()

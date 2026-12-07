@@ -543,6 +543,20 @@ def resolve_sync(host: str) -> list[IPAddress]:
     )
 
 
+# Shared by every sync client: downloads build one per call.
+SYNC_STACK_CACHE: dict[frozenset[str], tuple[float, frozenset[IPAddress]]] = {}
+
+
+def sync_stack_addresses(hosts: frozenset[str]) -> frozenset[IPAddress]:
+    """What the blocked hosts resolve to, re-resolved every STACK_TTL_SEC."""
+    hit = SYNC_STACK_CACHE.get(hosts)
+    if hit and hit[0] > time.monotonic():
+        return hit[1]
+    addresses = frozenset(a for h in sorted(hosts) for a in resolve_sync(h))
+    SYNC_STACK_CACHE[hosts] = (time.monotonic() + STACK_TTL_SEC, addresses)
+    return addresses
+
+
 class PinnedSyncBackend(httpcore.NetworkBackend):
     """Synchronous download backend; only checked numeric addresses are dialed.
     Public-only by default, with the stack and this instance's own hosts
@@ -551,22 +565,12 @@ class PinnedSyncBackend(httpcore.NetworkBackend):
     def __init__(self, policy: NetworkPolicy | None = None, inner=None):
         self.policy = policy
         self.inner = inner or httpcore.SyncBackend()
-        self.stack_cache: dict[frozenset[str], tuple[float, frozenset[IPAddress]]] = {}
-
-    def stack(self, hosts: frozenset[str]) -> frozenset[IPAddress]:
-        """What the blocked hosts resolve to, re-resolved every STACK_TTL_SEC."""
-        hit = self.stack_cache.get(hosts)
-        if hit and hit[0] > time.monotonic():
-            return hit[1]
-        addresses = frozenset(a for h in sorted(hosts) for a in resolve_sync(h))
-        self.stack_cache[hosts] = (time.monotonic() + STACK_TTL_SEC, addresses)
-        return addresses
 
     def connect_tcp(self, host, port, timeout=None, local_address=None, socket_options=None):
         policy = self.policy or public_policy()
         addresses = resolve_sync(host)
         try:
-            policy.check(host, addresses, self.stack(policy.blocked_hosts))
+            policy.check(host, addresses, sync_stack_addresses(policy.blocked_hosts))
         except UnsafeURLError as exc:
             raise BlockedDestination() from exc
         last_error = None
