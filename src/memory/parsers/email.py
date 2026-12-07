@@ -258,7 +258,7 @@ def generated_message_id(raw_email: str) -> str:
     return f"generated-{hashlib.sha256(raw_email.encode()).hexdigest()}"
 
 
-def mime_depth(msg: email.message.Message) -> int:  # type: ignore
+def mime_depth(msg: email.message.Message) -> int:
     """How deeply the parts nest, walked without recursion."""
     deepest = 0
     stack = [(msg, 0)]
@@ -266,7 +266,8 @@ def mime_depth(msg: email.message.Message) -> int:  # type: ignore
         part, depth = stack.pop()
         deepest = max(deepest, depth)
         if depth <= MAX_MIME_DEPTH and part.is_multipart():
-            stack.extend((child, depth + 1) for child in part.get_payload())
+            children = cast(list[email.message.Message], part.get_payload())
+            stack.extend((child, depth + 1) for child in children)
     return deepest
 
 
