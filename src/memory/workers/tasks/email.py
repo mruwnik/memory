@@ -291,13 +291,19 @@ class QueueOutcome(enum.Enum):
     STORED_ELSEWHERE = "stored_elsewhere"
     PASSWORD_RESET = "password_reset"
     KILLS_WORKER = "kills_worker"
+    UNPARSEABLE = "unparseable"
 
 
 # Declines a later sync would repeat for as long as the message exists. A copy
 # stored by another account is not among them: deleting that copy (or that
 # account) makes this account's own copy needed.
 LASTING_DECLINES = frozenset(
-    {QueueOutcome.STORED_HERE, QueueOutcome.PASSWORD_RESET, QueueOutcome.KILLS_WORKER}
+    {
+        QueueOutcome.STORED_HERE,
+        QueueOutcome.PASSWORD_RESET,
+        QueueOutcome.KILLS_WORKER,
+        QueueOutcome.UNPARSEABLE,
+    }
 )
 
 
@@ -313,7 +319,7 @@ def queue_message(
 
     Returns QUEUED if the message was newly queued, else why it was not: a
     copy is already stored (by this account or another), it is password-reset
-    mail, or it killed its worker before. On any failure the shared session is rolled back
+    mail, it killed its worker before, or it is nested too deeply to parse. On any failure the shared session is rolled back
     before the exception propagates: a dropped connection (e.g. Postgres'
     idle-in-transaction timeout firing mid-sync) otherwise poisons the
     transaction and every subsequent statement cascades into
@@ -322,9 +328,14 @@ def queue_message(
     """
     if is_password_reset_mail(raw_email):
         return QueueOutcome.PASSWORD_RESET
-    spooled: str | None = None
     try:
         parsed_email = parse_email_message(raw_email, with_attachments=False)
+    except RecursionError:
+        # MIME nested deeper than the parser recurses; it fails the same way every time.
+        logger.warning("Not queueing message %s of account %s: MIME nested too deeply", message_id, account_id)
+        return QueueOutcome.UNPARSEABLE
+    spooled: str | None = None
+    try:
         if stored := find_stored_message(db, account_id, parsed_email):
             if stored.email_account_id == account_id:
                 return QueueOutcome.STORED_HERE

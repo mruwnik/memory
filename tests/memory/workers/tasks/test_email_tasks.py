@@ -893,6 +893,25 @@ def test_sync_gmail_forgets_declined_mail_that_left_the_mailbox(
     assert gmail_email_account.gmail_declined_ids == remembered
 
 
+def nested_multipart(depth: int) -> str:
+    raw = "Content-Type: text/plain\n\nx"
+    for i in range(depth):
+        raw = f'Content-Type: multipart/mixed; boundary="b{i}"\n\n--b{i}\n{raw}\n--b{i}--\n'
+    return "Message-ID: <deep@x>\n" + raw
+
+
+def test_sync_gmail_declines_mail_too_deeply_nested_to_parse(db_session, gmail_email_account):
+    mailbox = {"deep": ["INBOX"]}
+    first = FakeGmailService(mailbox, raw=lambda _: nested_multipart(3000))
+    stats, _ = run_gmail_sync(db_session, gmail_email_account, first)
+    second = FakeGmailService(mailbox, raw=lambda _: nested_multipart(3000))
+    run_gmail_sync(db_session, gmail_email_account, second)
+
+    assert stats["errors"] == 0
+    assert (first.raw_fetches, second.raw_fetches) == (["deep"], [])
+    assert gmail_email_account.gmail_declined_ids == ["deep"]
+
+
 def test_sync_gmail_stores_mail_once_another_accounts_copy_is_gone(
     db_session, gmail_email_account, test_user
 ):
