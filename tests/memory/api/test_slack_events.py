@@ -76,6 +76,7 @@ def test_verify_slack_signature_rejects_wrong_secret():
         "",
         # Just the prefix with no digest.
         "v0=",
+        "v0=\xe9",
     ],
 )
 def test_verify_slack_signature_rejects_malformed_header(bad_header):
@@ -505,13 +506,14 @@ def test_url_verification_with_wizard_nonce_advances_a_draft(client, db_session,
 
 
 @pytest.mark.parametrize("state", ["draft", "live"])
-def test_url_verification_with_a_wrong_nonce_is_rejected(client, db_session, events_app, state):
+@pytest.mark.parametrize("nonce", ["nonce-xyz", "nonce-%C3%A9"])
+def test_url_verification_with_a_wrong_nonce_is_rejected(client, db_session, events_app, state, nonce):
     events_app.setup_state = state
     db_session.commit()
     slack_api._set_wizard_nonce(events_app.id, "nonce-abc", 60)
 
     response = post_signed(
-        client, f"/slack/events/{events_app.id}?wizard_nonce=nonce-xyz", challenge(f"wiz-wrong-{state}")
+        client, f"/slack/events/{events_app.id}?wizard_nonce={nonce}", challenge(f"wiz-wrong-{state}-{nonce}")
     )
 
     assert response.status_code == 401

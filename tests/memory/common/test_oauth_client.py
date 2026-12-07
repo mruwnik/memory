@@ -248,3 +248,8 @@ def test_validate_state_with_bad_signature_consumes_row(db_session, oauth_user):
     # pre-fix semantics; the alternative would let an attacker bombard
     # signatures with no cost.)
     assert db_session.query(OAuthClientState).filter_by(state=state).count() == 0
+
+
+@pytest.mark.parametrize("signature", ["\xe9" * 16, "\ud800"])
+def test_non_ascii_state_signature_is_rejected(signature):
+    assert verify_state_signature(f"some-state.{signature}", 1) is None

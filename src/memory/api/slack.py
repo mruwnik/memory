@@ -54,6 +54,7 @@ from memory.common.celery_app import (
     UPDATE_SLACK_REACTIONS,
 )
 from memory.common.celery_app import app as celery_app
+from memory.common.crypto import same_secret
 from memory.common.db.connection import get_session
 from memory.common.db.models import User
 from memory.common.db.models.events import NO_ITEM_TYPE, NOT_COLLECTED, REJECTED, STORED, record_raw_event
@@ -1200,7 +1201,7 @@ def _verify_slack_signature(
         basestring,
         hashlib.sha256,
     ).hexdigest()
-    return hmac.compare_digest(digest, expected_hex)
+    return same_secret(digest, expected_hex)
 
 
 def app_has_workspace(db: Session, slack_app_id: int, team_id: str | None) -> bool:
@@ -1537,7 +1538,7 @@ async def slack_events(
             stored_nonce = _get_wizard_nonce(slack_app_id)
             if stored_nonce is None:
                 return _uniform_401()
-            if not hmac.compare_digest(stored_nonce, nonce_qs):
+            if not same_secret(stored_nonce, nonce_qs):
                 return _uniform_401()
 
         record("url_verification", NO_ITEM_TYPE)

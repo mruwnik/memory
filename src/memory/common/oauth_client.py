@@ -18,6 +18,7 @@ from sqlalchemy import delete
 from sqlalchemy.orm import Session
 
 from memory.common import settings
+from memory.common.crypto import same_secret
 from memory.common.db.models import OAuthClientState
 
 logger = logging.getLogger(__name__)
@@ -81,7 +82,7 @@ def verify_state_signature(signed_state: str, user_id: int) -> str | None:
     expected_signed = sign_state(state, user_id)
     expected_sig = expected_signed.rsplit(".", 1)[1]
 
-    if hmac.compare_digest(provided_sig, expected_sig):
+    if same_secret(provided_sig, expected_sig):
         return state
     return None
 

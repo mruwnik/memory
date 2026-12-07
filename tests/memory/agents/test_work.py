@@ -934,3 +934,14 @@ async def test_a_narrowed_key_may_run_a_saved_worker_definition(
         started = await agent.run.fn(input="hi", agent=saved["id"])
 
     assert stored(db_session, started["run_id"]).executor == "workers"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("lease_token", ["l\xe9ase", "\ud800"])
+async def test_a_non_ascii_lease_token_is_refused(db_session, regular_user, worker_session, lease_token):
+    run_id = submit_run(db_session, regular_user)
+
+    with mcp_auth_context(worker_session.token):
+        await claim()
+        with pytest.raises(ValueError, match="lease token does not match"):
+            await submit(run_id, lease_token, result="x")

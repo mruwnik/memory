@@ -103,3 +103,10 @@ def test_missing_or_non_int_exp_is_malformed_not_expired(payload):
     with pytest.raises(signed_tokens.SignedTokenError, match="malformed") as exc_info:
         signed_tokens.verify(token_from_segment(segment), domain=DOMAIN)
     assert not isinstance(exc_info.value, signed_tokens.SignedTokenExpiredError)
+
+
+@pytest.mark.parametrize("signature", ["d\xe9f", "\ud800"])
+def test_non_ascii_signature_is_rejected(signature):
+    token = signed_tokens.sign({"a": 1}, domain=DOMAIN, ttl_seconds=60)
+    with pytest.raises(signed_tokens.SignedTokenError):
+        signed_tokens.verify(token.rsplit(".", 1)[0] + "." + signature, domain=DOMAIN)

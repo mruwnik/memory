@@ -14,6 +14,7 @@ import time
 from hashlib import sha256
 
 from memory.common import settings
+from memory.common.crypto import same_secret
 
 VERSION = "v1"
 
@@ -106,7 +107,7 @@ def verify(token: str, *, domain: str, secret: str | None = None) -> dict:
         expected = sign_segment(segment, domain=domain, secret=secret)
     except (UnicodeEncodeError, ValueError):
         raise SignedTokenError("malformed token")
-    if not hmac.compare_digest(expected, signature_segment):
+    if not same_secret(expected, signature_segment):
         raise SignedTokenError("invalid signature")
 
     # `b64u_decode` can raise `binascii.Error` for non-base64 garbage and
