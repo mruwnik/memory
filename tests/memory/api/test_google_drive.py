@@ -648,6 +648,21 @@ def test_update_folder_null_clears_project_and_omitted_keeps_it(
     assert (folder.project_id is not None) is keeps_project
 
 
+def test_update_folder_refuses_an_unknown_sensitivity(client, db_session, user):
+    from memory.common.db.models.sources import GoogleAccount, GoogleFolder
+
+    account = GoogleAccount(user_id=user.id, name="Drive", email="drive@example.com")
+    folder = GoogleFolder(account=account, folder_id="f", folder_name="F")
+    db_session.add(folder)
+    db_session.commit()
+
+    response = client.patch(
+        f"/google-drive/accounts/{account.id}/folders/{folder.id}", json={"sensitivity": "secret"}
+    )
+
+    assert response.status_code == 422
+
+
 def test_google_callback_escapes_error():
     from memory.api.google_drive import google_callback
 
