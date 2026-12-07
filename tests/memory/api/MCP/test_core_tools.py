@@ -5,7 +5,6 @@ import base64
 import json
 import pytest
 from datetime import datetime, timedelta, timezone
-from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 from mcp.server.auth.middleware.auth_context import auth_context_var
