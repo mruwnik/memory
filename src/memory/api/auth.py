@@ -572,9 +572,12 @@ def client_redirects_refused(client: OAuthClientInformation | OAuthClientInforma
 def session_oauth_client(db: DBSession, session: UserSession) -> OAuthClientInformation | None:
     """The OAuth client a session was issued to: through its authorization, or
     through the refresh token issued with it (refreshed sessions have no
-    authorization of their own)."""
+    authorization of their own). Sessions acting through an API key are minted
+    for runs, never issued to a client, so they skip the lookup."""
     if session.oauth_state is not None:
         return session.oauth_state.client
+    if session.api_key_id is not None:
+        return None
     refresh = (
         db.query(OAuthRefreshToken)
         .options(joinedload(OAuthRefreshToken.client))
