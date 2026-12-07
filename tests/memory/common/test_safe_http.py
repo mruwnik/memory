@@ -77,6 +77,8 @@ class resolver_for:
         "192.0.0.192",  # Oracle Cloud metadata
         "168.63.129.16",  # Azure WireServer
         "fec0::1",  # deprecated site-local
+        "::ffff:0:7f00:1",  # SIIT IPv4-translated 127.0.0.1
+        "::ffff:0:a9fe:a9fe",  # SIIT IPv4-translated 169.254.169.254
     ],
 )
 def test_always_blocked_addresses_are_refused(address):
@@ -421,6 +423,8 @@ def test_sync_backend_pins_checked_address_across_dns_rebinding(monkeypatch):
     calls = []
 
     def resolve(host, port, **kwargs):
+        if host != "rebind.example":
+            raise socket.gaierror(host)
         calls.append(host)
         return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", (next(answers), port))]
 
@@ -471,3 +475,22 @@ def test_sync_transport_enforces_stream_cap_and_preserves_tls_hostname():
         with pytest.raises(ResponseTooLarge):
             client.get("https://original.example/file")
     assert stream.server_hostname == "original.example"
+
+
+@pytest.mark.parametrize("host", ["93.184.216.34", "memory.example.com", "alias.example.com"])
+def test_sync_backend_refuses_the_instances_own_host(monkeypatch, fresh_policy, host):
+    from unittest.mock import Mock
+    import socket
+    monkeypatch.setattr(settings, "SERVER_URL", "https://memory.example.com")
+    names = {"memory.example.com": "93.184.216.34", "alias.example.com": "93.184.216.34"}
+
+    def resolve(name, port, **kwargs):
+        if name not in names and name != "93.184.216.34":
+            raise socket.gaierror(name)
+        return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", (names.get(name, name), port))]
+
+    monkeypatch.setattr(socket, "getaddrinfo", resolve)
+    inner = Mock()
+    with pytest.raises(BlockedDestination):
+        safe_http.PinnedSyncBackend(inner=inner).connect_tcp(host, 8080)
+    inner.connect_tcp.assert_not_called()
