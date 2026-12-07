@@ -198,14 +198,18 @@ class MailMessage(SourceItem):
 
     @property
     def parsed_content(self) -> dict[str, Any]:
-        from memory.parsers.email import parse_email_message
+        from memory.parsers.email import MimeTooDeep, parse_email_message
 
         # A search hit reads the body several times; keyed on content so an edit reparses.
         key = self.content or ""
         cached = getattr(self, "parsed_mail", None)
         if cached is None or cached[0] != key:
-            result = parse_email_message(key, with_attachments=False)
-            cached = (key, dict(result) if result else {})
+            # Mail stored before the depth bound existed must still read, if only by its subject.
+            try:
+                result = dict(parse_email_message(key, with_attachments=False))
+            except MimeTooDeep:
+                result = {}
+            cached = (key, result)
             setattr(self, "parsed_mail", cached)
         return cached[1]
 
@@ -213,7 +217,7 @@ class MailMessage(SourceItem):
     def body(self) -> str:
         if self.parsed_body is not None:
             return self.parsed_body
-        return self.parsed_content["body"]
+        return self.parsed_content.get("body", "")
 
     def format_content(self, content: dict[str, Any]) -> str:
         sender = self.sender or content.get("from") or content.get("sender", "")

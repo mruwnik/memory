@@ -4,7 +4,6 @@ import email.policy
 import hashlib
 import logging
 import pathlib
-import re
 from datetime import datetime
 from email.utils import getaddresses, parsedate_to_datetime
 from typing import TypedDict, cast
@@ -14,14 +13,10 @@ from memory.common.html_text import html_to_markdown
 
 logger = logging.getLogger(__name__)
 
-# The parser recurses once per nested part, and Python's recursion limit makes
-# where it fails depend on the caller's stack. Each nesting level needs a
-# multipart or message Content-Type (a digest's default message/rfc822 parts
-# at most double that), so capping their count keeps the depth far below the
-# limit wherever the mail is parsed.
-MAX_NESTING_HEADERS = 250
-# After any line break the parser honours (\r, \n or \r\n), not just \n.
-NESTING_HEADER = re.compile(r"(?:\A|[\r\n])content-type:\s*(?:multipart|message)/", re.IGNORECASE)
+# Python's recursion limit makes where the parser fails depend on the caller's
+# stack, so parsing could succeed when mail is queued and fail in the worker.
+# A fixed depth bound far below that limit gives every caller the same answer.
+MAX_MIME_DEPTH = 100
 
 
 class MimeTooDeep(ValueError):
@@ -263,6 +258,18 @@ def generated_message_id(raw_email: str) -> str:
     return f"generated-{hashlib.sha256(raw_email.encode()).hexdigest()}"
 
 
+def mime_depth(msg: email.message.Message) -> int:  # type: ignore
+    """How deeply the parts nest, walked without recursion."""
+    deepest = 0
+    stack = [(msg, 0)]
+    while stack:
+        part, depth = stack.pop()
+        deepest = max(deepest, depth)
+        if depth <= MAX_MIME_DEPTH and part.is_multipart():
+            stack.extend((child, depth + 1) for child in part.get_payload())
+    return deepest
+
+
 def parse_email_message(raw_email: str, with_attachments: bool = True) -> EmailMessage:
     """
     Parse raw email into structured data.
@@ -275,9 +282,12 @@ def parse_email_message(raw_email: str, with_attachments: bool = True) -> EmailM
     Returns:
         Dict with parsed email data
     """
-    if len(NESTING_HEADER.findall(raw_email)) > MAX_NESTING_HEADERS:
+    try:
+        msg = email.message_from_string(raw_email)
+    except RecursionError as e:
+        raise MimeTooDeep() from e
+    if mime_depth(msg) > MAX_MIME_DEPTH:
         raise MimeTooDeep()
-    msg = email.message_from_string(raw_email)
     message_id = msg.get("Message-ID") or generated_message_id(raw_email)
     subject = msg.get("Subject", "")
     from_ = msg.get("From", "")

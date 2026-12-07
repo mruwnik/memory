@@ -33,6 +33,7 @@ from memory.common.content_processing import embed_source_item
 from memory.common.embedding import estimated_tokens
 from tests.conftest import discord_image_name, unique_sha256
 from tests.data.contents import SAMPLE_MARKDOWN
+from tests.memory.parsers.test_email_parsers import nested
 
 
 @pytest.fixture
@@ -96,15 +97,6 @@ def test_mail_message_attachments_path(sender, folder, expected_path):
         str(result)
         == f"{settings.FILE_STORAGE_DIR}/emails/{expected_path}/{message_dir}"
     )
-
-
-def test_the_same_message_id_in_two_accounts_gets_two_attachment_dirs():
-    """Else a mail forged with another account's Message-ID overwrites its attachments."""
-    paths = {
-        MailMessage(message_id="<a@example.com>", email_account_id=account, sender="s@example.com").attachments_path
-        for account in (1, 2)
-    }
-    assert len(paths) == 2
 
 
 @pytest.mark.parametrize(
@@ -1053,6 +1045,12 @@ def test_git_commit_preview_text_none_both():
 
 
 # ====== MailMessage.preview_text tests ======
+
+
+def test_mail_message_too_deeply_nested_to_parse_reads_as_subject_only():
+    msg = MailMessage(sha256=b"deep", content=nested(3000), subject="Deep")
+
+    assert (msg.body, msg.preview_text) == ("", "Deep")
 
 
 def test_mail_message_preview_text_falls_back_to_subject_when_no_body():

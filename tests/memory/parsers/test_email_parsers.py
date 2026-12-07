@@ -461,10 +461,16 @@ def test_parse_email_decodes_only_the_start_of_a_huge_subject():
     assert len(result["subject"]) <= settings.MAX_EMAIL_HEADER_CHARS
 
 
-def nested(depth: int, content_type: str = "Content-Type: multipart/mixed;") -> str:
+MULTIPART = 'Content-Type: multipart/mixed; boundary="b{i}"\n\n--b{i}\n{raw}\n--b{i}--\n'
+RFC822 = "Content-Type: message/rfc822\n\n{raw}"
+# A digest's parts default to message/rfc822, so each level nests twice.
+DIGEST = 'Content-Type: multipart/digest; boundary="b{i}"\n\n--b{i}\n\n{raw}\n--b{i}--\n'
+
+
+def nested(depth: int, wrapper: str = MULTIPART) -> str:
     raw = "Content-Type: text/plain\n\nx"
     for i in range(depth):
-        raw = f'{content_type} boundary="b{i}"\n\n--b{i}\n{raw}\n--b{i}--\n'
+        raw = wrapper.format(i=i, raw=raw)
     return "Message-ID: <deep@x>\n" + raw
 
 
@@ -475,13 +481,19 @@ def test_parse_email_message_reads_nested_parts(depth):
 
 # Python's own recursion limit lets ~950 levels parse from a shallow stack and
 # fail from a deep one, so the bound must reject well before it whatever the caller.
-@pytest.mark.parametrize("depth", [300, 950, 3000])
-@pytest.mark.parametrize(
-    "content_type",
-    ["Content-Type: multipart/mixed;", "content-type:\n MULTIPART/mixed;", "Content-Type:message/rfc822;"],
-)
-@pytest.mark.parametrize("newline", ["\n", "\r\n", "\r"], ids=["lf", "crlf", "cr"])
-def test_parse_email_message_refuses_mime_nested_too_deep(depth, content_type, newline):
-    # The parser splits lines on any of these, so the bound must too.
+@pytest.mark.parametrize("depth", [150, 950, 3000])
+@pytest.mark.parametrize("wrapper", [MULTIPART, RFC822, DIGEST], ids=["multipart", "rfc822", "digest"])
+def test_parse_email_message_refuses_mime_nested_too_deep(depth, wrapper):
     with pytest.raises(MimeTooDeep):
-        parse_email_message(nested(depth, content_type).replace("\n", newline), with_attachments=False)
+        parse_email_message(nested(depth, wrapper), with_attachments=False)
+
+
+def test_parse_email_message_reads_many_forwarded_messages_side_by_side():
+    forwarded = "".join(
+        f"--b\nContent-Type: message/rfc822\n\nContent-Type: multipart/alternative; boundary=\"i{i}\"\n\n"
+        f"--i{i}\nContent-Type: text/plain\n\nfwd {i}\n--i{i}--\n"
+        for i in range(300)
+    )
+    raw = f'Message-ID: <many@x>\nContent-Type: multipart/mixed; boundary="b"\n\n--b\nContent-Type: text/plain\n\nhello\n{forwarded}--b--\n'
+
+    assert parse_email_message(raw, with_attachments=False)["body"].startswith("hello")
