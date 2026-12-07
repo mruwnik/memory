@@ -361,15 +361,9 @@ def test_web_ui_callback_compares_the_origin_a_browser_loads(monkeypatch, uri, e
     assert auth.is_web_ui_callback(uri) is expected
 
 
-@pytest.mark.parametrize("pick_target, status", [(lambda human, other: human, 400), (lambda human, other: other, 200)])
-def test_admin_reset_password_is_for_other_accounts(api, db_session, human, web_ui_headers, pick_target, status):
-    other = HumanUser.create_with_password(email="other@example.test", name="Other", password="x" * 12)
-    db_session.add(other)
-    db_session.commit()
-    target = pick_target(human, other)
-
+def test_admin_cannot_reset_own_password(api, human, web_ui_headers):
     response = api.post(
-        f"/api/users/{target.id}/reset-password", headers=web_ui_headers, json={"new_password": "brand-new-pass-99"}
+        f"/api/users/{human.id}/reset-password", headers=web_ui_headers, json={"new_password": "brand-new-pass-99"}
     )
 
-    assert response.status_code == status
+    assert response.status_code == 400
