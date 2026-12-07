@@ -10,7 +10,7 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from memory.agents.runner import mint_session
-from memory.api import auth, users
+from memory.api import auth, instance_settings, users
 from memory.api.MCP.oauth_provider import make_token_from_data
 from memory.common import settings
 from memory.common.db.models import APIKey, HumanUser, UserSession
@@ -48,6 +48,7 @@ def api(db_session, monkeypatch):
     app = FastAPI()
     app.add_middleware(auth.AuthenticationMiddleware)
     app.include_router(users.router)
+    app.include_router(instance_settings.router)
     return TestClient(app)
 
 
@@ -151,8 +152,9 @@ def keyless_run_token(db_session, user) -> str:
         ("POST", "/api/users/{id}/api-keys", {"name": "k", "scopes": ["read"]}),
         ("GET", "/api/users/me", None),
         ("POST", "/api/users", {"name": "N", "email": "n@example.com", "user_type": "bot", "scopes": ["*"]}),
+        ("GET", "/api/settings", None),
     ],
-    ids=["create-key", "read-account", "create-user"],
+    ids=["create-key", "read-account", "create-user", "server-settings"],
 )
 def test_only_web_ui_logins_manage_accounts(api, db_session, human, make_token, status, method, path, body):
     token = make_token(db_session, human)
@@ -359,16 +361,15 @@ def test_web_ui_callback_compares_the_origin_a_browser_loads(monkeypatch, uri, e
     assert auth.is_web_ui_callback(uri) is expected
 
 
-@pytest.mark.parametrize("own_account, status", [(True, 400), (False, 200)])
-def test_admin_reset_password_is_for_other_accounts(api, db_session, human, web_ui_headers, own_account, status):
+@pytest.mark.parametrize("pick_target, status", [(lambda human, other: human, 400), (lambda human, other: other, 200)])
+def test_admin_reset_password_is_for_other_accounts(api, db_session, human, web_ui_headers, pick_target, status):
     other = HumanUser.create_with_password(email="other@example.test", name="Other", password="x" * 12)
     db_session.add(other)
     db_session.commit()
-    target = human if own_account else other
+    target = pick_target(human, other)
 
     response = api.post(
         f"/api/users/{target.id}/reset-password", headers=web_ui_headers, json={"new_password": "brand-new-pass-99"}
     )
 
     assert response.status_code == status
-
