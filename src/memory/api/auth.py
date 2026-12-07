@@ -635,7 +635,8 @@ def assert_can_place(
     roles = get_user_project_roles(db, user)
     if project_id not in roles:
         raise HTTPException(status_code=403, detail="Not a member of target project")
-    if not user_can_create_in_project(user, project_id, sensitivity, roles):
+    # "hidden" takes content out of every read, so filing at it grants no one anything.
+    if sensitivity != "hidden" and not user_can_create_in_project(user, project_id, sensitivity, roles):
         raise HTTPException(
             status_code=403,
             detail=f"Your role in this project can't file {sensitivity} content",

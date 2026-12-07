@@ -184,3 +184,9 @@ def test_raising_a_source_to_its_channels_sensitivity_is_checked(
     parent, _ = tree(db_session, user.id, projects[0], "confidential")
 
     assert member_client.patch(parent, json={"sensitivity": "confidential"}).status_code == 403
+
+
+def test_a_member_can_hide_an_email_account_filed_in_their_project(member_client, db_session, user, projects):
+    path = email(db_session, user.id, projects[0])
+
+    assert member_client.patch(path, json={"sensitivity": "hidden"}).status_code == 200
