@@ -1,4 +1,5 @@
 import logging
+import re
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
@@ -8,9 +9,10 @@ from urllib.parse import urlsplit
 
 import bcrypt
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
+from mcp.shared.auth import OAuthClientInformationFull
 from sqlalchemy import update
 from sqlalchemy.exc import IntegrityError
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, joinedload
 from starlette.concurrency import run_in_threadpool
 from starlette.middleware.base import BaseHTTPMiddleware
 
@@ -23,6 +25,7 @@ from memory.common.db.models import (
     HumanUser,
     OAuthClientInformation,
     OAuthRefreshToken,
+    OAuthState,
     User,
     UserSession,
 )
@@ -206,18 +209,24 @@ def is_expired(expires_at: datetime | None) -> bool:
 
 def get_user_session(request: Request, db: DBSession) -> UserSession | None:
     """Get session ID from request"""
-    session_id = get_token(request)
+    token = get_token(request)
+    return live_session(db, token) if token else None
 
-    if not session_id:
-        return None
 
-    session = db.get(UserSession, hash_token(session_id))
-    if not session:
-        return None
-
-    if is_expired(session.expires_at):
+def live_session(db: DBSession, token: str) -> UserSession | None:
+    """The session a token names, if it and the credential behind it still hold."""
+    session = db.get(
+        UserSession,
+        hash_token(token),
+        options=[joinedload(UserSession.oauth_state).joinedload(OAuthState.client)],
+    )
+    if session is None or is_expired(session.expires_at) or session.user is None:
         return None
     if session.api_key_id is not None and not session_key_is_valid(session):
+        return None
+    # Tokens issued before the redirect rules tightened would otherwise outlive them.
+    client = session_oauth_client(db, session)
+    if client is not None and client_redirects_refused(client):
         return None
     return session
 
@@ -310,10 +319,9 @@ def lookup_principal(
 
     Returns ``None`` on:
     * unknown token
-    * expired UserSession (uses :func:`is_expired` so a tz-aware
-      ``expires_at`` from a non-UTC pool doesn't crash, addressing the
-      naive-vs-aware comparison bug noted in audit 7affa983)
-    * UserSession with no attached User (fail-closed)
+    * a UserSession that :func:`live_session` refuses: expired, without a
+      User, bound to a dead API key, or issued to an OAuth client whose
+      redirect URIs the current rules refuse
     * APIKey not in valid state per ``is_valid``
     * APIKey with no attached User (fail-closed; symmetric with the
       session-path guard above. Schema-level FK constraints make this
@@ -321,14 +329,7 @@ def lookup_principal(
       cascade-delete race from turning into a 500 — and lets downstream
       ``principal.user.id`` be a non-Optional access without comment.)
     """
-    user_session = session.get(UserSession, hash_token(token))
-    if user_session is not None:
-        if is_expired(user_session.expires_at):
-            return None
-        if user_session.user is None:
-            return None
-        if user_session.api_key_id is not None and not session_key_is_valid(user_session):
-            return None
+    if user_session := live_session(session, token):
         return TokenLookup(
             user=user_session.user,
             user_session=user_session,
@@ -497,6 +498,77 @@ def is_web_ui_callback(uri: str) -> bool:
     )
 
 
+# Per RFC 8252 §7.3, native-app OAuth clients (Claude Code, Claude Desktop,
+# mcp-inspector, …) bind a loopback HTTP listener on an OS-assigned ephemeral
+# port and use that port in the redirect_uri. The port is unknowable at
+# allowlist-config time, so we match loopback by (scheme, host) and ignore
+# the port. Non-loopback hosts keep strict (scheme, host, port) matching so
+# lookalikes such as localhost.evil.com are rejected.
+LOOPBACK_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
+# One path segment that cannot climb out of its parent once a browser resolves it.
+OPAQUE_SEGMENT = re.compile(r"[A-Za-z0-9_-]+")
+
+
+def same_origin(uri: str, entry: str) -> bool:
+    uri_origin, entry_origin = origin_of(uri), origin_of(entry)
+    if uri_origin == entry_origin:
+        return True
+    scheme, host, _ = uri_origin
+    return host in LOOPBACK_HOSTS and (scheme, host) == entry_origin[:2]
+
+
+def is_redirect_uri_allowed(uri: str, allowlist: list[str]) -> bool:
+    """Whether ``uri`` matches an entry of ``allowlist``.
+
+    An entry without a path allows any URI on its origin (loopback on any
+    port). An entry with a path allows exactly that path with no query or
+    fragment; a trailing ``/*`` allows one opaque segment in its place.
+    """
+    parts = urlsplit(uri)
+    has_extras = bool(parts.query or parts.fragment)
+
+    def matches(entry: str) -> bool:
+        if not same_origin(uri, entry):
+            return False
+        path = urlsplit(entry).path
+        if path in ("", "/"):
+            return True
+        if has_extras:
+            return False
+        if path.endswith("/*"):
+            prefix = path[:-1]
+            return parts.path.startswith(prefix) and bool(OPAQUE_SEGMENT.fullmatch(parts.path[len(prefix):]))
+        return parts.path == path
+
+    return any(matches(entry) for entry in allowlist)
+
+
+def redirect_allowed(uri: str) -> bool:
+    allowlist = settings.OAUTH_REDIRECT_URI_ALLOWLIST
+    return allowlist == ["*"] or is_redirect_uri_allowed(uri, allowlist)
+
+
+def is_misplaced_on_web_ui_origin(uri: str) -> bool:
+    """Whether ``uri`` is on the web UI's origin but not its OAuth callback.
+
+    The rest of that origin serves pages users upload, which could pass on a
+    code sent there, and a redirect on it would pass for the web UI's own.
+    """
+    return on_web_ui_origin(uri) and not is_web_ui_callback(uri)
+
+
+def redirect_refused(uri: str) -> bool:
+    return has_userinfo(uri) or is_misplaced_on_web_ui_origin(uri) or not redirect_allowed(uri)
+
+
+def client_redirects_refused(client: OAuthClientInformation | OAuthClientInformationFull) -> bool:
+    """Whether any of a stored client's redirect URIs is refused under the current rules.
+
+    Its registrant controls all of them, so one refused URI taints the client.
+    """
+    return any(redirect_refused(str(uri)) for uri in client.redirect_uris or [])
+
+
 def session_oauth_client(db: DBSession, session: UserSession) -> OAuthClientInformation | None:
     """The OAuth client a session was issued to: through its authorization, or
     through the refresh token issued with it (refreshed sessions have no
@@ -505,6 +577,7 @@ def session_oauth_client(db: DBSession, session: UserSession) -> OAuthClientInfo
         return session.oauth_state.client
     refresh = (
         db.query(OAuthRefreshToken)
+        .options(joinedload(OAuthRefreshToken.client))
         .filter(OAuthRefreshToken.access_token_session_id == session.id)
         .first()
     )

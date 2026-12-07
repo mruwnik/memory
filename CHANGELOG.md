@@ -37,7 +37,7 @@ a new, empty `## Unreleased` above it.
 - Putting an agent spec on workers (any placement but `server_only`, by `agent_upsert`, an inline `agent_run` or a placement override) needs a login or an API key with all the account's scopes; a narrower key can still run saved worker agents.
 - The MCP `add_content` tool fetches URLs and stores content without blocking the API, under one overall deadline, and runs at most two URL ingests at a time and one per user (others wait up to 20s, then get a "busy" error), so slow or large URLs can't stall other requests or exhaust the API's memory. Worker downloads into memory (comics) get the same overall deadline as downloads to disk.
 - Email whose MIME parts are nested more than 100 deep is skipped for good, instead of being re-downloaded and failing on every Gmail sync or holding an IMAP account's cutoff back. Such mail stored earlier reads with an empty body instead of failing search and fetch.
-- OAuth client registration and authorization accept only the documented connector callback paths on claude.ai, claude.com and chatgpt.com, not any page on those hosts. Grok is no longer allowed by default: operators who use its connector add `https://grok.com` to `OAUTH_REDIRECT_URI_ALLOWLIST`. Connectors registered earlier with a redirect URI these rules now refuse can no longer exchange codes or refresh tokens; their refresh tokens are revoked on the next attempt and the user reconnects them.
+- OAuth client registration and authorization accept only the documented connector callback paths on claude.ai, claude.com and chatgpt.com, not any page on those hosts. Grok is no longer allowed by default: operators who use its connector add `https://grok.com` to `OAUTH_REDIRECT_URI_ALLOWLIST`. Connectors registered earlier with a redirect URI these rules now refuse are cut off at upgrade: their access tokens stop working on MCP and the API, code and refresh exchanges fail and revoke their refresh tokens, and the user reconnects them.
 - Images build on `python:3.12-slim-trixie` (OpenSSL 3.5, hybrid post-quantum TLS) instead of the floating `3.12-slim` tag.
 - Caddy on AWS boxes requests P-384 certificates instead of P-256. `configure.sh` reloads Caddy once on the first nightly run after this release; existing P-256 certs are replaced at their next renewal.
 - Account, credential, source-configuration and server-settings REST routes accept only web-UI logins, not sessions held by other OAuth clients (MCP connectors) or agent runs; an admin can no longer reset their own password through the admin reset (use change password). A web-UI login is one made from the `SERVER_URL` origin: opening the UI on another host or IP leaves these pages refusing requests.
@@ -54,6 +54,7 @@ a new, empty `## Unreleased` above it.
 
 ### Migrations
 - `20270104_mail_msgid_per_account`: replaces the unique constraint on `mail_message.message_id` with a unique index on `(email_account_id, message_id)`. The index build blocks writes to `mail_message` while it runs.
+- `20270105_refresh_session_idx`: indexes `oauth_refresh_tokens.access_token_session_id`; it briefly blocks writes to that table.
 
 ## v0.5.12 (2026-12-01)
 

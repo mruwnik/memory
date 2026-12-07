@@ -1,13 +1,12 @@
 import asyncio
 import functools
 import logging
-import re
 import secrets
 from collections.abc import Callable
 from datetime import datetime, timedelta, timezone
 from types import CoroutineType
 from typing import Any, Optional, ParamSpec, TypeVar, cast
-from urllib.parse import parse_qs, urlencode, urlparse, urlsplit, urlunparse
+from urllib.parse import parse_qs, urlencode, urlparse, urlunparse
 
 from fastmcp.server.auth import OAuthProvider
 from fastmcp.server.auth.auth import AccessToken as FastMCPAccessToken  # type: ignore[reportPrivateImportUsage]
@@ -40,12 +39,13 @@ from memory.common.db.models.users import (
     utc_timestamp,
 )
 from memory.api.auth import (
+    client_redirects_refused,
     has_userinfo,
     is_expired,
-    is_web_ui_callback,
+    is_misplaced_on_web_ui_origin,
     lookup_principal,
-    on_web_ui_origin,
-    origin_of,
+    redirect_allowed,
+    redirect_refused,
     system_scopes,
 )
 from memory.common.scopes import (
@@ -68,77 +68,6 @@ def token_id(token: str) -> str:
     Returns first 8 chars of SHA256 hash - enough for correlation, not enough for brute-force.
     """
     return hash_token(token)[:8]
-
-
-# Per RFC 8252 §7.3, native-app OAuth clients (Claude Code, Claude Desktop,
-# mcp-inspector, …) bind a loopback HTTP listener on an OS-assigned ephemeral
-# port and use that port in the redirect_uri. The port is unknowable at
-# allowlist-config time, so we match loopback by (scheme, host) and ignore
-# the port. Non-loopback hosts keep strict (scheme, host, port) matching so
-# lookalikes such as localhost.evil.com are rejected.
-LOOPBACK_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
-# One path segment that cannot climb out of its parent once a browser resolves it.
-OPAQUE_SEGMENT = re.compile(r"[A-Za-z0-9_-]+")
-
-
-def same_origin(uri: str, entry: str) -> bool:
-    uri_origin, entry_origin = origin_of(uri), origin_of(entry)
-    if uri_origin == entry_origin:
-        return True
-    scheme, host, _ = uri_origin
-    return host in LOOPBACK_HOSTS and (scheme, host) == entry_origin[:2]
-
-
-def is_redirect_uri_allowed(uri: str, allowlist: list[str]) -> bool:
-    """Whether ``uri`` matches an entry of ``allowlist``.
-
-    An entry without a path allows any URI on its origin (loopback on any
-    port). An entry with a path allows exactly that path with no query or
-    fragment; a trailing ``/*`` allows one opaque segment in its place.
-    """
-    parts = urlsplit(uri)
-    has_extras = bool(parts.query or parts.fragment)
-
-    def matches(entry: str) -> bool:
-        if not same_origin(uri, entry):
-            return False
-        path = urlsplit(entry).path
-        if path in ("", "/"):
-            return True
-        if has_extras:
-            return False
-        if path.endswith("/*"):
-            prefix = path[:-1]
-            return parts.path.startswith(prefix) and bool(OPAQUE_SEGMENT.fullmatch(parts.path[len(prefix):]))
-        return parts.path == path
-
-    return any(matches(entry) for entry in allowlist)
-
-
-def redirect_allowed(uri: str) -> bool:
-    allowlist = settings.OAUTH_REDIRECT_URI_ALLOWLIST
-    return allowlist == ["*"] or is_redirect_uri_allowed(uri, allowlist)
-
-
-def is_misplaced_on_web_ui_origin(uri: str) -> bool:
-    """Whether ``uri`` is on the web UI's origin but not its OAuth callback.
-
-    The rest of that origin serves pages users upload, which could pass on a
-    code sent there, and a redirect on it would pass for the web UI's own.
-    """
-    return on_web_ui_origin(uri) and not is_web_ui_callback(uri)
-
-
-def redirect_refused(uri: str) -> bool:
-    return has_userinfo(uri) or is_misplaced_on_web_ui_origin(uri) or not redirect_allowed(uri)
-
-
-def client_redirects_refused(client: OAuthClientInformationFull) -> bool:
-    """Whether any of a stored client's redirect URIs is refused under the current rules.
-
-    Its registrant controls all of them, so one refused URI taints the client.
-    """
-    return any(redirect_refused(str(uri)) for uri in client.redirect_uris or [])
 
 
 class GrantError(Exception):

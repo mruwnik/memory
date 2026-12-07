@@ -1840,3 +1840,52 @@ async def test_exchange_authorization_code_refuses_client_with_a_now_refused_red
             await SimpleOAuthProvider().exchange_authorization_code(client, auth_code)
 
     assert exc_info.value.error == "invalid_grant"
+
+
+def issue_session_token(db_session, user, issued_by: str) -> str:
+    """An access token as a code exchange (with its OAuthState) or a refresh (without) issues it."""
+    state = OAuthState(
+        state=f"state-{issued_by}",
+        client_id="test-client",
+        redirect_uri="http://localhost/callback",
+        redirect_uri_provided_explicitly=True,
+        code_challenge="ch_test",
+        scopes=["read"],
+        expires_at=now_naive_utc() + timedelta(minutes=5),
+        user_id=user.id,
+    )
+    db_session.add(state)
+    db_session.commit()
+    state_id = state.id if issued_by == "code" else None
+    return make_token_from_data(db_session, state_id, user.id, "test-client", ["read"]).access_token
+
+
+@pytest.mark.parametrize("issued_by", ["code", "refresh"])
+@pytest.mark.parametrize(
+    "redirect_uris, refused",
+    [
+        (["http://localhost/callback"], False),
+        (["http://localhost:8000/"], False),
+        (["http://localhost/callback", "https://evil.example/cb"], True),
+        (["http://user@localhost/callback"], True),
+    ],
+)
+@pytest.mark.asyncio
+async def test_access_tokens_of_a_client_with_a_refused_redirect_stop_working(
+    db_session, issued_by, redirect_uris, refused
+):
+    user = create_test_user(db_session)
+    create_oauth_client(db_session).redirect_uris = redirect_uris
+    db_session.commit()
+    token = issue_session_token(db_session, user, issued_by)
+    request = Request({"type": "http", "headers": [(b"authorization", f"Bearer {token}".encode())]})
+
+    allowlist = build_redirect_allowlist("", "http://localhost:8000")
+    with patch.object(common_settings, "OAUTH_REDIRECT_URI_ALLOWLIST", allowlist):
+        results = [
+            await SimpleOAuthProvider().verify_token(token),
+            await SimpleOAuthProvider().load_access_token(token),
+            auth.get_user_session(request, db_session),
+        ]
+
+    assert [r is None for r in results] == [refused] * 3
