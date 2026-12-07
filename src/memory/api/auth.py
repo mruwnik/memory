@@ -722,8 +722,9 @@ def placement_checked(db: DBSession, user: User, chains: list[list[Any]]) -> Ite
     followed by the sources it inherits from) whose effective placement the
     body changes, at both its new and its old placement. Placements left as
     they were need no role, so saving other settings of a source an admin
-    filed higher still works, but moving it out of there needs the role to
-    have filed it there. Hiding is the exception: it only narrows who reads."""
+    filed higher still works, but moving it out of there, even to "hidden",
+    needs the role to have filed it there: a hidden source can be unhidden to
+    any level the role allows."""
     before = [chain_placement(chain) for chain in chains]
     yield
     moves = {
@@ -731,8 +732,7 @@ def placement_checked(db: DBSession, user: User, chains: list[list[Any]]) -> Ite
         for chain, old in zip(chains, before)
         if (new := chain_placement(chain)) != old
     }
-    checked = {new for _, new in moves} | {old for old, new in moves if new[1] != "hidden"}
-    for project_id, sensitivity in checked:
+    for project_id, sensitivity in {placement for move in moves for placement in move}:
         assert_can_place(db, user, project_id, cast(str, sensitivity))
 
 
