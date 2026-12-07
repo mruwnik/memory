@@ -51,6 +51,7 @@ a new, empty `## Unreleased` above it.
 - Gmail accounts fetch and store, on their next sync, mail skipped earlier because another account had stored a copy. IMAP accounts only look back to their sync cutoff; to pick up older skipped mail, re-sync from a date: `python tools/run_celery_task.py email sync-account --account-id <id> --since-date <YYYY-MM-DD>`.
 - Email attachments are now stored in a directory per account and message. Re-ingesting mail stored before this release writes its attachments to the new directory and leaves the old files in place, orphaned.
 - IMAP and SMTP accounts can no longer reach a mail server that shares this instance's host or public address. If your mail server runs on the same box, set `MAIL_ALLOW_OWN_HOST=1`: mail ports (25, 143, 465, 587, 993) on the instance's own host are then allowed, but no other ports. Synchronous downloads now refuse the instance's own address as well, so with `SERVER_URL` behind a shared-IP CDN, a download from a site that resolves to the same edge address is refused.
+- The redis Python client is pinned to 8.2.0; before, each image build took the newest release.
 
 ### Migrations
 - `20270104_mail_msgid_per_account`: replaces the unique constraint on `mail_message.message_id` with a unique index on `(email_account_id, message_id)`. The index build blocks writes to `mail_message` while it runs.

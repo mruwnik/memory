@@ -10,6 +10,7 @@ openai==2.54.0
 # httpx floor required by fastmcp; anthropic uses its own httpx2 fork, so it imposes no httpx bound
 httpx>=0.28.1
 celery[redis,sqs]==5.6.3
+redis==8.2.0
 croniter==2.0.7
 regex==2024.11.6
 cryptography==50.0.2
