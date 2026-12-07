@@ -46,6 +46,7 @@ a new, empty `## Unreleased` above it.
 - Agent runs can no longer call the tools that change team or project membership or merge people (`teams_upsert`, `teams_team_add_member`, `teams_team_remove_member`, `projects_upsert`, `projects_delete`, `people_merge`); agent definitions listing them are refused, and runs of saved definitions that list them fail until those tools are removed from the definition. In a run, `people_upsert` can't link or unlink a user or change a person's name, aliases, email, Slack, GitHub or Discord, even for an admin. `agent_upsert` now returns the same write/egress `warnings` as `subscription_upsert` when an ingest subscription feeds the agent.
 
 ### Other changes for operators
+- People records created when a user linked Discord before this release may carry the email that user had set on their login. To clear one, an admin removes the email from that Person with `people_upsert` (`contact_info: {"email": null}`).
 - Gmail accounts fetch and store, on their next sync, mail skipped earlier because another account had stored a copy. IMAP accounts only look back to their sync cutoff; to pick up older skipped mail, re-sync from a date: `python tools/run_celery_task.py email sync-account --account-id <id> --since-date <YYYY-MM-DD>`.
 - Email attachments are now stored in a directory per account and message. Re-ingesting mail stored before this release writes its attachments to the new directory and leaves the old files in place, orphaned.
 
