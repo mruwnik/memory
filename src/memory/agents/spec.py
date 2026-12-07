@@ -36,9 +36,9 @@ MAX_NAME_CHARS = 100
 # A run must not manage agents, runs or subscriptions, which would escape its
 # caps and let content it read plant lasting work.
 DENIED_TOOL_PREFIXES = ("agent_", "subscription_")
-# Nor change team or project membership, or merge people (taking one
-# Person's teams and items into another), which would let that content grant
-# someone lasting access. people_upsert refuses identity changes in runs itself.
+# Nor change team or project membership, or merge or delete people (taking
+# one Person's teams and items into another, or dropping them), which would
+# let that content grant or revoke someone's lasting access. people_upsert refuses identity changes in runs itself.
 DENIED_TOOLS = frozenset({
     "teams_upsert",
     "teams_team_add_member",
@@ -46,6 +46,7 @@ DENIED_TOOLS = frozenset({
     "projects_upsert",
     "projects_delete",
     "people_merge",
+    "people_delete",
 })
 # 64: the strictest provider limit on tool names (OpenAI function names).
 TOOL_NAME = re.compile(r"^[a-zA-Z0-9_-]{1,64}$")
