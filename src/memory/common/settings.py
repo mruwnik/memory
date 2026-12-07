@@ -548,6 +548,9 @@ MUPDF_MEMORY_BYTES = int(os.getenv("MUPDF_MEMORY_BYTES", 1536 * 1024 * 1024))
 MUPDF_CPU_SECONDS = int(os.getenv("MUPDF_CPU_SECONDS", 300))
 MUPDF_TIMEOUT_SECONDS = int(os.getenv("MUPDF_TIMEOUT_SECONDS", 360))
 MUPDF_OUTPUT_BYTES = int(os.getenv("MUPDF_OUTPUT_BYTES", 512 * 1024 * 1024))
+# Text one parse may extract, all pages together (UTF-8): the worker holds it
+# all and chunks and embeds it, and a small PDF can repeat one stream on every page.
+MUPDF_MAX_TEXT_BYTES = int(os.getenv("MUPDF_MAX_TEXT_BYTES", 32 * 1024 * 1024))
 # Images fetched for one web page or HTML report: <img> tags past the count,
 # or once the byte total is stored, keep their remote URLs.
 MAX_DOCUMENT_IMAGES = int(os.getenv("MAX_DOCUMENT_IMAGES", 100))

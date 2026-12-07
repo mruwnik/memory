@@ -169,3 +169,24 @@ def test_read_records_yields_records_up_to_done(tmp_path):
     write_records(path, (PAGE, b"abcd"), ({"kind": "done"}, b""))
 
     assert list(mupdf_sandbox.read_records(path)) == [({**PAGE, "blob": 4}, b"abcd")]
+
+
+def regulamin_as(tmp_path, name: str) -> pathlib.Path:
+    path = tmp_path / name
+    path.write_bytes(REGULAMIN.read_bytes())
+    return path
+
+
+@pytest.mark.parametrize(
+    "parse",
+    [lambda tmp_path: extract_pdf(REGULAMIN), lambda tmp_path: parse_ebook(regulamin_as(tmp_path, "book.epub"))],
+    ids=["pdf", "ebook"],
+)
+def test_a_parse_extracting_more_text_than_its_limit_is_refused(tmp_path, parse):
+    with patch.object(settings, "MUPDF_MAX_TEXT_BYTES", 1000), pytest.raises(ValueError, match="text"):
+        parse(tmp_path)
+
+
+def test_a_pdf_read_as_a_book_keeps_the_pdf_page_limit(tmp_path):
+    with patch.object(settings, "MAX_PDF_PAGES", 1), pytest.raises(ValueError, match="pages"):
+        parse_ebook(regulamin_as(tmp_path, "book.epub"))
