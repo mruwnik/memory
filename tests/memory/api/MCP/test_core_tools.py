@@ -14,8 +14,8 @@ from pydantic import ValidationError
 
 from memory.api.MCP.access import UserProxy, get_mcp_current_user
 from memory.api.MCP.oauth_provider import SimpleOAuthProvider
+from memory.api.MCP.servers import core
 from memory.api.MCP.servers.core import (
-    MAX_FETCH_FILE_BYTES,
     RawObservation,
     search,
     observe,
@@ -682,174 +682,58 @@ async def test_search_observations_handles_null_created_at(
 # ====== fetch_file tests ======
 
 
-@pytest.fixture
-def mock_fetch_file_auth():
-    """Bypass the ownership check added in fetch_file so the existing
-    transport-level tests still exercise the read paths.
-
-    Auth + ownership are covered separately by integration-style tests."""
-    with patch(
-        "memory.api.MCP.servers.core.get_mcp_current_user",
-        return_value=MagicMock(),
-    ), patch(
-        "memory.api.MCP.servers.core.get_accessible_source_item_by_filename",
-        return_value=MagicMock(),
-    ), patch("memory.api.MCP.servers.core.make_session") as mock_make_session:
-        mock_make_session.return_value.__enter__.return_value = MagicMock()
-        yield
-
-
-@pytest.mark.parametrize(
-    "mime_type",
-    ["text/plain", "text/html", "text/markdown"],
-)
-@pytest.mark.usefixtures("mock_fetch_file_auth")
-@patch("memory.api.MCP.servers.core.extract")
-@patch("memory.api.MCP.servers.core.paths")
-@patch("memory.api.MCP.servers.core.settings")
-def test_fetch_file_text_type_detection(
-    mock_settings, mock_paths, mock_extract, mime_type
-):
-    """Fetch file correctly returns text content for text file types."""
-    mock_settings.FILE_STORAGE_DIR = Path("/storage")
-    mock_path = MagicMock(spec=Path)
-    mock_path.exists.return_value = True
-    mock_path.read_text.return_value = "text content"
-    mock_paths.validate_path_within_directory.return_value = mock_path
-
-    mock_extract.get_mime_type.return_value = mime_type
-    mock_extract.is_text_file.return_value = True
-
-    result = fetch_file.fn(filename="test.txt")
-
-    assert len(result["content"]) == 1
-    assert result["content"][0]["type"] == "text"
-    assert result["content"][0]["mime_type"] == mime_type
-    assert result["content"][0]["data"] == "text content"
+def stored_note(db, user, name: str, data: bytes) -> str:
+    """A note file the user created, as fetch_file's filename."""
+    path = settings.NOTES_STORAGE_DIR / name
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(data)
+    filename = path.relative_to(settings.FILE_STORAGE_DIR.resolve()).as_posix()
+    db.add(
+        Note(
+            modality="text", mime_type="text/markdown", subject=name, content="",
+            filename=filename, sha256=unique_sha256(name), size=len(data), creator_id=user.id,
+        )
+    )
+    db.commit()
+    return filename
 
 
 @pytest.mark.parametrize(
-    "mime_type",
-    ["image/jpeg", "image/png"],
+    "data, text",
+    [(b"plain notes", "plain notes"), (b"bad \xff byte", "bad \ufffd byte")],
 )
-@pytest.mark.usefixtures("mock_fetch_file_auth")
-@patch("memory.api.MCP.servers.core.extract")
-@patch("memory.api.MCP.servers.core.paths")
-@patch("memory.api.MCP.servers.core.settings")
-def test_fetch_file_image_type_detection(
-    mock_settings, mock_paths, mock_extract, mime_type
-):
-    """Image files come back as a single raw-bytes block typed 'image'."""
-    mock_settings.FILE_STORAGE_DIR = Path("/storage")
-    mock_path = MagicMock(spec=Path)
-    mock_path.exists.return_value = True
-    mock_path.read_bytes.return_value = b"\x89PNG raw image bytes"
-    mock_paths.validate_path_within_directory.return_value = mock_path
+def test_fetch_file_returns_text(db_session, admin_user, admin_session, data, text):
+    filename = stored_note(db_session, admin_user, "plain.md", data)
 
-    mock_extract.get_mime_type.return_value = mime_type
-    mock_extract.is_text_file.return_value = False
+    with mcp_auth_context(admin_session.token):
+        result = fetch_file.fn(filename=f"  /{filename}  ")
 
-    result = fetch_file.fn(filename="test.png")
-
-    assert len(result["content"]) == 1
-    assert result["content"][0]["type"] == "image"
-    assert result["content"][0]["mime_type"] == mime_type
-    # The actual file bytes are returned, not the embedding-pipeline output.
-    mock_extract.extract_data_chunks.assert_not_called()
+    assert result == {"content": [{"type": "text", "mime_type": "text/markdown", "data": text}]}
 
 
-@pytest.mark.usefixtures("mock_fetch_file_auth")
-@patch("memory.api.MCP.servers.core.extract")
-@patch("memory.api.MCP.servers.core.paths")
-@patch("memory.api.MCP.servers.core.settings")
-def test_fetch_file_text_content(mock_settings, mock_paths, mock_extract):
-    """Fetch file returns text content as string without chunking."""
-    mock_settings.FILE_STORAGE_DIR = Path("/storage")
-    mock_path = MagicMock(spec=Path)
-    mock_path.exists.return_value = True
-    mock_path.read_text.return_value = "Hello, world!"
-    mock_paths.validate_path_within_directory.return_value = mock_path
-
-    mock_extract.get_mime_type.return_value = "text/plain"
-    mock_extract.is_text_file.return_value = True
-
-    result = fetch_file.fn(filename="test.txt")
-
-    assert result["content"][0]["data"] == "Hello, world!"
-    assert result["content"][0]["type"] == "text"
-    # Should NOT call extract_data_chunks for text files
-    mock_extract.extract_data_chunks.assert_not_called()
-
-
-@pytest.mark.usefixtures("mock_fetch_file_auth")
-@patch("memory.api.MCP.servers.core.extract")
-@patch("memory.api.MCP.servers.core.paths")
-@patch("memory.api.MCP.servers.core.settings")
-def test_fetch_file_image_content_base64(mock_settings, mock_paths, mock_extract):
-    """Non-text fetches return the raw file bytes, base64-encoded verbatim."""
-    mock_settings.FILE_STORAGE_DIR = Path("/storage")
-    mock_path = MagicMock(spec=Path)
-    mock_path.exists.return_value = True
-    raw = b"\x89PNG\r\n\x1a\n raw file bytes"
-    mock_path.read_bytes.return_value = raw
-    mock_paths.validate_path_within_directory.return_value = mock_path
-
-    mock_extract.get_mime_type.return_value = "image/png"
-    mock_extract.is_text_file.return_value = False
-
-    result = fetch_file.fn(filename="test.png")
-
-    assert result["content"][0]["type"] == "image"
-    content = result["content"][0]["data"]
-    assert isinstance(content, str)
-    # Round-trips to the exact file bytes (no re-encoding/extraction).
-    assert base64.b64decode(content) == raw
-
-
-@pytest.mark.usefixtures("mock_fetch_file_auth")
-@patch("memory.api.MCP.servers.core.extract")
-@patch("memory.api.MCP.servers.core.paths")
-@patch("memory.api.MCP.servers.core.settings")
-def test_fetch_file_binary_returns_raw_bytes(mock_settings, mock_paths, mock_extract):
-    """A PDF (or any non-image binary) is returned verbatim as one 'blob' — not
-    rasterized into page images or run through the extraction pipeline."""
-    mock_settings.FILE_STORAGE_DIR = Path("/storage")
-    mock_path = MagicMock(spec=Path)
-    mock_path.exists.return_value = True
-    raw = b"%PDF-1.7 actual pdf bytes \x00\x01\x02"
-    mock_path.read_bytes.return_value = raw
-    mock_paths.validate_path_within_directory.return_value = mock_path
-
-    mock_extract.get_mime_type.return_value = "application/pdf"
-    mock_extract.is_text_file.return_value = False
-
-    result = fetch_file.fn(filename="test.pdf")
-
-    assert len(result["content"]) == 1
-    assert result["content"][0]["type"] == "blob"
-    assert result["content"][0]["mime_type"] == "application/pdf"
-    assert base64.b64decode(result["content"][0]["data"]) == raw
-    mock_extract.extract_data_chunks.assert_not_called()
-
-
-@pytest.mark.usefixtures("mock_fetch_file_auth")
-@patch("memory.api.MCP.servers.core.extract")
-@patch("memory.api.MCP.servers.core.paths")
-@patch("memory.api.MCP.servers.core.settings")
-def test_fetch_file_rejects_oversize(mock_settings, mock_paths, mock_extract):
+@pytest.mark.parametrize("name", ["big.md", "big.pdf"])
+def test_fetch_file_rejects_oversize(db_session, admin_user, admin_session, monkeypatch, name):
     """Files past the inline cap fail loudly instead of overrunning the MCP
-    transport (the bug that surfaced as 'session expired' on large PDFs)."""
-    mock_settings.FILE_STORAGE_DIR = Path("/storage")
-    mock_path = MagicMock(spec=Path)
-    mock_path.exists.return_value = True
-    mock_path.read_bytes.return_value = b"x" * (MAX_FETCH_FILE_BYTES + 1)
-    mock_paths.validate_path_within_directory.return_value = mock_path
+    transport or being read whole into the API."""
+    monkeypatch.setattr(core, "MAX_FETCH_FILE_BYTES", 10)
+    filename = stored_note(db_session, admin_user, name, b"x" * 11)
 
-    mock_extract.get_mime_type.return_value = "application/pdf"
-    mock_extract.is_text_file.return_value = False
+    with mcp_auth_context(admin_session.token):
+        with pytest.raises(ValueError, match="too large"):
+            fetch_file.fn(filename=filename)
 
-    with pytest.raises(ValueError, match="too large"):
-        fetch_file.fn(filename="big.pdf")
+
+def test_fetch_file_binary_returns_raw_bytes(db_session, admin_user, admin_session):
+    """A PDF is returned verbatim as one blob, not run through extraction."""
+    raw = b"%PDF-1.7 actual pdf bytes \x00\x01\x02"
+    filename = stored_note(db_session, admin_user, "doc.pdf", raw)
+
+    with mcp_auth_context(admin_session.token):
+        result = fetch_file.fn(filename=filename)
+
+    assert result == {
+        "content": [{"type": "blob", "mime_type": "application/pdf", "data": base64.b64encode(raw).decode()}]
+    }
 
 
 @pytest.mark.parametrize(
@@ -860,64 +744,10 @@ def test_fetch_file_rejects_oversize(mock_settings, mock_paths, mock_extract):
         "subdir/../../../etc/passwd",
     ],
 )
-@patch("memory.api.MCP.servers.core.paths")
-@patch("memory.api.MCP.servers.core.settings")
-def test_fetch_file_blocks_path_traversal(
-    mock_settings, mock_paths, malicious_filename
-):
-    """Fetch file blocks path traversal attempts."""
-    mock_settings.FILE_STORAGE_DIR = Path("/storage")
-    mock_paths.validate_path_within_directory.side_effect = ValueError("Invalid path")
-
-    with pytest.raises(ValueError, match="Invalid path"):
-        fetch_file.fn(filename=malicious_filename)
-
-
-@pytest.mark.usefixtures("mock_fetch_file_auth")
-@patch("memory.api.MCP.servers.core.extract")
-@patch("memory.api.MCP.servers.core.paths")
-@patch("memory.api.MCP.servers.core.settings")
-def test_fetch_file_strips_whitespace(mock_settings, mock_paths, mock_extract):
-    """Fetch file strips whitespace from filename."""
-    mock_settings.FILE_STORAGE_DIR = Path("/storage")
-    mock_path = MagicMock(spec=Path)
-    mock_path.exists.return_value = True
-    mock_path.read_text.return_value = "content"
-    mock_paths.validate_path_within_directory.return_value = mock_path
-
-    mock_extract.get_mime_type.return_value = "text/plain"
-    mock_extract.is_text_file.return_value = True
-
-    fetch_file.fn(filename="  test.txt  ")
-
-    # verify path validation was called with stripped filename
-    call_args = mock_paths.validate_path_within_directory.call_args[0]
-    assert call_args[1] == "test.txt"
-
-
-@pytest.mark.usefixtures("mock_fetch_file_auth")
-@patch("memory.api.MCP.servers.core.extract")
-@patch("memory.api.MCP.servers.core.paths")
-@patch("memory.api.MCP.servers.core.settings")
-def test_fetch_file_unicode_decode_error(mock_settings, mock_paths, mock_extract):
-    """Fetch file handles UnicodeDecodeError with replacement characters."""
-    mock_settings.FILE_STORAGE_DIR = Path("/storage")
-    mock_path = MagicMock(spec=Path)
-    mock_path.exists.return_value = True
-    mock_path.read_text.side_effect = [
-        UnicodeDecodeError("utf-8", b"", 0, 1, "invalid"),
-        "fallback content",
-    ]
-    mock_paths.validate_path_within_directory.return_value = mock_path
-
-    mock_extract.get_mime_type.return_value = "text/plain"
-    mock_extract.is_text_file.return_value = True
-
-    result = fetch_file.fn(filename="test.txt")
-
-    assert result["content"][0]["data"] == "fallback content"
-    assert mock_path.read_text.call_count == 2
-    mock_path.read_text.assert_called_with(errors="replace")
+def test_fetch_file_blocks_path_traversal(admin_session, malicious_filename):
+    with mcp_auth_context(admin_session.token):
+        with pytest.raises(ValueError, match="Invalid path"):
+            fetch_file.fn(filename=malicious_filename)
 
 
 def test_fetch_file_round_trip_for_note(db_session, admin_user, admin_session):

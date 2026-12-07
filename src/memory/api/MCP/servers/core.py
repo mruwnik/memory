@@ -690,9 +690,8 @@ def fetch_file(filename: str) -> dict:
         filename: Path relative to file storage, as given in the filename field of search and fetch results
 
     Returns: {"content": [{"type": "text" | "image" | "blob", "mime_type": str, "data": str}]}.
-    Text files come back as raw text, others base64-encoded.
-    Fails if the item owning the file is not accessible to you, or if a non-text
-    file is larger than 10 MiB.
+    Text files come back as raw text, others base64-encoded. Fails if the item
+    owning the file is not accessible to you, or if the file is larger than 10 MiB.
     """
     try:
         path = paths.validate_path_within_directory(
@@ -728,14 +727,17 @@ def fetch_file(filename: str) -> dict:
             f"{filename} is indexed but its file is missing from storage"
         )
 
+    size = path.stat().st_size
+    if size > MAX_FETCH_FILE_BYTES:
+        raise ValueError(
+            f"File too large to fetch inline: {size} bytes (limit {MAX_FETCH_FILE_BYTES})."
+        )
+
     mime_type = extract.get_mime_type(path)
 
     # Text files: return raw content without chunking to preserve formatting
     if extract.is_text_file(path):
-        try:
-            text = path.read_text()
-        except UnicodeDecodeError:
-            text = path.read_text(errors="replace")
+        text = path.read_bytes().decode("utf-8", errors="replace")
         return {
             "content": [{"type": "text", "mime_type": mime_type, "data": text}]
         }
@@ -746,11 +748,6 @@ def fetch_file(filename: str) -> dict:
     # hand back a derived representation rather than the file the caller asked
     # for.
     raw = path.read_bytes()
-    if len(raw) > MAX_FETCH_FILE_BYTES:
-        raise ValueError(
-            f"File too large to fetch inline: {len(raw)} bytes "
-            f"(limit {MAX_FETCH_FILE_BYTES})."
-        )
     return {
         "content": [
             {

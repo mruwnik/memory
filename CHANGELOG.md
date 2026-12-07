@@ -23,6 +23,7 @@ a new, empty `## Unreleased` above it.
 ## Unreleased
 
 ### Changes
+- `core_fetch_file` applies its 10 MiB limit to text files too, checked before the file is read.
 - Each email account stores its own copy of mail, deduplicated by Message-ID within that account only, so mail another account (or another user) stored first under the same Message-ID no longer stops it being stored.
 - Signatures, nonces and tokens containing non-ASCII characters are rejected like any other mismatch instead of causing a server error.
 - Putting an agent spec on workers (any placement but `server_only`, by `agent_upsert`, an inline `agent_run` or a placement override) needs a login or an API key with all the account's scopes; a narrower key can still run saved worker agents.
