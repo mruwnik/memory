@@ -28,6 +28,10 @@ logger = logging.getLogger(__name__)
 
 ingest_mcp = FastMCP("memory-ingest")
 
+# Each URL ingest holds up to max_ingest_bytes in memory until it has landed,
+# so only a few may run at once; the rest wait their turn.
+URL_INGESTS = asyncio.Semaphore(2)
+
 
 async def fetch_url(url: str, max_bytes: int) -> tuple[str, bytes]:
     """``(content_type, body)`` of a public URL. Async with one deadline over
@@ -46,6 +50,12 @@ async def fetch_url(url: str, max_bytes: int) -> tuple[str, bytes]:
         raise ValueError("URL content exceeds the maximum ingest size.")
     except (TimeoutError, httpx.HTTPError, UnsafeURLError):
         raise ValueError(f"Could not fetch url: {url}")
+
+
+def land(content: bytes, intent: ingest_tokens.IngestTokenPayload) -> dict:
+    """Blocks on hashing, the disk write, the DB and the Celery dispatch."""
+    with make_session() as db:
+        return land_and_dispatch(db, content=content, intent=intent).model_dump()
 
 
 def upload_url_response(intent: ingest_tokens.IngestTokenPayload) -> dict:
@@ -126,16 +136,16 @@ async def add_content(
     )
 
     if url:
-        fetched_type, raw = await fetch_url(url, ingest_routing.max_ingest_bytes())
-        norm_fetched = ingest_routing.normalize_mime(fetched_type)
-        norm_declared = ingest_routing.normalize_mime(type)
-        if norm_fetched and norm_fetched != norm_declared:
-            raise ValueError(
-                f"URL content-type {norm_fetched!r} does not match declared type "
-                f"{norm_declared!r}"
-            )
-        with make_session() as db:
-            return land_and_dispatch(db, content=raw, intent=intent).model_dump()
+        async with URL_INGESTS:
+            fetched_type, raw = await fetch_url(url, ingest_routing.max_ingest_bytes())
+            norm_fetched = ingest_routing.normalize_mime(fetched_type)
+            norm_declared = ingest_routing.normalize_mime(type)
+            if norm_fetched and norm_fetched != norm_declared:
+                raise ValueError(
+                    f"URL content-type {norm_fetched!r} does not match declared type "
+                    f"{norm_declared!r}"
+                )
+            return await asyncio.to_thread(land, raw, intent)
 
     if data:
         try:
@@ -144,7 +154,6 @@ async def add_content(
             raise ValueError("`data` is not valid base64.")
         if len(raw) > settings.INGEST_INLINE_MAX_BYTES:
             return upload_url_response(intent)
-        with make_session() as db:
-            return land_and_dispatch(db, content=raw, intent=intent).model_dump()
+        return await asyncio.to_thread(land, raw, intent)
 
     return upload_url_response(intent)

@@ -26,7 +26,7 @@ a new, empty `## Unreleased` above it.
 - Each email account stores its own copy of mail, deduplicated by Message-ID within that account only, so mail another account (or another user) stored first under the same Message-ID no longer stops it being stored.
 - Signatures, nonces and tokens containing non-ASCII characters are rejected like any other mismatch instead of causing a server error.
 - Putting an agent spec on workers (any placement but `server_only`, by `agent_upsert`, an inline `agent_run` or a placement override) needs a login or an API key with all the account's scopes; a narrower key can still run saved worker agents.
-- The MCP `add_content` tool fetches URLs without blocking the API, under one overall deadline, so a slow server can't stall other requests.
+- The MCP `add_content` tool fetches URLs and stores content without blocking the API, under one overall deadline, and runs at most two URL ingests at a time (others wait), so slow or large URLs can't stall other requests or exhaust the API's memory. Worker downloads into memory (comics) get the same overall deadline as downloads to disk.
 - Email whose MIME parts are nested too deeply to parse is skipped for good instead of being re-downloaded and failing on every Gmail sync or holding an IMAP account's cutoff back.
 - OAuth client registration and authorization accept only the documented connector callback paths on claude.ai, claude.com and chatgpt.com, not any page on those hosts. Grok is no longer allowed by default: operators who use its connector add `https://grok.com` to `OAUTH_REDIRECT_URI_ALLOWLIST`.
 - Images build on `python:3.12-slim-trixie` (OpenSSL 3.5, hybrid post-quantum TLS) instead of the floating `3.12-slim` tag.

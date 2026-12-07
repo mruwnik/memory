@@ -331,6 +331,7 @@ def stream_download_to_bytes(
     *,
     headers: Mapping[str, str] | None = ...,
     timeout: float = ...,
+    max_seconds: float | None = ...,
     follow_redirects: bool = ...,
     validate_url: bool = ...,
     return_content_type: Literal[False] = False,
@@ -344,6 +345,7 @@ def stream_download_to_bytes(
     *,
     headers: Mapping[str, str] | None = ...,
     timeout: float = ...,
+    max_seconds: float | None = ...,
     follow_redirects: bool = ...,
     validate_url: bool = ...,
     return_content_type: Literal[True],
@@ -356,6 +358,7 @@ def stream_download_to_bytes(
     *,
     headers: Mapping[str, str] | None = None,
     timeout: float = 30.0,
+    max_seconds: float | None = None,
     follow_redirects: bool = True,
     validate_url: bool = True,
     return_content_type: bool = False,
@@ -372,7 +375,11 @@ def stream_download_to_bytes(
     header (or ``None`` if absent), and ``body`` is the bytes (or ``None``
     on failure). When ``return_content_type=False`` (default), returns
     the body bytes or ``None`` on failure — the existing behaviour.
+
+    ``timeout`` bounds each read and ``max_seconds`` the whole download, as in
+    :func:`stream_download_to_path`.
     """
+    deadline = time.monotonic() + (max_seconds or download_seconds(max_bytes))
     try:
         with safe_get(
             url,
@@ -401,6 +408,9 @@ def stream_download_to_bytes(
                         url,
                         max_bytes,
                     )
+                    return (content_type, None) if return_content_type else None
+                if time.monotonic() > deadline:
+                    logger.warning("Download from %s aborted: took longer than its time cap", url)
                     return (content_type, None) if return_content_type else None
                 chunks.append(chunk)
             body = b"".join(chunks)

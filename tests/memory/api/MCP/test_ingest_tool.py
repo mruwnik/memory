@@ -14,7 +14,7 @@ from memory.api.MCP.servers.ingest import add_content
 from memory.common import ingest_routing
 from memory.common.safe_http import NetworkPolicy, PinnedBackend
 from memory.common.db.models import APIKey
-from tests.conftest import mcp_auth_context
+from tests.conftest import mcp_auth_context, on_event_loop
 
 SECRET = "test-secret-for-ingest-tool-tests"
 
@@ -244,3 +244,58 @@ async def test_invalid_base64_raises(db_session, admin_session):
                 name="a.pdf",
                 data="!!!not-valid-base64!!!",
             )
+
+
+def landed_on(calls: list):
+    def land(db, content, intent):
+        calls.append(on_event_loop())
+        return type("Landed", (), {"model_dump": lambda self: {"status": "queued"}})()
+
+    return land
+
+
+async def quick_fetch(url, max_bytes):
+    return "application/pdf", PDF
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "source",
+    [{"url": "https://example.com/doc.pdf"}, {"data": base64.b64encode(PDF).decode()}],
+    ids=["url", "data"],
+)
+async def test_content_lands_off_the_event_loop(db_session, admin_session, monkeypatch, source):
+    # Landing hashes and writes up to max_ingest_bytes and dispatches to Celery.
+    calls = []
+    monkeypatch.setattr(ingest, "fetch_url", quick_fetch)
+    monkeypatch.setattr(ingest, "land_and_dispatch", landed_on(calls))
+
+    with mcp_auth_context(admin_session.token):
+        await add_content.fn(type="application/pdf", name="doc.pdf", **source)
+
+    assert calls == [False]
+
+
+@pytest.mark.asyncio
+async def test_url_ingests_beyond_the_limit_wait_their_turn(db_session, admin_session, monkeypatch):
+    # Each holds up to max_ingest_bytes in memory until it has landed.
+    active, peak = 0, 0
+
+    async def slow_fetch(url, max_bytes):
+        nonlocal active, peak
+        active += 1
+        peak = max(peak, active)
+        await asyncio.sleep(0.05)
+        active -= 1
+        return "application/pdf", PDF
+
+    monkeypatch.setattr(ingest, "URL_INGESTS", asyncio.Semaphore(2))
+    monkeypatch.setattr(ingest, "fetch_url", slow_fetch)
+    monkeypatch.setattr(ingest, "land_and_dispatch", landed_on([]))
+
+    with mcp_auth_context(admin_session.token):
+        results = await asyncio.gather(
+            *(add_content.fn(type="application/pdf", name="d.pdf", url=f"https://example.com/{i}.pdf") for i in range(5))
+        )
+
+    assert ([r["status"] for r in results], peak) == (["queued"] * 5, 2)
