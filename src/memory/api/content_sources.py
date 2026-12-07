@@ -427,7 +427,7 @@ async def upload_report(
     # rather than 403 — keeps the upload flow usable.
     if not is_admin:
         allowed_connect_urls = ""
-    assert_can_place(db, user, project_id, "basic")
+    assert_can_place(db, user, project_id, Report.default_sensitivity)
 
     settings.REPORT_STORAGE_DIR.mkdir(parents=True, exist_ok=True)
 

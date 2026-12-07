@@ -28,11 +28,10 @@ from sqlalchemy.orm import Session
 from sqlalchemy.orm.attributes import set_committed_value
 
 from memory.api.auth import (
-    assert_can_place,
-    assert_can_place_tree,
     get_interactive_user,
-    inherited_placement,
+    placement_checked,
     resolve_user_filter,
+    tree_chains,
 )
 from memory.api.https_url import HttpsUrl, require_chat_url
 from memory.api.request_body import read_request_body_with_cap
@@ -784,12 +783,11 @@ def update_workspace(
         workspace.event_reconcile_interval_seconds = updates.event_reconcile_interval_seconds
     if updates.sync_interval_seconds is not None:
         workspace.sync_interval_seconds = updates.sync_interval_seconds
-    if "project_id" in updates.model_fields_set:
-        workspace.project_id = updates.project_id
-    if updates.sensitivity is not None:
-        workspace.sensitivity = updates.sensitivity
-    if "project_id" in updates.model_fields_set or updates.sensitivity is not None:
-        assert_can_place_tree(db, user, workspace, workspace.channels)
+    with placement_checked(db, user, tree_chains(workspace, workspace.channels)):
+        if "project_id" in updates.model_fields_set:
+            workspace.project_id = updates.project_id
+        if updates.sensitivity is not None:
+            workspace.sensitivity = updates.sensitivity
     apply_llm_key(db, user, workspace, updates.llm_key)
     if updates.owner_id is not None and updates.owner_id != workspace.owner_id:
         workspace.owner_id = connected_member_id(db, workspace.id, updates.owner_id)
@@ -938,12 +936,11 @@ def update_channel(
 
     if "collect_messages" in updates.model_fields_set:
         channel.collect_messages = updates.collect_messages
-    if "project_id" in updates.model_fields_set:
-        channel.project_id = updates.project_id
-    if updates.sensitivity is not None:
-        channel.sensitivity = updates.sensitivity
-    if "project_id" in updates.model_fields_set or updates.sensitivity is not None:
-        assert_can_place(db, user, *inherited_placement(channel, channel.workspace))
+    with placement_checked(db, user, [[channel, channel.workspace]]):
+        if "project_id" in updates.model_fields_set:
+            channel.project_id = updates.project_id
+        if updates.sensitivity is not None:
+            channel.sensitivity = updates.sensitivity
 
     db.commit()
     db.refresh(channel)

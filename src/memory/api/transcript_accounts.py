@@ -14,6 +14,7 @@ from memory.api.auth import (
     assert_can_place,
     get_interactive_user,
     get_user_account,
+    placement_checked,
     resolve_user_filter,
 )
 from memory.api.llm_keys import LLMKeyInput, LLMKeyView, apply_llm_key, llm_key_view
@@ -221,7 +222,6 @@ def create_account(
             detail="A transcript account with this name and provider already exists",
         )
 
-    # Block non-admins from tagging accounts into projects they aren't in.
     assert_can_place(db, user, data.project_id, data.sensitivity)
 
     account = TranscriptAccount(
@@ -295,12 +295,11 @@ def update_account(
     # project_id cannot be unset once set — None means "keep existing", and
     # the request body has no separate sentinel for "clear it". Fix belongs
     # in a project-wide PR introducing an explicit sentinel.
-    if updates.project_id is not None:
-        account.project_id = updates.project_id
-    if updates.sensitivity is not None:
-        account.sensitivity = updates.sensitivity
-    if updates.project_id is not None or updates.sensitivity is not None:
-        assert_can_place(db, user, account.project_id, account.sensitivity)
+    with placement_checked(db, user, [[account]]):
+        if updates.project_id is not None:
+            account.project_id = updates.project_id
+        if updates.sensitivity is not None:
+            account.sensitivity = updates.sensitivity
     if updates.create_tasks is not None:
         account.create_tasks = updates.create_tasks
     if updates.task_person_ids is not None:

@@ -10,6 +10,7 @@ from memory.api.auth import (
     assert_can_place,
     get_interactive_user,
     get_user_account,
+    placement_checked,
     resolve_user_filter,
 )
 from memory.api.llm_keys import LLMKeyInput, LLMKeyView, apply_llm_key, llm_key_view
@@ -246,7 +247,6 @@ def create_account(
         if not google_account or google_account.user_id != user.id:
             raise HTTPException(status_code=400, detail="Google account not found")
 
-    # Block non-admins from tagging accounts into projects they aren't in.
     assert_can_place(db, user, data.project_id, data.sensitivity)
 
     account = CalendarAccount(
@@ -326,12 +326,11 @@ def update_account(
         account.sync_future_days = updates.sync_future_days
     if updates.active is not None:
         account.active = updates.active
-    if updates.project_id is not None:
-        account.project_id = updates.project_id
-    if updates.sensitivity is not None:
-        account.sensitivity = updates.sensitivity
-    if updates.project_id is not None or updates.sensitivity is not None:
-        assert_can_place(db, user, account.project_id, account.sensitivity)
+    with placement_checked(db, user, [[account]]):
+        if updates.project_id is not None:
+            account.project_id = updates.project_id
+        if updates.sensitivity is not None:
+            account.sensitivity = updates.sensitivity
     apply_llm_key(db, user, account, updates.llm_key)
 
     db.commit()

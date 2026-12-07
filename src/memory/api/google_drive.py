@@ -32,6 +32,7 @@ from memory.api.auth import (
     get_interactive_user,
     get_session_user,
     get_user_account,
+    placement_checked,
     require_scope,
     resolve_user_filter,
 )
@@ -703,7 +704,6 @@ def add_folder(
     if existing:
         raise HTTPException(status_code=400, detail="Folder already added")
 
-    # Block non-admins from tagging folders into projects they aren't in.
     assert_can_place(db, user, folder.project_id, folder.sensitivity)
 
     new_folder = GoogleFolder(
@@ -762,12 +762,11 @@ def update_folder(
     if updates.exclude_folder_ids is not None:
         folder.exclude_folder_ids = updates.exclude_folder_ids
 
-    if "project_id" in updates.model_fields_set:
-        folder.project_id = updates.project_id
-    if updates.sensitivity is not None:
-        folder.sensitivity = updates.sensitivity
-    if "project_id" in updates.model_fields_set or updates.sensitivity is not None:
-        assert_can_place(db, user, folder.project_id, folder.sensitivity)
+    with placement_checked(db, user, [[folder]]):
+        if "project_id" in updates.model_fields_set:
+            folder.project_id = updates.project_id
+        if updates.sensitivity is not None:
+            folder.sensitivity = updates.sensitivity
     apply_llm_key(db, user, folder, updates.llm_key)
 
     db.commit()

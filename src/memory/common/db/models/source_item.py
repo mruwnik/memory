@@ -527,6 +527,20 @@ class AccessControlMixin:
     default_sensitivity: str = "basic"
 
 
+def chain_placement(chain: Sequence[Any]) -> tuple[int | None, str | None]:
+    """The project and sensitivity a data-source chain (most specific source
+    first) gives its content: each field independently takes the first value
+    set along the chain."""
+    project_id = next(
+        (source.project_id for source in chain if getattr(source, "project_id", None) is not None),
+        None,
+    )
+    sensitivity = next(
+        (source.sensitivity for source in chain if getattr(source, "sensitivity", None)), None
+    )
+    return project_id, sensitivity
+
+
 class SourceItem(AccessControlMixin, Base):
     """Base class for all content in the system using SQLAlchemy's joined table inheritance."""
 
@@ -924,36 +938,21 @@ class SourceItem(AccessControlMixin, Base):
         Returns:
             Tuple of (resolved_project_id, resolved_sensitivity)
         """
-        chain = self.get_data_source_chain()
+        chain_project_id, chain_sensitivity = chain_placement(self.get_data_source_chain())
 
-        # Resolve project_id: explicit override -> walk chain -> class
-        # default. An inherited value is treated as absent so it gets
-        # re-resolved (the source may have moved between projects).
+        # An inherited value is treated as absent so it gets re-resolved
+        # (the source may have moved between projects).
         project_id = None if self.project_id_inherited else self.project_id
         if project_id is None:
-            for source in chain:
-                candidate = getattr(source, "project_id", None)
-                if candidate is not None:
-                    project_id = candidate
-                    break
+            project_id = chain_project_id
         if project_id is None:
             project_id = self.default_project_id
 
-        # Resolve sensitivity independently. Note: sensitivity column is
-        # NOT NULL with server_default="basic", but SQLAlchemy may not
-        # apply defaults until flush — so for in-memory pre-commit
-        # objects sensitivity can be None or empty.
+        # The sensitivity column is NOT NULL with server_default="basic", but
+        # SQLAlchemy may not apply defaults until flush, so for in-memory
+        # pre-commit objects it can be None or empty.
         sensitivity = None if self.sensitivity_inherited else self.sensitivity
-        if not sensitivity:
-            for source in chain:
-                candidate = getattr(source, "sensitivity", None)
-                if candidate:
-                    sensitivity = candidate
-                    break
-        if not sensitivity:
-            sensitivity = self.default_sensitivity
-
-        return project_id, sensitivity
+        return project_id, sensitivity or chain_sensitivity or self.default_sensitivity
 
     @property
     def llm_key_holder(self) -> LLMKeyChoice | None:

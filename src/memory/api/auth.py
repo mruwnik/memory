@@ -1,8 +1,9 @@
 import logging
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from functools import cache
-from typing import Any, TypeVar, cast
+from typing import Any, Iterator, TypeVar, cast
 from urllib.parse import urlsplit
 
 import bcrypt
@@ -32,6 +33,7 @@ from memory.common.access_control import (
     user_can_create_in_project,
 )
 from memory.common.db.models.base import Base
+from memory.common.db.models.source_item import chain_placement
 from memory.common.db.models.users import hash_token
 from memory.common.scopes import has_scope
 
@@ -640,23 +642,23 @@ def assert_can_place(
         )
 
 
-def inherited_placement(child: Any, parent: Any | None) -> tuple[int | None, str]:
-    """Where a channel's content lands: its own project and sensitivity, each
-    falling back to its parent source's (as resolve_access_control does)."""
-    if parent is None:
-        return child.project_id, child.sensitivity
-    return child.project_id or parent.project_id, child.sensitivity or parent.sensitivity
+@contextmanager
+def placement_checked(db: DBSession, user: User, chains: list[list[Any]]) -> Iterator[None]:
+    """`assert_can_place` for each data-source chain (a source, or a channel
+    followed by the sources it inherits from) whose effective placement the
+    body changes. Placements left as they were need no role, so saving other
+    settings of a source an admin filed higher still works."""
+    before = [chain_placement(chain) for chain in chains]
+    yield
+    for chain, old in zip(chains, before):
+        project_id, sensitivity = chain_placement(chain)
+        if (project_id, sensitivity) != old:
+            assert_can_place(db, user, project_id, cast(str, sensitivity))
 
 
-def assert_can_place_tree(db: DBSession, user: User, parent: Any, children: list[Any]) -> None:
-    """`assert_can_place` for a source and every channel that inherits from it."""
-    pairs = {(parent.project_id, parent.sensitivity)} | {
-        inherited_placement(child, parent)
-        for child in children
-        if child.project_id is None or not child.sensitivity
-    }
-    for project_id, sensitivity in pairs:
-        assert_can_place(db, user, project_id, sensitivity)
+def tree_chains(source: Any, children: list[Any]) -> list[list[Any]]:
+    """The chains of a source and of each channel inheriting from it."""
+    return [[source], *([child, source] for child in children)]
 
 
 def resolve_user_filter(
