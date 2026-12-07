@@ -232,6 +232,19 @@ async def test_slow_url_does_not_block_the_event_loop(db_session, admin_session,
 
 
 @pytest.mark.asyncio
+async def test_a_url_sending_below_the_minimum_rate_loses_its_slot(
+    db_session, admin_session, server, monkeypatch
+):
+    monkeypatch.setattr(ingest, "download_seconds", lambda max_bytes: 60.0)
+    monkeypatch.setattr(ingest, "URL_RATE_GRACE_SECONDS", 0.5)
+    started = time.monotonic()
+    with mcp_auth_context(admin_session.token):
+        with pytest.raises(ValueError, match="(?i)could not fetch"):
+            await add_content.fn(type="application/pdf", name="doc.pdf", url=server + "/drip.pdf")
+    assert time.monotonic() - started < 5
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     "url",
     [

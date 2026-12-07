@@ -16,7 +16,11 @@ from memory.api.MCP.visibility import require_scopes, visible_when
 from memory.api.ingest import land_and_dispatch
 from memory.common import ingest_routing, settings
 from memory.common.db.connection import make_session
-from memory.common.downloads import DEFAULT_MAX_REDIRECTS, download_seconds
+from memory.common.downloads import (
+    DEFAULT_MAX_REDIRECTS,
+    MIN_DOWNLOAD_RATE,
+    download_seconds,
+)
 from memory.common.safe_http import (
     ResponseTooLarge,
     public_http_client,
@@ -38,6 +42,9 @@ ingest_mcp = FastMCP("memory-ingest")
 URL_INGESTS = asyncio.Semaphore(2)
 USER_URL_INGESTS: defaultdict[int | None, asyncio.Lock] = defaultdict(asyncio.Lock)
 URL_SLOT_WAIT_SECONDS = 20.0
+# After this, a fetch falling behind MIN_DOWNLOAD_RATE gives up its slot, so a
+# slow server holds one for seconds rather than the whole deadline.
+URL_RATE_GRACE_SECONDS = 10.0
 
 
 @contextlib.asynccontextmanager
@@ -58,20 +65,42 @@ async def url_ingest_slot(user_id: int | None):
 async def fetch_url(url: str, max_bytes: int) -> tuple[str, bytes]:
     """``(content_type, body)`` of a public URL. Async with one deadline over
     the whole fetch, so a slow server holds neither the API's event loop nor
-    the call past it."""
+    the call past it, and a floor on the average rate once past the grace period."""
+    loop = asyncio.get_running_loop()
+    started = loop.time()
     try:
         async with asyncio.timeout(download_seconds(max_bytes)):
-            async with public_http_client(
-                backend=public_only_backend(), max_response_bytes=max_bytes
-            ) as client:
-                async with stream_following_redirects(client, url, DEFAULT_MAX_REDIRECTS) as response:
-                    response.raise_for_status()
-                    body = await response.aread()
-                    return response.headers.get("content-type", ""), body
+            async with asyncio.timeout_at(started + URL_RATE_GRACE_SECONDS) as behind:
+                async with public_http_client(
+                    backend=public_only_backend(), max_response_bytes=max_bytes
+                ) as client:
+                    async with stream_following_redirects(
+                        client, url, DEFAULT_MAX_REDIRECTS
+                    ) as response:
+                        response.raise_for_status()
+                        chunks = []
+                        received = 0
+                        async for chunk in response.aiter_bytes():
+                            chunks.append(chunk)
+                            received += len(chunk)
+                            behind.reschedule(
+                                started
+                                + URL_RATE_GRACE_SECONDS
+                                + received / MIN_DOWNLOAD_RATE
+                            )
+                        return response.headers.get("content-type", ""), b"".join(
+                            chunks
+                        )
     except ResponseTooLarge:
         raise ValueError("URL content exceeds the maximum ingest size.")
     # InvalidURL and UnicodeError (IDNA): malformed caller URLs or Location headers.
-    except (TimeoutError, httpx.HTTPError, httpx.InvalidURL, UnicodeError, UnsafeURLError):
+    except (
+        TimeoutError,
+        httpx.HTTPError,
+        httpx.InvalidURL,
+        UnicodeError,
+        UnsafeURLError,
+    ):
         raise ValueError(f"Could not fetch url: {url}")
 
 
@@ -135,7 +164,9 @@ async def add_content(
     tags = tags or []
     metadata = metadata or {}
     if "/" not in ingest_routing.normalize_mime(type):
-        raise ValueError(f"`type` must be a MIME type (e.g. 'application/pdf'), got {type!r}")
+        raise ValueError(
+            f"`type` must be a MIME type (e.g. 'application/pdf'), got {type!r}"
+        )
 
     if url and data:
         raise ValueError("Provide either `url` or `data`, not both.")
