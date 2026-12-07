@@ -287,9 +287,10 @@ async def health_check(request: Request):
 def _cached_dependency_health() -> tuple[dict, str | None]:
     """Reads and writes health_cache unlocked: run it only under HEALTH_THREADS."""
     global health_cache
-    now = time.monotonic()
-    if health_cache is None or now - health_cache[0] >= HEALTH_CACHE_SECONDS:
-        health_cache = (now, dependency_health())
+    if health_cache is None or time.monotonic() - health_cache[0] >= HEALTH_CACHE_SECONDS:
+        # Stamped once done: a check slower than the interval would otherwise be stale on arrival.
+        result = dependency_health()
+        health_cache = (time.monotonic(), result)
     checks, db_rev = health_cache[1]
     return dict(checks), db_rev
 
