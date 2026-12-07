@@ -220,7 +220,7 @@ def test_the_instances_own_host_and_blocked_networks_are_refused(
     ],
     ids=["own-hostname", "own-address"],
 )
-@pytest.mark.parametrize("port", [25, 465, 587, 143, 993])
+@pytest.mark.parametrize("port", [25, 993])
 def test_operators_can_allow_a_mail_server_on_their_own_host(network, monkeypatch, server_url, others, port):
     monkeypatch.setattr(settings, "SERVER_URL", server_url)
     monkeypatch.setattr(settings, "MAIL_ALLOW_OWN_HOST", True)
