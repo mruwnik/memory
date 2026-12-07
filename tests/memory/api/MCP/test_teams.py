@@ -333,6 +333,26 @@ async def test_a_lead_cannot_remove_someone_who_outranks_them(
 
 
 @pytest.mark.asyncio
+async def test_a_refused_member_removal_changes_nothing_else(db_session, user_session, teams_and_projects):
+    team = db_session.query(Team).filter(Team.slug == "team-beta").one()
+    team_id, description = team.id, team.description
+    db_session.execute(
+        team_members.insert().values(team_id=team_id, person_id=teams_and_projects["person2"].id, role="admin")
+    )
+    db_session.commit()
+
+    with mcp_auth_context(user_session.token):
+        result = await get_fn(upsert)(
+            name="Team Beta", slug="team-beta", description="changed", members=["person1", "brand-new-person"]
+        )
+
+    assert "error" in result
+    db_session.expire_all()
+    assert db_session.get(Team, team_id).description == description
+    assert db_session.query(Person).filter(Person.identifier == "brand-new-person").first() is None
+
+
+@pytest.mark.asyncio
 async def test_team_add_member_access_control_denied(
     db_session, user_session, teams_and_projects
 ):

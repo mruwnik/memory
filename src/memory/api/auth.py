@@ -651,10 +651,13 @@ def placement_checked(db: DBSession, user: User, chains: list[list[Any]]) -> Ite
     settings of a source an admin filed higher still works."""
     before = [chain_placement(chain) for chain in chains]
     yield
-    for chain, old in zip(chains, before):
-        project_id, sensitivity = chain_placement(chain)
-        if (project_id, sensitivity) != old:
-            assert_can_place(db, user, project_id, cast(str, sensitivity))
+    moved = {
+        placement
+        for chain, old in zip(chains, before)
+        if (placement := chain_placement(chain)) != old
+    }
+    for project_id, sensitivity in moved:
+        assert_can_place(db, user, project_id, cast(str, sensitivity))
 
 
 def tree_chains(source: Any, children: list[Any]) -> list[list[Any]]:
