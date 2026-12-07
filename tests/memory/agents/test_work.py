@@ -12,7 +12,6 @@ from memory.agents.caps import spent_last_24h
 from memory.agents.enqueue import TriggerInfo, enqueue_run
 from memory.agents.runner import mint_session
 from memory.agents.spec import AgentSpec
-from memory.api import auth
 from memory.api.MCP.servers import agent
 from memory.api.MCP.visibility import get_visibility_checker
 from memory.common import settings
@@ -903,21 +902,10 @@ ON_WORKERS = [
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("placement", ON_WORKERS)
-@pytest.mark.parametrize(
-    "make_token",
-    [
-        lambda db, user: key_token(db, user, ["agents"]),
-        lambda db, user: key_token(db, user, None),
-        lambda db, user: auth.create_user_session(user.id, db),
-        lambda db, user: oauth_token(db, user, THIRD_PARTY, refreshed=False),
-        lambda db, user: oauth_token(db, user, THIRD_PARTY, refreshed=True),
-    ],
-    ids=["narrowed-key", "full-key", "session-without-web-ui-client", "connector", "connector-refreshed"],
-)
-async def test_only_a_web_ui_login_puts_its_own_spec_on_workers(
-    db_session, regular_user, fake_providers, no_celery_dispatch, placement, make_token
+async def test_a_narrowed_key_cannot_put_its_own_spec_on_workers(
+    db_session, regular_user, fake_providers, no_celery_dispatch, placement
 ):
-    with mcp_auth_context(make_token(db_session, regular_user)):
+    with mcp_auth_context(key_token(db_session, regular_user, ["agents"])):
         with pytest.raises(ValueError, match="workers"):
             await agent.upsert.fn(name="w", spec=BASE | placement)
         with pytest.raises(ValueError, match="workers"):
@@ -927,11 +915,22 @@ async def test_only_a_web_ui_login_puts_its_own_spec_on_workers(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("refreshed", [False, True])
-async def test_a_web_ui_login_may_put_specs_on_workers(
-    db_session, regular_user, fake_providers, no_celery_dispatch, refreshed
+@pytest.mark.parametrize(
+    "make_token",
+    [
+        lambda db, user: web_ui_token(db, user),
+        lambda db, user: web_ui_token(db, user, refreshed=True),
+        lambda db, user: oauth_token(db, user, THIRD_PARTY, refreshed=False),
+        lambda db, user: oauth_token(db, user, THIRD_PARTY, refreshed=True),
+        lambda db, user: key_token(db, user, None),
+        lambda db, user: key_token(db, user, ["*"]),
+    ],
+    ids=["web-ui", "web-ui-refreshed", "connector", "connector-refreshed", "key-unscoped", "key-all-scopes"],
+)
+async def test_a_credential_with_all_its_accounts_scopes_may_put_specs_on_workers(
+    db_session, regular_user, fake_providers, no_celery_dispatch, make_token
 ):
-    with mcp_auth_context(web_ui_token(db_session, regular_user, refreshed)):
+    with mcp_auth_context(make_token(db_session, regular_user)):
         await agent.upsert.fn(name="w", spec=BASE | WORKERS)
         started = await agent.run.fn(input="hi", agent=BASE | WORKERS)
 

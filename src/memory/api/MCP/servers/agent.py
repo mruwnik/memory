@@ -78,11 +78,11 @@ from memory.agents.subscriptions import (
     source_types,
 )
 from memory.agents.work import HELD_OUT
-from memory.api.auth import is_web_ui_session, lookup_principal, token_api_key
+from memory.api.auth import lookup_principal, token_api_key
 from memory.api.MCP.access import get_mcp_current_user
 from memory.api.MCP.visibility import READ_ONLY, require_scopes, visible_when
 from memory.common import settings
-from memory.common.access_control import has_admin_scope
+from memory.common.access_control import credential_scopes, has_admin_scope
 from memory.common.crypto import same_secret
 from memory.common.db.connection import DBSession, make_session
 from memory.common.db.models import (
@@ -110,7 +110,7 @@ from memory.common.llms.registry import PROVIDERS, all_models, split_model
 from memory.common.mcp_oauth import MCPServerError, describe, revoke
 from memory.common.notify import channel_problems, get_notification_channel, user_info_for
 from memory.common.rate_limit import check_rate_limit
-from memory.common.scopes import SCOPE_AGENTS, SCOPE_AGENTS_WORK, SCOPE_WRITE
+from memory.common.scopes import SCOPE_AGENTS, SCOPE_AGENTS_WORK, SCOPE_WRITE, has_scope
 
 logger = logging.getLogger(__name__)
 
@@ -298,24 +298,29 @@ def provider_key_errors(spec: AgentSpec) -> list[str]:
         return []
 
 
-def web_ui_caller() -> bool:
-    """Whether the caller is a person's own login to the web UI."""
-    token, _ = caller_token()
+def narrowed_credential() -> bool:
+    """Whether the caller acts through a key with fewer scopes than its account."""
+    token, scopes = caller_token()
     with make_session() as db:
         principal = lookup_principal(token, db, record_use=False)
         if principal is None:
             raise ValueError("Not authenticated")
-        return principal.user_session is not None and is_web_ui_session(db, principal.user_session)
+        account = credential_scopes(principal.user, None)
+    return not all(has_scope(scopes, s) for s in account)
 
 
 def check_worker_placement(spec: AgentSpec) -> None:
     """Workers run a spec with their own tools and credentials (a shell on the
-    worker's host, say), unchecked against the caller's, so choosing what they
-    run is for a person at the web UI, as REST's get_interactive_user requires
-    for account management: not API keys, agent runs or OAuth connectors, which
-    a third party holds."""
-    if spec.placement != "server_only" and not web_ui_caller():
-        raise ValueError("only your web UI login can put an agent on workers")
+    worker's host, say), unchecked against the caller's, so a caller who chooses
+    what they run can reach execution there. Narrowed keys are refused so they
+    can't widen themselves that way. Unlike REST's get_interactive_user, any
+    credential holding all the account's scopes is accepted, connectors and API
+    keys included: such a token already acts for the whole account, and the web
+    UI can't set placement yet, so it is the only way to create worker agents."""
+    if spec.placement != "server_only" and narrowed_credential():
+        raise ValueError(
+            "only your login or a key with all your account's scopes can put an agent on workers"
+        )
 
 
 async def check_spec(spec: AgentSpec) -> None:
