@@ -9,6 +9,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
+from starlette.requests import Request
 
 from memory.api import auth
 from memory.api.auth import is_whitelisted_path
@@ -860,3 +861,14 @@ def test_cookie_authenticated_writes_must_come_from_the_ui_origin(
     response = client.request(method, "/api/thing", headers=auth_headers | headers())
 
     assert response.status_code == status
+
+
+@pytest.mark.parametrize(
+    "cookies, refused",
+    [([], False), ([f"{settings.SESSION_COOKIE_NAME}=tok"], True), (["access_token=tok"], True)],
+)
+def test_cross_origin_write_is_about_cookie_credentials(cookies, refused):
+    headers = [(b"sec-fetch-site", b"cross-site")] + [(b"cookie", c.encode()) for c in cookies]
+    request = Request({"type": "http", "method": "POST", "path": "/api/thing", "headers": headers})
+
+    assert auth.cross_origin_cookie_write(request) is refused

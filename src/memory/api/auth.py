@@ -839,7 +839,8 @@ def cross_origin_cookie_write(request: Request) -> bool:
     on this origin. Cookies are SameSite=Lax, which still sends them from
     sibling subdomains. Browsers send Sec-Fetch-Site or Origin on such requests;
     a client sending neither isn't a browser some other page could drive."""
-    if request.method in SAFE_METHODS or get_bearer_token(request):
+    cookie_auth = request.cookies.get(settings.SESSION_COOKIE_NAME) or request.cookies.get("access_token")
+    if request.method in SAFE_METHODS or get_bearer_token(request) or not cookie_auth:
         return False
     if fetch_site := request.headers.get("sec-fetch-site"):
         return fetch_site not in ("same-origin", "none")
