@@ -38,7 +38,8 @@ MAX_NAME_CHARS = 100
 DENIED_TOOL_PREFIXES = ("agent_", "subscription_")
 # Nor change team or project membership, or merge or delete people (taking
 # one Person's teams and items into another, or dropping them), which would
-# let that content grant or revoke someone's lasting access. people_upsert refuses identity changes in runs itself.
+# let that content grant or revoke someone's lasting access.
+# people_upsert refuses identity changes in runs itself.
 DENIED_TOOLS = frozenset({
     "teams_upsert",
     "teams_team_add_member",

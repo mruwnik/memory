@@ -167,7 +167,7 @@ def store_email_message(
             try:
                 parsed_email = parse_email_message(raw_email)
             except MimeTooDeep:
-                logger.warning(f"Not storing message {message_id} of account {account_id}: MIME nested too deeply")
+                logger.warning("Not storing message %s of account %s: MIME nested too deeply", message_id, account_id)
                 return {"status": "skipped", "reason": "unparseable", "message_id": message_id}
             if find_stored_message(db, account_id, parsed_email):
                 return {"status": "already_exists", "message_id": message_id}
@@ -310,13 +310,13 @@ def queue_message(
 
     Returns QUEUED if the message was newly queued, else why it was not: a
     copy is already stored by this account, it is password-reset mail, it
-    killed its worker before, or it is nested too deeply to parse. On any
-    failure the shared session is rolled back
-    before the exception propagates: a dropped connection (e.g. Postgres'
-    idle-in-transaction timeout firing mid-sync) otherwise poisons the
-    transaction and every subsequent statement cascades into
-    PendingRollbackError. pool_pre_ping then hands out a live connection
-    on the next statement.
+    killed its worker before, or it is nested too deeply to parse.
+
+    On any failure the shared session is rolled back before the exception
+    propagates: a dropped connection (e.g. Postgres' idle-in-transaction
+    timeout firing mid-sync) otherwise poisons the transaction and every
+    subsequent statement cascades into PendingRollbackError. pool_pre_ping
+    then hands out a live connection on the next statement.
     """
     if is_password_reset_mail(raw_email):
         return QueueOutcome.PASSWORD_RESET

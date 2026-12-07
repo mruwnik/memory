@@ -30,6 +30,7 @@ logger = logging.getLogger(__name__)
 
 MAIL_PORTS = frozenset({25, 143, 465, 587, 993})
 
+
 class BlockedMailHost(ConnectionRefusedError):
     """A failed connection to callers. Its message never names the address."""
 

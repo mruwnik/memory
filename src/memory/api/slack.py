@@ -1188,8 +1188,7 @@ def _verify_slack_signature(
     """HMAC-SHA256 verification of the Slack request envelope.
 
     Per Slack's docs the basestring is ``v0:{timestamp}:{body}``. The
-    signature header is ``v0=<hex>``. ``same_secret`` is used to
-    avoid timing leaks; the ``v0=`` prefix is verified explicitly.
+    signature header is ``v0=<hex>``.
     """
     if not signature_header.startswith("v0="):
         return False
