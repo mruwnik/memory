@@ -2,10 +2,11 @@
 
 An account's server is checked when it is saved, but DNS can point it
 elsewhere afterwards. These clients resolve the host once when connecting,
-refuse it unless every address is public (the same rule as saving), and dial
-an address they checked. TLS SNI and certificate checks still use the
-hostname: imaplib and smtplib wrap the socket with ``server_hostname`` set to
-the host they were given, for implicit TLS and for STARTTLS alike.
+refuse it unless every address is public and not this instance's own (the
+rule sync downloads follow), and dial an address they checked. TLS SNI and
+certificate checks still use the hostname: imaplib and smtplib wrap the socket
+with ``server_hostname`` set to the host they were given, for implicit TLS and
+for STARTTLS alike.
 """
 
 import imaplib
@@ -13,13 +14,10 @@ import logging
 import smtplib
 import socket
 
-from memory.common.safe_http import GENERIC_REFUSAL, IPAddress, NetworkPolicy
+from memory.common.safe_http import GENERIC_REFUSAL, IPAddress, public_policy, sync_stack_addresses
 from memory.common.ssrf import UnsafeURLError, resolve_hostname
 
 logger = logging.getLogger(__name__)
-
-MAIL_POLICY = NetworkPolicy(public_only=True)
-
 
 class BlockedMailHost(ConnectionRefusedError):
     """A failed connection to callers. Its message never names the address."""
@@ -29,9 +27,11 @@ class BlockedMailHost(ConnectionRefusedError):
 
 
 def public_addresses(host: str) -> list[IPAddress]:
-    """Every address `host` resolves to; UnsafeURLError unless all are public."""
+    """Every address `host` resolves to; UnsafeURLError unless all are public
+    and none is this instance's own (its hosts, the stack, blocked networks)."""
     addresses = list(dict.fromkeys(resolve_hostname(host)))
-    MAIL_POLICY.check(host, addresses)
+    policy = public_policy()
+    policy.check(host, addresses, sync_stack_addresses(policy.blocked_hosts))
     return addresses
 
 
