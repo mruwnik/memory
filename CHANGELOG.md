@@ -39,6 +39,7 @@ a new, empty `## Unreleased` above it.
 
 ### Other changes for operators
 - Gmail accounts fetch and store, on their next sync, mail skipped earlier because another account had stored a copy. IMAP accounts only look back to their sync cutoff; to pick up older skipped mail, re-sync from a date: `python tools/run_celery_task.py email sync-account --account-id <id> --since-date <YYYY-MM-DD>`.
+- Email attachments are now stored in a directory per account and message. Re-ingesting mail stored before this release writes its attachments to the new directory and leaves the old files in place, orphaned.
 
 ### Migrations
 - `20270104_mail_msgid_per_account`: replaces the unique constraint on `mail_message.message_id` with a unique index on `(email_account_id, message_id)`. The index build blocks writes to `mail_message` while it runs.

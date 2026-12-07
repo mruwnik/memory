@@ -85,16 +85,26 @@ def test_mail_message_attachments_path(sender, folder, expected_path):
         sha256=b"test",
         content="test",
         message_id="<a@example.com>",
+        email_account_id=7,
         sender=sender,
         folder=folder,
     )
 
-    message_dir = hashlib.sha256(b"<a@example.com>").hexdigest()[:16]
+    message_dir = hashlib.sha256(b"7:<a@example.com>").hexdigest()[:16]
     result = mail_message.attachments_path
     assert (
         str(result)
         == f"{settings.FILE_STORAGE_DIR}/emails/{expected_path}/{message_dir}"
     )
+
+
+def test_the_same_message_id_in_two_accounts_gets_two_attachment_dirs():
+    """Else a mail forged with another account's Message-ID overwrites its attachments."""
+    paths = {
+        MailMessage(message_id="<a@example.com>", email_account_id=account, sender="s@example.com").attachments_path
+        for account in (1, 2)
+    }
+    assert len(paths) == 2
 
 
 @pytest.mark.parametrize(
@@ -113,11 +123,12 @@ def test_mail_message_safe_filename(tmp_path, filename, expected):
         sha256=b"test",
         content="test",
         message_id="<a@example.com>",
+        email_account_id=7,
         sender="user@example.com",
         folder="INBOX",
     )
 
-    message_dir = hashlib.sha256(b"<a@example.com>").hexdigest()[:16]
+    message_dir = hashlib.sha256(b"7:<a@example.com>").hexdigest()[:16]
     expected = (
         settings.FILE_STORAGE_DIR
         / f"emails/user_example_com/INBOX/{message_dir}/{expected}"
