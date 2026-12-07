@@ -17,7 +17,7 @@ from memory.common.db.models import EmailAccount, MailMessage, is_backfill, item
 from memory.common.db.models.source_item import clean_filename
 from memory.common.email_sender import PASSWORD_RESET_HEADER, PASSWORD_RESET_SUBJECT
 from memory.common.redis_lock import Lock, distributed_lock
-from memory.parsers.email import EmailMessage, parse_email_message
+from memory.parsers.email import EmailMessage, MimeTooDeep, parse_email_message
 from memory.workers.email import (
     FolderMessage,
     create_mail_message,
@@ -164,7 +164,11 @@ def store_email_message(
                 logger.error(f"Account {account_id} not found")
                 return {"status": "error", "error": "Account not found"}
 
-            parsed_email = parse_email_message(raw_email)
+            try:
+                parsed_email = parse_email_message(raw_email)
+            except MimeTooDeep:
+                logger.warning(f"Not storing message {message_id} of account {account_id}: MIME nested too deeply")
+                return {"status": "skipped", "reason": "unparseable", "message_id": message_id}
             if find_stored_message(db, account_id, parsed_email):
                 return {"status": "already_exists", "message_id": message_id}
 
@@ -318,8 +322,7 @@ def queue_message(
         return QueueOutcome.PASSWORD_RESET
     try:
         parsed_email = parse_email_message(raw_email, with_attachments=False)
-    except RecursionError:
-        # MIME nested deeper than the parser recurses; it fails the same way every time.
+    except MimeTooDeep:
         logger.warning("Not queueing message %s of account %s: MIME nested too deeply", message_id, account_id)
         return QueueOutcome.UNPARSEABLE
     spooled: str | None = None

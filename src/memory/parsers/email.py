@@ -4,6 +4,7 @@ import email.policy
 import hashlib
 import logging
 import pathlib
+import re
 from datetime import datetime
 from email.utils import getaddresses, parsedate_to_datetime
 from typing import TypedDict, cast
@@ -12,6 +13,18 @@ from memory.common import settings
 from memory.common.html_text import html_to_markdown
 
 logger = logging.getLogger(__name__)
+
+# The parser recurses once per nested part, and Python's recursion limit makes
+# where it fails depend on the caller's stack. Each nesting level needs a
+# multipart or message Content-Type (a digest's default message/rfc822 parts
+# at most double that), so capping their count keeps the depth far below the
+# limit wherever the mail is parsed.
+MAX_NESTING_HEADERS = 250
+NESTING_HEADER = re.compile(r"^content-type:\s*(?:multipart|message)/", re.IGNORECASE | re.MULTILINE)
+
+
+class MimeTooDeep(ValueError):
+    """The mail has more nested MIME parts than is safe to parse."""
 
 
 class Attachment(TypedDict):
@@ -261,6 +274,8 @@ def parse_email_message(raw_email: str, with_attachments: bool = True) -> EmailM
     Returns:
         Dict with parsed email data
     """
+    if len(NESTING_HEADER.findall(raw_email)) > MAX_NESTING_HEADERS:
+        raise MimeTooDeep()
     msg = email.message_from_string(raw_email)
     message_id = msg.get("Message-ID") or generated_message_id(raw_email)
     subject = msg.get("Subject", "")

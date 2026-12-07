@@ -912,14 +912,21 @@ def nested_multipart(depth: int) -> str:
 
 def test_sync_gmail_declines_mail_too_deeply_nested_to_parse(db_session, gmail_email_account):
     mailbox = {"deep": ["INBOX"]}
-    first = FakeGmailService(mailbox, raw=lambda _: nested_multipart(3000))
+    first = FakeGmailService(mailbox, raw=lambda _: nested_multipart(950))
     stats, _ = run_gmail_sync(db_session, gmail_email_account, first)
-    second = FakeGmailService(mailbox, raw=lambda _: nested_multipart(3000))
+    second = FakeGmailService(mailbox, raw=lambda _: nested_multipart(950))
     run_gmail_sync(db_session, gmail_email_account, second)
 
     assert stats["errors"] == 0
     assert (first.raw_fetches, second.raw_fetches) == (["deep"], [])
     assert gmail_email_account.gmail_declined_ids == ["deep"]
+
+
+def test_store_email_message_skips_mail_too_deeply_nested_to_parse(db_session, test_email_account):
+    result = store_email_message(test_email_account.id, "deep", "INBOX", nested_multipart(950))
+
+    assert result == {"status": "skipped", "reason": "unparseable", "message_id": "deep"}
+    assert db_session.query(MailMessage).count() == 0
 
 
 def test_sync_gmail_does_not_remember_failed_mail(

@@ -16,6 +16,7 @@ from memory.parsers.email import (
     extract_body,
     extract_date,
     extract_recipients,
+    MimeTooDeep,
     parse_email_message,
 )
 
@@ -458,3 +459,27 @@ def test_parse_email_decodes_only_the_start_of_a_huge_subject():
     result = parse_email_message(raw)
 
     assert len(result["subject"]) <= settings.MAX_EMAIL_HEADER_CHARS
+
+
+def nested(depth: int, content_type: str = "Content-Type: multipart/mixed;") -> str:
+    raw = "Content-Type: text/plain\n\nx"
+    for i in range(depth):
+        raw = f'{content_type} boundary="b{i}"\n\n--b{i}\n{raw}\n--b{i}--\n'
+    return "Message-ID: <deep@x>\n" + raw
+
+
+@pytest.mark.parametrize("depth", [1, 50])
+def test_parse_email_message_reads_nested_parts(depth):
+    assert parse_email_message(nested(depth))["body"].strip() == "x"
+
+
+# Python's own recursion limit lets ~950 levels parse from a shallow stack and
+# fail from a deep one, so the bound must reject well before it whatever the caller.
+@pytest.mark.parametrize("depth", [300, 950, 3000])
+@pytest.mark.parametrize(
+    "content_type",
+    ["Content-Type: multipart/mixed;", "content-type:\n MULTIPART/mixed;", "Content-Type:message/rfc822;"],
+)
+def test_parse_email_message_refuses_mime_nested_too_deep(depth, content_type):
+    with pytest.raises(MimeTooDeep):
+        parse_email_message(nested(depth, content_type), with_attachments=False)
