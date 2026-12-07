@@ -145,21 +145,24 @@ def keyless_run_token(db_session, user) -> str:
         "clientless-not-setup", "api-key",
     ],
 )
-def test_only_web_ui_logins_create_api_keys(api, db_session, human, make_token, status):
+@pytest.mark.parametrize(
+    "method, path, body",
+    [
+        ("POST", "/api/users/{id}/api-keys", {"name": "k", "scopes": ["read"]}),
+        ("GET", "/api/users/me", None),
+        ("POST", "/api/users", {"name": "N", "email": "n@example.com", "user_type": "bot", "scopes": ["*"]}),
+    ],
+    ids=["create-key", "read-account", "create-user"],
+)
+def test_only_web_ui_logins_manage_accounts(api, db_session, human, make_token, status, method, path, body):
     token = make_token(db_session, human)
-    response = api.post(
-        f"/api/users/{human.id}/api-keys",
+    response = api.request(
+        method,
+        path.format(id=human.id),
         headers={"Authorization": f"Bearer {token}"},
-        json={"name": "k", "scopes": ["read"]},
+        json=body,
     )
     assert response.status_code == status
-
-
-def test_connector_session_still_reads_user_details(api, db_session, human):
-    """Connectors keep their full scopes; only key creation is held back."""
-    token = oauth_token(db_session, human, THIRD_PARTY, refreshed=False)
-    response = api.get("/api/users/me", headers={"Authorization": f"Bearer {token}"})
-    assert response.status_code == 200
 
 
 @pytest.fixture
@@ -354,3 +357,18 @@ def test_web_ui_callback_compares_the_origin_a_browser_loads(monkeypatch, uri, e
     monkeypatch.setattr(settings, "ALLOW_LOCALHOST_CORS", False)
 
     assert auth.is_web_ui_callback(uri) is expected
+
+
+@pytest.mark.parametrize("own_account, status", [(True, 400), (False, 200)])
+def test_admin_reset_password_is_for_other_accounts(api, db_session, human, web_ui_headers, own_account, status):
+    other = HumanUser.create_with_password(email="other@example.test", name="Other", password="x" * 12)
+    db_session.add(other)
+    db_session.commit()
+    target = human if own_account else other
+
+    response = api.post(
+        f"/api/users/{target.id}/reset-password", headers=web_ui_headers, json={"new_password": "brand-new-pass-99"}
+    )
+
+    assert response.status_code == status
+

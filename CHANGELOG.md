@@ -25,6 +25,7 @@ a new, empty `## Unreleased` above it.
 ### Changes
 - Images build on `python:3.12-slim-trixie` (OpenSSL 3.5, hybrid post-quantum TLS) instead of the floating `3.12-slim` tag.
 - Caddy on AWS boxes requests P-384 certificates instead of P-256. `configure.sh` reloads Caddy once on the first nightly run after this release; existing P-256 certs are replaced at their next renewal.
+- Account, credential and source-configuration REST routes accept only web-UI logins, not sessions held by other OAuth clients (MCP connectors) or agent runs; an admin can no longer reset their own password through the admin reset (use change password).
 - A Person made for a user when they link Discord no longer copies the user's (self-editable) login email, so it can't pick up other people's mail and calendar items.
 
 ## v0.5.12 (2026-12-01)

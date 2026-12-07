@@ -445,17 +445,6 @@ def get_current_user(request: Request, db: DBSession = Depends(get_session)) -> 
     return credential_user(user, key)
 
 
-def get_interactive_user(
-    request: Request,
-    user: User = Depends(get_current_user),
-    db: DBSession = Depends(get_session),
-) -> User:
-    """Account recovery and stored credentials require a login session."""
-    if request_api_key(request, db) is not None:
-        raise HTTPException(status_code=403, detail="Interactive session required")
-    return user
-
-
 DEFAULT_PORTS = {"http": 80, "https": 443}
 
 
@@ -536,13 +525,14 @@ def is_web_ui_session(db: DBSession, session: UserSession) -> bool:
     return bool(uris) and all(is_web_ui_callback(str(uri)) for uri in uris)
 
 
-def require_web_ui_session(
+def get_interactive_user(
     request: Request,
     user: User = Depends(get_current_user),
     db: DBSession = Depends(get_session),
 ) -> User:
-    """Some actions (creating API keys) are for a person at the web UI only:
-    not API keys, agent runs or other OAuth clients such as MCP connectors."""
+    """Account management, API keys and stored credentials are for a person at
+    the web UI only: not API keys, agent runs or other OAuth clients such as
+    MCP connectors, which a third party holds."""
     if settings.DISABLE_AUTH:
         return user
     session = None if request_api_key(request, db) else get_user_session(request, db)
