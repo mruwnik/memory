@@ -497,6 +497,7 @@ Configuration lives in `.env` (or environment variables on the host). LLM featur
 | `AGENT_WORK_MAX_RESULT_BYTES`     | `1048576`            | Largest result a worker may submit                             |
 | `AGENT_MAX_SUBSCRIPTIONS_PER_USER` | `20`               | Most subscriptions a user may have enabled at once             |
 | `AGENT_WORKER_CONCURRENCY`        | `2`                  | Concurrent agent runs in `agents-worker` (~270MB each; raise `AGENTS_WORKER_MEMORY_LIMIT` with it) |
+| `MAIL_ALLOW_OWN_HOST`             | `false`              | Let IMAP/SMTP reach this instance's own host on mail ports (25, 143, 465, 587, 993), for a mail server on the same box |
 | `MCP_BLOCKED_NETWORKS`            | *(empty)*            | Comma-separated CIDRs external MCP servers may never reach, on top of the built-in list (see Security notes) |
 | `MCP_BLOCK_CONTAINER_NETWORKS`    | `false` (`1` in the images) | Also block every network the container is attached to; fails closed if they can't be read |
 | `MCP_MAX_SERVERS_PER_USER`        | `20`                 | External MCP servers one user may register                     |

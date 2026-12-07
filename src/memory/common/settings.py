@@ -359,6 +359,10 @@ MCP_BLOCKED_NETWORKS = os.getenv("MCP_BLOCKED_NETWORKS", "")
 # Set in the container images: also block every network this container is
 # attached to, failing closed if the route table can't be read.
 MCP_BLOCK_CONTAINER_NETWORKS = boolean_env("MCP_BLOCK_CONTAINER_NETWORKS", False)
+# IMAP/SMTP may reach SERVER_URL's host on mail ports, for a mail server on the
+# same box. Off by default: such a server may trust local connections, and any
+# user who adds a mail account chooses the host.
+MAIL_ALLOW_OWN_HOST = boolean_env("MAIL_ALLOW_OWN_HOST", False)
 
 
 # Search settings. The ENABLE_* ceilings are None when unset: their defaults are in

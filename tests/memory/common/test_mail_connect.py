@@ -210,3 +210,42 @@ def test_the_instances_own_host_and_blocked_networks_are_refused(
         mail_connect.connect_public(HOST, 993, 5)
 
     assert net.dialed == []
+
+
+@pytest.mark.parametrize(
+    "server_url, others",
+    [
+        ("https://mail.example.com", {}),
+        ("https://memory.example.com", {"memory.example.com": [PUBLIC]}),
+    ],
+    ids=["own-hostname", "own-address"],
+)
+@pytest.mark.parametrize("port", [25, 465, 587, 143, 993])
+def test_operators_can_allow_a_mail_server_on_their_own_host(network, monkeypatch, server_url, others, port):
+    monkeypatch.setattr(settings, "SERVER_URL", server_url)
+    monkeypatch.setattr(settings, "MAIL_ALLOW_OWN_HOST", True)
+    net = network([PUBLIC], others)
+
+    with pytest.raises(ConnectionRefusedError, match="dials nowhere"):
+        mail_connect.connect_public(HOST, port, 5)
+
+    assert net.dialed == [(PUBLIC, port)]
+
+
+@pytest.mark.parametrize(
+    "port, others",
+    [
+        (6379, {"memory.example.com": [PUBLIC]}),
+        (993, {"memory.example.com": [PUBLIC], "postgres": [PUBLIC]}),
+    ],
+    ids=["non-mail-port", "shared-with-a-stack-service"],
+)
+def test_allowing_the_own_host_for_mail_keeps_the_rest_refused(network, monkeypatch, port, others):
+    monkeypatch.setattr(settings, "SERVER_URL", "https://memory.example.com")
+    monkeypatch.setattr(settings, "MAIL_ALLOW_OWN_HOST", True)
+    net = network([PUBLIC], others)
+
+    with pytest.raises(mail_connect.BlockedMailHost):
+        mail_connect.connect_public(HOST, port, 5)
+
+    assert net.dialed == []

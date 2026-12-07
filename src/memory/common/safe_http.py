@@ -230,10 +230,13 @@ def container_networks() -> list[IPNetwork]:
     )
 
 
+def own_host() -> str:
+    return normalize_host(urlparse(settings.SERVER_URL).hostname or "")
+
+
 @functools.cache
 def default_policy() -> NetworkPolicy:
     """Static parts only; the stack's addresses are resolved per dial."""
-    own_host = urlparse(settings.SERVER_URL).hostname or ""
     hosts = {
         normalize_host(h)
         for h in (
@@ -241,7 +244,7 @@ def default_policy() -> NetworkPolicy:
             settings.DB_HOST,
             settings.REDIS_HOST,
             settings.QDRANT_HOST,
-            own_host,
+            own_host(),
         )
         if h
     }
