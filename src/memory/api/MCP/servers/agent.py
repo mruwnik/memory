@@ -311,7 +311,10 @@ def narrowed_credential() -> bool:
 
 def check_worker_placement(spec: AgentSpec) -> None:
     """Workers run a spec with their own tools and credentials, unchecked against
-    the caller's, so choosing what they run takes the caller's whole account."""
+    the caller's, so choosing what they run takes the caller's whole account.
+    Unlike REST's get_interactive_user this accepts a connector holding every
+    scope: no web-UI session reaches MCP, and such a connector can already do
+    whatever the account can through tools."""
     if spec.placement != "server_only" and narrowed_credential():
         raise ValueError(
             "only your login or a key with all your account's scopes can put an agent on workers"
