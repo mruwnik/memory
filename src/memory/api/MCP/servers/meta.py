@@ -16,7 +16,7 @@ from memory.api.MCP.servers.core import (
 )
 from memory.agents.system import CHUNK_SCORE, HYDE, QUERY_ANALYSIS
 from memory.agents.clock import Notify, add_timer
-from memory.agents.mcp_client import calling_run
+from memory.agents.mcp_client import in_run
 from memory.api.auth import lookup_principal, token_api_key
 from memory.api.MCP.access import get_mcp_current_user
 from memory.api.MCP.visibility import READ_ONLY, require_scopes, visible_when
@@ -319,7 +319,7 @@ async def notify_user(
 
         if scheduled_time:
             # Content a run read must not be able to plant work that outlives it.
-            if calling_run(get_access_token()) is not None:
+            if in_run():
                 raise ValueError("an agent run can't set timers; notify now instead")
             scheduled_dt = parse_wall_clock_utc(scheduled_time, current_user["user"]["timezone"])
             if scheduled_dt is None:

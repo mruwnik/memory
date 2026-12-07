@@ -12,6 +12,7 @@ from typing import Any
 
 from fastmcp import Client
 from fastmcp.server.auth.auth import AccessToken
+from fastmcp.server.dependencies import get_access_token
 from mcp.server.auth.middleware.auth_context import auth_context_var
 from mcp.server.auth.middleware.bearer_auth import AuthenticatedUser
 
@@ -28,6 +29,13 @@ RUN_CLAIM = "run_id"
 def calling_run(access: AccessToken | None) -> str | None:
     """The run calling a tool through `memory_tools`, if any."""
     return (access.claims or {}).get(RUN_CLAIM) if access is not None else None
+
+
+def in_run() -> bool:
+    """Whether the current tool call comes from a run memory hosts. A worker
+    calls tools with its own credentials, which carry no run claim, so this and
+    the run deny lists restrict memory-hosted runs only."""
+    return calling_run(get_access_token()) is not None
 
 
 @dataclass(frozen=True)

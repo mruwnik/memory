@@ -44,7 +44,7 @@ from memory.agents.external import (
     refresh_tool_cache,
     save,
 )
-from memory.agents.mcp_client import calling_run, memory_tools
+from memory.agents.mcp_client import calling_run, in_run, memory_tools
 from memory.agents.prebuilt import PREBUILT_AGENTS, code_agent
 from memory.agents.queues import backlog, claimable_queues, is_delivery, ready_to_claim, take_from_queue
 from memory.agents.provider_keys import (
@@ -667,7 +667,7 @@ async def wait(
     Called by a run, it reaches only that run's children.
     """
     user_id, is_admin = caller()
-    by_run = calling_run(get_access_token()) is not None
+    by_run = in_run()
     deadline = time.monotonic() + min(max(wait, 0), settings.AGENT_MAX_WAIT_SEC)
     while True:
         with make_session() as db:
@@ -720,7 +720,7 @@ async def list_runs(
     run, it marks nothing seen.
     """
     user_id, _ = caller()
-    by_run = calling_run(get_access_token()) is not None
+    by_run = in_run()
     with make_session() as db:
         query = db.query(AgentRun).filter(AgentRun.user_id == user_id)
         if unseen:
@@ -815,7 +815,7 @@ WORKER_SPEC_FIELDS = (
 
 def worker_caller() -> int:
     """The calling worker's user id; runs may never take work, which would escape their caps."""
-    if calling_run(get_access_token()) is not None:
+    if in_run():
         raise ValueError("runs can't claim or submit work")
     user_id, _ = caller()
     return user_id
