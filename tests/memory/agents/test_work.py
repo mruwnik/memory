@@ -22,6 +22,7 @@ from memory.workers.tasks.maintenance import sweep_agent_runs
 from tests.conftest import mcp_auth_context
 from tests.memory.agents.conftest import work_session
 from tests.memory.agents.test_child_runs import call_as_run
+from tests.memory.api.test_oauth_clients import THIRD_PARTY, oauth_token, web_ui_redirect
 
 BASE = {"system_prompt": "check this", "model": "anthropic/m", "reasoning": "high"}
 WORKERS = {"placement": "runner_only"}
@@ -889,8 +890,8 @@ def key_token(db, user, scopes) -> str:
     return key.key
 
 
-def web_ui_token(db, user) -> str:
-    return auth.create_user_session(user.id, db, from_setup=True)
+def web_ui_token(db, user, refreshed: bool = False) -> str:
+    return oauth_token(db, user, web_ui_redirect(), refreshed)
 
 
 ON_WORKERS = [
@@ -908,8 +909,10 @@ ON_WORKERS = [
         lambda db, user: key_token(db, user, ["agents"]),
         lambda db, user: key_token(db, user, None),
         lambda db, user: auth.create_user_session(user.id, db),
+        lambda db, user: oauth_token(db, user, THIRD_PARTY, refreshed=False),
+        lambda db, user: oauth_token(db, user, THIRD_PARTY, refreshed=True),
     ],
-    ids=["narrowed-key", "full-key", "session-without-web-ui-client"],
+    ids=["narrowed-key", "full-key", "session-without-web-ui-client", "connector", "connector-refreshed"],
 )
 async def test_only_a_web_ui_login_puts_its_own_spec_on_workers(
     db_session, regular_user, fake_providers, no_celery_dispatch, placement, make_token
@@ -924,10 +927,11 @@ async def test_only_a_web_ui_login_puts_its_own_spec_on_workers(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("refreshed", [False, True])
 async def test_a_web_ui_login_may_put_specs_on_workers(
-    db_session, regular_user, fake_providers, no_celery_dispatch
+    db_session, regular_user, fake_providers, no_celery_dispatch, refreshed
 ):
-    with mcp_auth_context(web_ui_token(db_session, regular_user)):
+    with mcp_auth_context(web_ui_token(db_session, regular_user, refreshed)):
         await agent.upsert.fn(name="w", spec=BASE | WORKERS)
         started = await agent.run.fn(input="hi", agent=BASE | WORKERS)
 
