@@ -20,7 +20,8 @@ logger = logging.getLogger(__name__)
 # at most double that), so capping their count keeps the depth far below the
 # limit wherever the mail is parsed.
 MAX_NESTING_HEADERS = 250
-NESTING_HEADER = re.compile(r"^content-type:\s*(?:multipart|message)/", re.IGNORECASE | re.MULTILINE)
+# After any line break the parser honours (\r, \n or \r\n), not just \n.
+NESTING_HEADER = re.compile(r"(?:\A|[\r\n])content-type:\s*(?:multipart|message)/", re.IGNORECASE)
 
 
 class MimeTooDeep(ValueError):

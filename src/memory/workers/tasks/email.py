@@ -166,7 +166,8 @@ def store_email_message(
 
             try:
                 parsed_email = parse_email_message(raw_email)
-            except MimeTooDeep:
+            # RecursionError: nesting the bound miscounted still mustn't fail the job on every retry.
+            except (MimeTooDeep, RecursionError):
                 logger.warning(f"Not storing message {message_id} of account {account_id}: MIME nested too deeply")
                 return {"status": "skipped", "reason": "unparseable", "message_id": message_id}
             if find_stored_message(db, account_id, parsed_email):
@@ -322,7 +323,8 @@ def queue_message(
         return QueueOutcome.PASSWORD_RESET
     try:
         parsed_email = parse_email_message(raw_email, with_attachments=False)
-    except MimeTooDeep:
+    # RecursionError: nesting the bound miscounted still mustn't be re-fetched every sync.
+    except (MimeTooDeep, RecursionError):
         logger.warning("Not queueing message %s of account %s: MIME nested too deeply", message_id, account_id)
         return QueueOutcome.UNPARSEABLE
     spooled: str | None = None

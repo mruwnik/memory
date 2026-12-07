@@ -480,6 +480,8 @@ def test_parse_email_message_reads_nested_parts(depth):
     "content_type",
     ["Content-Type: multipart/mixed;", "content-type:\n MULTIPART/mixed;", "Content-Type:message/rfc822;"],
 )
-def test_parse_email_message_refuses_mime_nested_too_deep(depth, content_type):
+@pytest.mark.parametrize("newline", ["\n", "\r\n", "\r"], ids=["lf", "crlf", "cr"])
+def test_parse_email_message_refuses_mime_nested_too_deep(depth, content_type, newline):
+    # The parser splits lines on any of these, so the bound must too.
     with pytest.raises(MimeTooDeep):
-        parse_email_message(nested(depth, content_type), with_attachments=False)
+        parse_email_message(nested(depth, content_type).replace("\n", newline), with_attachments=False)

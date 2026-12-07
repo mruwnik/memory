@@ -50,6 +50,7 @@ from memory.workers.tasks.email import (
     sync_gmail_messages,
     sync_imap_messages,
 )
+from memory.workers.tasks import email as email_tasks
 from tests.conftest import item_events
 from tests.providers.email_provider import MockEmailProvider
 from tests.providers.gmail_provider import FakeGmailService
@@ -910,7 +911,17 @@ def nested_multipart(depth: int) -> str:
     return "Message-ID: <deep@x>\n" + raw
 
 
-def test_sync_gmail_declines_mail_too_deeply_nested_to_parse(db_session, gmail_email_account):
+def overflowing_parser(*args, **kwargs):
+    raise RecursionError("maximum recursion depth exceeded")
+
+
+# The second: nesting the depth bound miscounts, which only the stack catches.
+TOO_DEEP = [lambda monkeypatch: None, lambda monkeypatch: monkeypatch.setattr(email_tasks, "parse_email_message", overflowing_parser)]
+
+
+@pytest.mark.parametrize("too_deep", TOO_DEEP, ids=["bounded", "stack-overflow"])
+def test_sync_gmail_declines_mail_too_deeply_nested_to_parse(db_session, gmail_email_account, monkeypatch, too_deep):
+    too_deep(monkeypatch)
     mailbox = {"deep": ["INBOX"]}
     first = FakeGmailService(mailbox, raw=lambda _: nested_multipart(950))
     stats, _ = run_gmail_sync(db_session, gmail_email_account, first)
@@ -922,7 +933,9 @@ def test_sync_gmail_declines_mail_too_deeply_nested_to_parse(db_session, gmail_e
     assert gmail_email_account.gmail_declined_ids == ["deep"]
 
 
-def test_store_email_message_skips_mail_too_deeply_nested_to_parse(db_session, test_email_account):
+@pytest.mark.parametrize("too_deep", TOO_DEEP, ids=["bounded", "stack-overflow"])
+def test_store_email_message_skips_mail_too_deeply_nested_to_parse(db_session, test_email_account, monkeypatch, too_deep):
+    too_deep(monkeypatch)
     result = store_email_message(test_email_account.id, "deep", "INBOX", nested_multipart(950))
 
     assert result == {"status": "skipped", "reason": "unparseable", "message_id": "deep"}
