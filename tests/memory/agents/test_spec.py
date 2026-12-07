@@ -9,10 +9,12 @@ from memory.agents.spec import (
     AgentSpec,
     Declared,
     Requirements,
+    is_denied,
     result_errors,
     satisfies,
     spec_errors,
 )
+from memory.api.MCP.servers import MCPServer, get_server_instance
 from memory.common import settings
 
 BASE = {
@@ -366,3 +368,16 @@ def test_invalid_placements_are_rejected(overrides):
 def test_a_runner_only_spec_is_not_checked_against_server_models():
     # Workers bring their own models: the server's registry has no say.
     assert spec_errors(spec(placement="runner_only", model="local/llama")) == []
+
+
+TEAM_AND_PROJECT_TOOLS = [
+    (f"{server.value}_{name}", bool(tool.annotations and tool.annotations.readOnlyHint))
+    for server in (MCPServer.TEAMS, MCPServer.PROJECTS)
+    for name, tool in get_server_instance(server)._tool_manager._tools.items()
+]
+
+
+@pytest.mark.parametrize("tool, read_only", TEAM_AND_PROJECT_TOOLS)
+def test_runs_may_read_but_not_change_team_and_project_access(tool, read_only):
+    # Content a run reads could otherwise steer it into granting someone lasting access.
+    assert is_denied(tool) is not read_only

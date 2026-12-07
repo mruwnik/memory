@@ -32,6 +32,7 @@ a new, empty `## Unreleased` above it.
 - Account, credential, source-configuration and server-settings REST routes accept only web-UI logins, not sessions held by other OAuth clients (MCP connectors) or agent runs; an admin can no longer reset their own password through the admin reset (use change password). A web-UI login is one made from the `SERVER_URL` origin: opening the UI on another host or IP leaves these pages refusing requests.
 - A Person made for a user when they link Discord no longer copies the user's (self-editable) login email, so it can't pick up other people's mail and calendar items.
 - The OAuth login page checks passwords, rate limits and its database lookups off the API event loop, and `/health` checks the database and Qdrant at most once every 5 seconds off the loop, so floods of either can't stall other requests.
+- Agent runs can no longer call the tools that change team or project membership (`teams_upsert`, `teams_team_add_member`, `teams_team_remove_member`, `projects_upsert`, `projects_delete`); agent definitions listing them are refused. `agent_upsert` now returns the same write/egress `warnings` as `subscription_upsert` when an ingest subscription feeds the agent.
 
 ## v0.5.12 (2026-12-01)
 

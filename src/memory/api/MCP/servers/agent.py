@@ -83,6 +83,7 @@ from memory.api.MCP.access import get_mcp_current_user
 from memory.api.MCP.visibility import READ_ONLY, require_scopes, visible_when
 from memory.common import settings
 from memory.common.access_control import credential_scopes, has_admin_scope
+from memory.common.crypto import same_secret
 from memory.common.db.connection import DBSession, make_session
 from memory.common.db.models import (
     AgentDefinition,
@@ -359,7 +360,9 @@ async def upsert(
     needs to take its runs: {"models": [globs], "tools": ["server:tool" globs],
     "flags": [...]}). A spec only workers run isn't checked against your keys or tools;
     any placement but server_only takes your login or a key with all your account's
-    scopes. Errors name every problem at once.
+    scopes. Errors name every problem at once. `warnings` says when an ingest
+    subscription feeds the agent outside content while its tools can write or reach
+    outside memory.
     """
     user_id, _ = caller()
     name = name.strip()
@@ -385,7 +388,13 @@ async def upsert(
             db.flush()
         except IntegrityError as e:
             raise ValueError(f"you already have an agent named {name!r}") from e
-        return definition.serialize()
+        saved = definition.serialize()
+        fed = definition_id is not None and db.query(
+            db.query(Subscription)
+            .filter(Subscription.definition_id == definition_id, Subscription.kind == INGEST)
+            .exists()
+        ).scalar()
+    return saved | {"warnings": await exposure_warnings(parsed) if fed else []}
 
 
 @agent_mcp.tool()
@@ -847,7 +856,7 @@ def leased_run(db: DBSession, run_id: str, lease_token: str, user_id: int) -> Ag
         or run.lease_token is None
     ):
         raise ValueError(f"unknown run {run_id}")
-    if run.worker_user_id != user_id or not secrets.compare_digest(run.lease_token, lease_token):
+    if run.worker_user_id != user_id or not same_secret(run.lease_token, lease_token):
         raise ValueError("lease token does not match this run's current claim")
     return run
 
@@ -1225,7 +1234,7 @@ async def catalog() -> dict:
 
 
 async def exposure_warnings(spec: AgentSpec) -> list[str]:
-    """Tools a subscription would hand to content nobody vetted: writes and egress."""
+    """Tools an ingest subscription would hand to content nobody vetted: writes and egress."""
     egress = sorted(set(spec.tools) & BUILTIN_TOOLS)
     names = [n for n in spec.tools if n not in BUILTIN_TOOLS]
     writes = []
@@ -1238,7 +1247,7 @@ async def exposure_warnings(spec: AgentSpec) -> list[str]:
     if not (egress or writes):
         return []
     return [
-        "this subscription feeds external content to an agent that can "
+        "an ingest subscription feeds external content to an agent that can "
         f"write or reach outside memory ({', '.join(writes + egress)}); "
         "content could steer those tools, so keep the caps tight"
     ]
