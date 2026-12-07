@@ -8,7 +8,7 @@ from memory.api.MCP import base
 from memory.common import rate_limit, settings
 from memory.common.db.models import HumanUser
 from memory.common.db.models.users import hash_password
-from tests.conftest import tracking_sessions
+from tests.conftest import on_event_loop, tracking_sessions
 
 PASSWORD = "correct horse battery staple"
 EMAIL = "victim@example.com"
@@ -113,3 +113,25 @@ def test_login_holds_no_session_while_completing_authorization(app_client, victi
         response = log_in(app_client, OWNER_IP, PASSWORD)
 
     assert (response.status_code, completions) == (302, [(victim.id, 0)])
+
+
+@pytest.mark.parametrize(
+    "send",
+    [
+        lambda client: client.get("/oauth/login", params={"state": "s"}),
+        lambda client: client.post("/oauth/login", data={"email": EMAIL, "password": PASSWORD, "state": "s"}),
+        lambda client: client.post("/oauth/login", data={"email": EMAIL, "password": "wrong", "state": "s"}),
+    ],
+)
+def test_login_pages_touch_db_redis_and_bcrypt_off_the_event_loop(
+    app_client, victim, fake_redis, authorized, monkeypatch, send
+):
+    # A blocking call on the loop stalls every request, so anyone can stall the api with logins.
+    redis_calls = []
+    monkeypatch.setattr(rate_limit, "rate_limit_redis", lambda: redis_calls.append(on_event_loop()) or fake_redis)
+    _, app = app_client
+
+    with tracking_sessions() as sessions:
+        send(TestClient(app, client=(OWNER_IP, 50000)))
+
+    assert {loop for loop, _ in sessions.begins} | set(redis_calls) == {False}

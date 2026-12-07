@@ -28,6 +28,7 @@ a new, empty `## Unreleased` above it.
 - Caddy on AWS boxes requests P-384 certificates instead of P-256. `configure.sh` reloads Caddy once on the first nightly run after this release; existing P-256 certs are replaced at their next renewal.
 - Account, credential and source-configuration REST routes accept only web-UI logins, not sessions held by other OAuth clients (MCP connectors) or agent runs; an admin can no longer reset their own password through the admin reset (use change password).
 - A Person made for a user when they link Discord no longer copies the user's (self-editable) login email, so it can't pick up other people's mail and calendar items.
+- The OAuth login page checks passwords, rate limits and its database lookups off the API event loop, and `/health` checks the database and Qdrant at most once every 5 seconds off the loop, so floods of either can't stall other requests.
 
 ## v0.5.12 (2026-12-01)
 
