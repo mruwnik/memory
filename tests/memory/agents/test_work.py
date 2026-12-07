@@ -12,6 +12,7 @@ from memory.agents.caps import spent_last_24h
 from memory.agents.enqueue import TriggerInfo, enqueue_run
 from memory.agents.runner import mint_session
 from memory.agents.spec import AgentSpec
+from memory.api import auth
 from memory.api.MCP.servers import agent
 from memory.api.MCP.visibility import get_visibility_checker
 from memory.common import settings
@@ -863,9 +864,9 @@ def test_sweep_releases_lapsed_leases(db_session, regular_user):
     ],
 )
 async def test_agent_run_may_override_the_placement_at_top_level(
-    db_session, regular_user, user_session, fake_providers, no_celery_dispatch, overrides, expected
+    db_session, regular_user, fake_providers, no_celery_dispatch, overrides, expected
 ):
-    with mcp_auth_context(user_session.token):
+    with mcp_auth_context(web_ui_token(db_session, regular_user)):
         started = await agent.run.fn(input="hi", agent=BASE, **overrides)
 
     found = stored(db_session, started["run_id"])
@@ -888,6 +889,10 @@ def key_token(db, user, scopes) -> str:
     return key.key
 
 
+def web_ui_token(db, user) -> str:
+    return auth.create_user_session(user.id, db, from_setup=True)
+
+
 ON_WORKERS = [
     {"placement": "runner_only"},
     {"placement": "runner_first"},
@@ -897,11 +902,19 @@ ON_WORKERS = [
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("placement", ON_WORKERS)
-async def test_a_narrowed_key_cannot_put_its_own_spec_on_workers(
-    db_session, regular_user, fake_providers, no_celery_dispatch, placement
+@pytest.mark.parametrize(
+    "make_token",
+    [
+        lambda db, user: key_token(db, user, ["agents"]),
+        lambda db, user: key_token(db, user, None),
+        lambda db, user: auth.create_user_session(user.id, db),
+    ],
+    ids=["narrowed-key", "full-key", "session-without-web-ui-client"],
+)
+async def test_only_a_web_ui_login_puts_its_own_spec_on_workers(
+    db_session, regular_user, fake_providers, no_celery_dispatch, placement, make_token
 ):
-    token = key_token(db_session, regular_user, ["agents"])
-    with mcp_auth_context(token):
+    with mcp_auth_context(make_token(db_session, regular_user)):
         with pytest.raises(ValueError, match="workers"):
             await agent.upsert.fn(name="w", spec=BASE | placement)
         with pytest.raises(ValueError, match="workers"):
@@ -911,12 +924,10 @@ async def test_a_narrowed_key_cannot_put_its_own_spec_on_workers(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("scopes", [None, ["*"]])
-async def test_a_key_with_its_accounts_scopes_may_put_specs_on_workers(
-    db_session, regular_user, fake_providers, no_celery_dispatch, scopes
+async def test_a_web_ui_login_may_put_specs_on_workers(
+    db_session, regular_user, fake_providers, no_celery_dispatch
 ):
-    token = key_token(db_session, regular_user, scopes)
-    with mcp_auth_context(token):
+    with mcp_auth_context(web_ui_token(db_session, regular_user)):
         await agent.upsert.fn(name="w", spec=BASE | WORKERS)
         started = await agent.run.fn(input="hi", agent=BASE | WORKERS)
 
@@ -925,9 +936,9 @@ async def test_a_key_with_its_accounts_scopes_may_put_specs_on_workers(
 
 @pytest.mark.asyncio
 async def test_a_narrowed_key_may_run_a_saved_worker_definition(
-    db_session, regular_user, user_session, fake_providers, no_celery_dispatch
+    db_session, regular_user, fake_providers, no_celery_dispatch
 ):
-    with mcp_auth_context(user_session.token):
+    with mcp_auth_context(web_ui_token(db_session, regular_user)):
         saved = await agent.upsert.fn(name="w", spec=BASE | WORKERS)
     token = key_token(db_session, regular_user, ["agents"])
     with mcp_auth_context(token):
