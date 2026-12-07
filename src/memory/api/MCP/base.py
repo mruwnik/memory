@@ -9,6 +9,7 @@ from anyio import CapacityLimiter, to_thread
 from fastmcp import FastMCP
 from fastmcp.server.dependencies import get_access_token
 from sqlalchemy import text
+from sqlalchemy.orm import Session
 from starlette.concurrency import run_in_threadpool
 from starlette.requests import Request
 from starlette.responses import JSONResponse, RedirectResponse
@@ -135,24 +136,26 @@ class Requester:
     host: str
 
 
-def requester_for(state: object) -> Requester | None:
+def requester_for(session: Session, state: object) -> Requester | None:
     """The client behind the authorization ``state``, unless it is this server's
     own web UI (or there is no such authorization)."""
     if not isinstance(state, str) or not state:
         return None
-    with make_session() as session:
-        oauth_state = session.query(OAuthState).filter(OAuthState.state == state).first()
-        if oauth_state is None or is_web_ui_callback(oauth_state.redirect_uri):
-            return None
-        client = oauth_state.client
-        name = (client.client_name if client else None) or oauth_state.client_id
-        host = urlsplit(oauth_state.redirect_uri).netloc or oauth_state.redirect_uri
-        return Requester(name=name[:MAX_CLIENT_NAME_CHARS], host=host)
+    oauth_state = session.query(OAuthState).filter(OAuthState.state == state).first()
+    if oauth_state is None or is_web_ui_callback(oauth_state.redirect_uri):
+        return None
+    client = oauth_state.client
+    name = (client.client_name if client else None) or oauth_state.client_id
+    host = urlsplit(oauth_state.redirect_uri).netloc or oauth_state.redirect_uri
+    return Requester(name=name[:MAX_CLIENT_NAME_CHARS], host=host)
 
 
-def reset_available() -> bool:
+def login_context(state: object) -> dict:
     with make_session() as session:
-        return sender_account(session) is not None
+        return {
+            "reset_available": sender_account(session) is not None,
+            "requester": requester_for(session, state),
+        }
 
 
 async def login_form(request: Request, form_data: dict, error: str | None = None):
@@ -163,9 +166,8 @@ async def login_form(request: Request, form_data: dict, error: str | None = None
             "form_data": form_data,
             "error": error,
             "action": "/oauth/login",
-            "reset_available": await run_in_threadpool(reset_available),
-            "requester": await run_in_threadpool(requester_for, form_data.get("state")),
-        },
+        }
+        | await run_in_threadpool(login_context, form_data.get("state")),
     )
 
 
