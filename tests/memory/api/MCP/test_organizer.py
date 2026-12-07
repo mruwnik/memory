@@ -1418,7 +1418,6 @@ async def test_same_titled_tasks_of_different_users_stay_separate(db_session, ac
         with (
             patch("memory.api.MCP.servers.organizer.make_session", return_value=db_session.__enter__()),
             patch("memory.api.MCP.servers.organizer.get_mcp_current_user", return_value=_NonAdminUserStub(user_id)),
-            patch("memory.api.MCP.servers.organizer.get_project_roles_by_user_id", return_value={}),
         ):
             task = await get_fn(create_task)(title="Shared title")
         assert task["id"] == ids.setdefault(user_id, task["id"])
@@ -1444,7 +1443,6 @@ async def test_create_task_never_returns_a_task_hashed_before_titles_were_per_us
     with (
         patch("memory.api.MCP.servers.organizer.make_session", return_value=db_session.__enter__()),
         patch("memory.api.MCP.servers.organizer.get_mcp_current_user", return_value=_NonAdminUserStub(caller_id)),
-        patch("memory.api.MCP.servers.organizer.get_project_roles_by_user_id", return_value={}),
     ):
         task = await get_fn(create_task)(title="foo")
 
