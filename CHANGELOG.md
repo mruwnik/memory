@@ -23,6 +23,7 @@ a new, empty `## Unreleased` above it.
 ## Unreleased
 
 ### Changes
+- The Discord bot's confirm prompt for a link code names the Memory account by its id and the instance's host instead of the account's self-chosen name and email, and warns to confirm only codes you made yourself.
 - Creating or moving an email, calendar, transcript, Drive folder, Discord, Slack or Beeper source into a project, or changing its sensitivity, needs a role in that project that allows the sensitivity, as the MCP tools already required (a contributor can file only public and basic content).
 - `organizer_create_task` matches an existing task by title only among the caller's own tasks, so another user's same-titled task is neither returned nor blocks creation. Tasks created before this release aren't matched, so re-creating one by title makes a new task once.
 - A team lead can no longer remove a team admin, either with `teams_team_remove_member` or by leaving them out of `teams_upsert` members.
