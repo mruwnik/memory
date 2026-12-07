@@ -1,9 +1,8 @@
 """What an OAuth client's session may do, and what the login page tells the user
 about the client asking for access."""
 
-import uuid
 from urllib.parse import urlsplit
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timedelta
 
 import pytest
 from fastapi import FastAPI
@@ -11,17 +10,18 @@ from fastapi.testclient import TestClient
 
 from memory.agents.runner import mint_session
 from memory.api import auth, instance_settings, users
-from memory.api.MCP.oauth_provider import make_token_from_data
 from memory.common import settings
 from memory.common.db.models import APIKey, HumanUser, UserSession
-from memory.common.db.models.users import OAuthClientInformation, OAuthState
+from tests.data.oauth import (
+    THIRD_PARTY,
+    authorization,
+    oauth_token,
+    register_client,
+    registration,
+    web_ui_redirect,
+)
 
 PASSWORD = "current-pass-123"
-THIRD_PARTY = "https://claude.ai/api/mcp/auth_callback"
-
-
-def web_ui_redirect() -> str:
-    return settings.SERVER_URL.rstrip("/") + "/"
 
 
 def report_redirect() -> str:
@@ -50,48 +50,6 @@ def api(db_session, monkeypatch):
     app.include_router(users.router)
     app.include_router(instance_settings.router)
     return TestClient(app)
-
-
-def register_client(db_session, redirect_uri: str, name: str = "Some Client") -> str:
-    client_id = uuid.uuid4().hex
-    db_session.add(
-        OAuthClientInformation(
-            client_id=client_id,
-            client_id_issued_at=0,
-            redirect_uris=[redirect_uri],
-            token_endpoint_auth_method="none",
-            grant_types=["authorization_code", "refresh_token"],
-            response_types=["code"],
-            scope="read write",
-            client_name=name,
-        )
-    )
-    db_session.flush()
-    return client_id
-
-
-def authorization(db_session, client_id: str, redirect_uri: str, user_id: int | None = None) -> OAuthState:
-    state = OAuthState(
-        state=uuid.uuid4().hex,
-        client_id=client_id,
-        redirect_uri=redirect_uri,
-        redirect_uri_provided_explicitly=True,
-        code_challenge="c",
-        scopes=["read"],
-        user_id=user_id,
-        expires_at=datetime.now(timezone.utc).replace(tzinfo=None) + timedelta(minutes=10),
-    )
-    db_session.add(state)
-    db_session.commit()
-    return state
-
-
-def oauth_token(db_session, user, redirect_uri: str, refreshed: bool) -> str:
-    client_id = register_client(db_session, redirect_uri)
-    state = authorization(db_session, client_id, redirect_uri, user.id)
-    # A refresh exchange issues a session with no authorization of its own.
-    state_id = None if refreshed else state.id
-    return make_token_from_data(db_session, state_id, user.id, client_id, ["read"]).access_token
 
 
 def agent_run_token(db_session, user) -> str:
@@ -246,17 +204,6 @@ def test_login_page_names_a_client_redirecting_elsewhere_on_this_server(
     response = login_page(client, db_session, redirect, "React Memory App")
 
     assert ("wants access to your Memory" in response.text) == host_shown
-
-
-def registration(redirect_uri: str) -> dict:
-    return {
-        "client_name": "React Memory App",
-        "redirect_uris": [redirect_uri],
-        "grant_types": ["authorization_code", "refresh_token"],
-        "response_types": ["code"],
-        "scope": "read write",
-        "token_endpoint_auth_method": "none",
-    }
 
 
 @pytest.mark.parametrize(

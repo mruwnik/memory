@@ -4,7 +4,7 @@ import pytest
 
 from memory.common import settings
 from memory.common.settings import build_redirect_allowlist
-from tests.memory.api.test_oauth_clients import register_client, registration
+from tests.data.oauth import register_client, registration
 
 
 @pytest.fixture

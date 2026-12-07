@@ -19,9 +19,9 @@ from memory.common.celery_app import RUN_AGENT
 from memory.common.db.models import AgentRun, APIKey, HumanUser, LLMProviderKey
 from memory.workers.tasks.maintenance import sweep_agent_runs
 from tests.conftest import mcp_auth_context
+from tests.data.oauth import THIRD_PARTY, oauth_token, web_ui_redirect
 from tests.memory.agents.conftest import work_session
 from tests.memory.agents.test_child_runs import call_as_run
-from tests.memory.api.test_oauth_clients import THIRD_PARTY, oauth_token, web_ui_redirect
 
 BASE = {"system_prompt": "check this", "model": "anthropic/m", "reasoning": "high"}
 WORKERS = {"placement": "runner_only"}
