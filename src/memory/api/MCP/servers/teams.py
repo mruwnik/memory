@@ -260,14 +260,11 @@ async def upsert(
                 "another name: pass `slug` explicitly to create a new team, or that "
                 "team's slug to update it"
             }
+        caller_role = None
         if existing_team:
             caller_role = get_caller_team_role(session, user, existing_team.id)
             if caller_role not in ("lead", "admin"):
                 return {"error": "Only team leads and admins can modify an existing team"}
-            if members is not None and (
-                outranked := outranked_removals(session, existing_team.id, members, caller_role)
-            ):
-                return {"error": f"Can't remove {', '.join(outranked)}: their team role outranks yours"}
 
         # Resolve owner: _UNSET = skip, None = clear, str/int = resolve person
         owner_id: int | None = 0  # 0 = skip
@@ -295,7 +292,14 @@ async def upsert(
                 .first()
             )
             if team:
-                result["membership_changes"] = set_team_members(session, team, members, user.id)
+                try:
+                    result["membership_changes"] = set_team_members(
+                        session, team, members, user.id, caller_role
+                    )
+                except OutrankedRemoval as e:
+                    # make_session commits on exit, so undo the team record changes too.
+                    session.rollback()
+                    return {"error": str(e)}
 
         session.commit()
 
@@ -312,30 +316,8 @@ async def upsert(
     return result
 
 
-def outranked_removals(
-    session: Session | scoped_session[Session],
-    team_id: int,
-    member_identifiers: list[str],
-    caller_role: str,
-) -> list[str]:
-    """Current members whose role outranks ``caller_role`` that setting the team
-    to ``member_identifiers`` would remove."""
-    kept = {
-        person.id
-        for identifier in member_identifiers
-        if (person := find_or_create_person(session, name=identifier, create_if_missing=False)[0])
-    }
-    rows = session.execute(
-        select(team_members.c.person_id, team_members.c.role, Person.identifier)
-        .join(Person, Person.id == team_members.c.person_id)
-        .where(team_members.c.team_id == team_id)
-    ).all()
-    caller_rank = _ROLE_RANK.get(caller_role, -1)
-    return [
-        row.identifier
-        for row in rows
-        if row.person_id not in kept and _ROLE_RANK.get(row.role, -1) > caller_rank
-    ]
+class OutrankedRemoval(ValueError):
+    pass
 
 
 def set_team_members(
@@ -343,10 +325,13 @@ def set_team_members(
     team: Team,
     member_identifiers: list[str],
     creator_id: int | None,
+    caller_role: str | None,
 ) -> dict[str, Any]:
     """Set team to exactly these members.
 
-    Returns dict with added/removed counts and any warnings.
+    Raises OutrankedRemoval, before changing membership, if that would remove a member
+    whose role outranks ``caller_role``. Returns dict with added/removed
+    counts and any warnings.
     """
     current_member_list = list(team.members)
     current_member_ids = {p.id for p in current_member_list}
@@ -377,6 +362,18 @@ def set_team_members(
 
     to_add_ids = set(target_people) - current_member_ids
     to_remove_ids = current_member_ids - set(target_people)
+
+    roles = {
+        row.person_id: row.role
+        for row in session.execute(
+            select(team_members.c.person_id, team_members.c.role).where(team_members.c.team_id == team.id)
+        )
+    }
+    if outranked := [
+        p.identifier for p in current_member_list
+        if p.id in to_remove_ids and outranks(roles.get(p.id), caller_role)
+    ]:
+        raise OutrankedRemoval(f"Can't remove {', '.join(outranked)}: their team role outranks yours")
 
     for person in current_member_list:
         if person.id in to_remove_ids:
@@ -570,10 +567,7 @@ async def team_add_member(
         if caller_role not in ("lead", "admin"):
             return {"error": "Only team leads and admins can add members"}
 
-        # Verify caller cannot assign a role higher than their own.
-        caller_rank = _ROLE_RANK.get(caller_role, -1)
-        target_rank = _ROLE_RANK.get(role, -1)
-        if target_rank > caller_rank:
+        if outranks(role, caller_role):
             return {
                 "error": (
                     f"Cannot assign role '{role}' — "
@@ -667,7 +661,7 @@ async def team_remove_member(
                 team_members.c.team_id == team_obj.id, team_members.c.person_id == person_obj.id
             )
         ).scalar_one()
-        if _ROLE_RANK.get(target_role, -1) > _ROLE_RANK.get(caller_role, -1):
+        if outranks(target_role, caller_role):
             return {"error": f"Can't remove a team {target_role} — your team role is '{caller_role}'"}
 
         # Remove from team
@@ -745,6 +739,10 @@ async def project_list_access(
 
 # Role ordering for privilege checks — higher index = higher privilege.
 _ROLE_RANK = {"member": 0, "lead": 1, "admin": 2}
+
+
+def outranks(role: str | None, other: str | None) -> bool:
+    return _ROLE_RANK.get(role or "", -1) > _ROLE_RANK.get(other or "", -1)
 
 
 def get_caller_team_role(
