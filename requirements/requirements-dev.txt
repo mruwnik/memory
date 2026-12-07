@@ -2,7 +2,7 @@ pytest==9.1.1
 pytest-cov==4.1.0
 pytest-asyncio==1.4.0
 pytest-xdist==3.8.0
-fakeredis[lua]==2.36.2  # lua: redis_lock and backup release locks via EVAL
+fakeredis[lua]==2.41.0  # lua: redis_lock and backup release locks via EVAL
 black==26.10.1
 mypy==1.20.2
 isort==5.13.2
