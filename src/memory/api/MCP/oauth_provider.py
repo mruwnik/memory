@@ -129,6 +129,18 @@ def is_misplaced_on_web_ui_origin(uri: str) -> bool:
     return on_web_ui_origin(uri) and not is_web_ui_callback(uri)
 
 
+def redirect_refused(uri: str) -> bool:
+    return has_userinfo(uri) or is_misplaced_on_web_ui_origin(uri) or not redirect_allowed(uri)
+
+
+def client_redirects_refused(client: OAuthClientInformationFull) -> bool:
+    """Whether any of a stored client's redirect URIs is refused under the current rules.
+
+    Its registrant controls all of them, so one refused URI taints the client.
+    """
+    return any(redirect_refused(str(uri)) for uri in client.redirect_uris or [])
+
+
 class GrantError(Exception):
     """A rejected grant, raised inside a DB session in place of TokenError.
 
@@ -574,11 +586,7 @@ class SimpleOAuthProvider(OAuthProvider):
             )
             raise ValueError(f"Invalid redirect_uri: {redirect_uri_str}")
         # Registration refuses these; this catches clients stored before it did.
-        if (
-            has_userinfo(redirect_uri_str)
-            or is_misplaced_on_web_ui_origin(redirect_uri_str)
-            or not redirect_allowed(redirect_uri_str)
-        ):
+        if redirect_refused(redirect_uri_str):
             raise AuthorizeError(
                 error="unauthorized_client",
                 error_description="This client may not redirect to that page on this server.",
@@ -775,6 +783,10 @@ class SimpleOAuthProvider(OAuthProvider):
                 raise GrantError(
                     "invalid_grant", "Authorization code not issued to this client"
                 )
+
+            # authorize() checked this redirect, but the code may predate the current rules.
+            if client_redirects_refused(client):
+                raise GrantError("invalid_grant", "This client's redirect URIs are not permitted")
 
             if not auth_code.user:
                 logger.error(
@@ -982,6 +994,18 @@ class SimpleOAuthProvider(OAuthProvider):
             if not db_refresh_token:
                 logger.error(f"Refresh token not found: {token_id(refresh_token.token)}")
                 raise GrantError("invalid_grant", "Invalid refresh token")
+
+            # Tokens granted before the redirect rules tightened would otherwise
+            # outlive them: authorize() is the only other place they're checked.
+            if client_redirects_refused(client):
+                logger.warning("Refresh refused: client %s has a refused redirect URI", client.client_id)
+                revoke_refresh_token_family(
+                    session,
+                    user_id=cast(int, db_refresh_token.user_id),
+                    client_id=cast(str, db_refresh_token.client_id),
+                )
+                session.commit()
+                raise GrantError("invalid_grant", "This client's redirect URIs are not permitted")
 
             # Replay detection (RFC 6819 §5.2.2.3): a revoked refresh token
             # presented again is treated as compromise — revoke the whole

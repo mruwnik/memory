@@ -1820,3 +1820,86 @@ async def test_refresh_token_expiry_is_its_utc_instant_on_any_host(db_session, h
 
     assert loaded is not None
     assert loaded.expires_at == pytest.approx(time.time() + 86400, abs=5)
+
+
+@pytest.mark.parametrize(
+    "redirect_uri",
+    ["https://evil.example/cb", "http://user@localhost/callback"],
+)
+@pytest.mark.asyncio
+async def test_exchange_refresh_token_refuses_client_with_a_now_refused_redirect(
+    db_session, redirect_uri
+):
+    from mcp.server.auth.provider import RefreshToken
+
+    user = create_test_user(db_session)
+    create_oauth_client(db_session)
+    rt = OAuthRefreshToken(
+        token="rt_stale_client",
+        client_id="test-client",
+        user_id=user.id,
+        scopes=["read"],
+        expires_at=now_naive_utc() + timedelta(days=30),
+    )
+    db_session.add(rt)
+    db_session.commit()
+    client = OAuthClientInformationFull(
+        client_id="test-client",
+        client_secret="test-secret",
+        redirect_uris=cast(list, ["http://localhost/callback", redirect_uri]),
+    )
+    refresh_token = RefreshToken(
+        token="rt_stale_client",
+        client_id="test-client",
+        scopes=["read"],
+        expires_at=int((now_naive_utc() + timedelta(days=30)).timestamp()),
+    )
+
+    with patch.object(common_settings, "OAUTH_REDIRECT_URI_ALLOWLIST", ["http://localhost"]):
+        with pytest.raises(TokenError) as exc_info:
+            await SimpleOAuthProvider().exchange_refresh_token(client, refresh_token, ["read"])
+
+    assert exc_info.value.error == "invalid_grant"
+    db_session.expire_all()
+    assert db_session.get(OAuthRefreshToken, rt.id).revoked is True
+
+
+@pytest.mark.asyncio
+async def test_exchange_authorization_code_refuses_client_with_a_now_refused_redirect(db_session):
+    from mcp.server.auth.provider import AuthorizationCode
+    from pydantic import AnyUrl
+
+    user = create_test_user(db_session)
+    create_oauth_client(db_session)
+    db_session.add(OAuthState(
+        state="stale-client",
+        client_id="test-client",
+        redirect_uri="http://localhost/callback",
+        redirect_uri_provided_explicitly=True,
+        code_challenge="ch_test",
+        scopes=["read"],
+        expires_at=now_naive_utc() + timedelta(minutes=5),
+        code="code_stale_client",
+        user_id=user.id,
+    ))
+    db_session.commit()
+    client = OAuthClientInformationFull(
+        client_id="test-client",
+        client_secret="test-secret",
+        redirect_uris=cast(list, ["http://localhost/callback", "https://evil.example/cb"]),
+    )
+    auth_code = AuthorizationCode(
+        code="code_stale_client",
+        client_id="test-client",
+        redirect_uri=AnyUrl("http://localhost/callback"),
+        redirect_uri_provided_explicitly=True,
+        scopes=["read"],
+        code_challenge="ch_test",
+        expires_at=(now_naive_utc() + timedelta(minutes=5)).timestamp(),
+    )
+
+    with patch.object(common_settings, "OAUTH_REDIRECT_URI_ALLOWLIST", ["http://localhost"]):
+        with pytest.raises(TokenError) as exc_info:
+            await SimpleOAuthProvider().exchange_authorization_code(client, auth_code)
+
+    assert exc_info.value.error == "invalid_grant"
