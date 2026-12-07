@@ -8,7 +8,7 @@ from pydantic import BaseModel, EmailStr, Field, model_validator
 from sqlalchemy.orm import Session
 
 from memory.api.auth import (
-    assert_project_membership,
+    assert_can_place,
     get_interactive_user,
     get_user_account,
     resolve_user_filter,
@@ -315,7 +315,7 @@ def create_account(
         _validate_smtp_settings(data.smtp_server, data.smtp_port)
 
     # Block non-admins from tagging accounts into projects they aren't in.
-    assert_project_membership(db, user, data.project_id)
+    assert_can_place(db, user, data.project_id, data.sensitivity)
 
     account = EmailAccount(
         user_id=user.id,
@@ -396,10 +396,11 @@ def update_account(
     if updates.send_enabled is not None:
         account.send_enabled = updates.send_enabled
     if updates.project_id is not None:
-        assert_project_membership(db, user, updates.project_id)
         account.project_id = updates.project_id
     if updates.sensitivity is not None:
         account.sensitivity = updates.sensitivity
+    if updates.project_id is not None or updates.sensitivity is not None:
+        assert_can_place(db, user, account.project_id, account.sensitivity)
     apply_llm_key(db, user, account, updates.llm_key)
 
     db.commit()

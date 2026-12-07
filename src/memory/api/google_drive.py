@@ -28,7 +28,7 @@ from memory.common.db.models.sources import (
 )
 from memory.common.scopes import SCOPE_ADMIN
 from memory.api.auth import (
-    assert_project_membership,
+    assert_can_place,
     get_interactive_user,
     get_session_user,
     get_user_account,
@@ -704,7 +704,7 @@ def add_folder(
         raise HTTPException(status_code=400, detail="Folder already added")
 
     # Block non-admins from tagging folders into projects they aren't in.
-    assert_project_membership(db, user, folder.project_id)
+    assert_can_place(db, user, folder.project_id, folder.sensitivity)
 
     new_folder = GoogleFolder(
         account=account,
@@ -763,11 +763,11 @@ def update_folder(
         folder.exclude_folder_ids = updates.exclude_folder_ids
 
     if "project_id" in updates.model_fields_set:
-        if updates.project_id is not None:
-            assert_project_membership(db, user, updates.project_id)
         folder.project_id = updates.project_id
     if updates.sensitivity is not None:
         folder.sensitivity = updates.sensitivity
+    if "project_id" in updates.model_fields_set or updates.sensitivity is not None:
+        assert_can_place(db, user, folder.project_id, folder.sensitivity)
     apply_llm_key(db, user, folder, updates.llm_key)
 
     db.commit()

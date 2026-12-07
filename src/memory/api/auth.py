@@ -29,6 +29,7 @@ from memory.common.access_control import (
     credential_scopes,
     get_user_project_roles,
     has_admin_scope,
+    user_can_create_in_project,
 )
 from memory.common.db.models.base import Base
 from memory.common.db.models.users import hash_token
@@ -621,26 +622,21 @@ def get_user_account(db: DBSession, model: type[T], account_id: int, user: User)
     return account
 
 
-def assert_project_membership(
-    db: DBSession, user: User, project_id: int | None
+def assert_can_place(
+    db: DBSession, user: User, project_id: int | None, sensitivity: str
 ) -> None:
-    """Raise 403 unless `user` is admin or a member of `project_id`.
-
-    Mirrors the membership check PR #74 added to tidbit_add/tidbit_update.
-    Non-members assigning content to a project violates the access invariant
-    in both directions: (a) attacker plants content into a confidential
-    project, (b) the access-filter pipeline then surfaces it to legitimate
-    members. ``project_id=None`` is a no-op (NULL → admin-only by convention,
-    handled at read time).
-    """
-    if project_id is None:
-        return
-    if has_admin_scope(user):
+    """Raise 403 unless `user` may file content in `project_id` at `sensitivity`:
+    an admin, or a member whose role there allows that sensitivity. Without a
+    project the content is its creator's, so there is nothing to check."""
+    if project_id is None or has_admin_scope(user):
         return
     roles = get_user_project_roles(db, user)
     if project_id not in roles:
+        raise HTTPException(status_code=403, detail="Not a member of target project")
+    if not user_can_create_in_project(user, project_id, sensitivity, roles):
         raise HTTPException(
-            status_code=403, detail="Not a member of target project"
+            status_code=403,
+            detail=f"Your role in this project can't file {sensitivity} content",
         )
 
 

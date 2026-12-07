@@ -11,7 +11,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from memory.api.auth import (
-    assert_project_membership,
+    assert_can_place,
     get_interactive_user,
     get_user_account,
     resolve_user_filter,
@@ -222,7 +222,7 @@ def create_account(
         )
 
     # Block non-admins from tagging accounts into projects they aren't in.
-    assert_project_membership(db, user, data.project_id)
+    assert_can_place(db, user, data.project_id, data.sensitivity)
 
     account = TranscriptAccount(
         user_id=user.id,
@@ -296,10 +296,11 @@ def update_account(
     # the request body has no separate sentinel for "clear it". Fix belongs
     # in a project-wide PR introducing an explicit sentinel.
     if updates.project_id is not None:
-        assert_project_membership(db, user, updates.project_id)
         account.project_id = updates.project_id
     if updates.sensitivity is not None:
         account.sensitivity = updates.sensitivity
+    if updates.project_id is not None or updates.sensitivity is not None:
+        assert_can_place(db, user, account.project_id, account.sensitivity)
     if updates.create_tasks is not None:
         account.create_tasks = updates.create_tasks
     if updates.task_person_ids is not None:

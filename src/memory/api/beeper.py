@@ -18,7 +18,7 @@ from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
-from memory.api.auth import assert_project_membership, get_interactive_user, resolve_user_filter
+from memory.api.auth import assert_can_place, get_interactive_user, resolve_user_filter
 from memory.api.llm_keys import LLMKeyInput, LLMKeyView, apply_llm_key, llm_key_view
 from memory.beeper import ingest, state
 from memory.common import settings
@@ -692,11 +692,11 @@ def update_network(
     if updates.collect_messages is not None:
         network.collect_messages = updates.collect_messages
     if "project_id" in updates.model_fields_set:
-        if updates.project_id is not None:
-            assert_project_membership(db, user, updates.project_id)
         network.project_id = updates.project_id
     if updates.sensitivity is not None:
         network.sensitivity = updates.sensitivity
+    if "project_id" in updates.model_fields_set or updates.sensitivity is not None:
+        assert_can_place(db, user, network.project_id, network.sensitivity)
     apply_llm_key(db, user, network, updates.llm_key)
     if starts_collecting:
         ingest.resume_backfills(network.chats)
@@ -738,11 +738,11 @@ def update_chat(
     if "collect_messages" in updates.model_fields_set:
         chat.collect_messages = updates.collect_messages
     if "project_id" in updates.model_fields_set:
-        if updates.project_id is not None:
-            assert_project_membership(db, user, updates.project_id)
         chat.project_id = updates.project_id
     if "sensitivity" in updates.model_fields_set:
         chat.sensitivity = updates.sensitivity
+    if "project_id" in updates.model_fields_set or "sensitivity" in updates.model_fields_set:
+        assert_can_place(db, user, chat.project_id, chat.sensitivity or chat.network.sensitivity)
     starts_collecting = chat.should_collect and not collected
     if starts_collecting:
         ingest.resume_backfills([chat])

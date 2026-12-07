@@ -15,7 +15,7 @@ from pydantic import BaseModel, StringConstraints
 from sqlalchemy.orm import Session
 
 from memory.api.auth import (
-    assert_project_membership,
+    assert_can_place,
     get_interactive_user,
     resolve_user_filter,
 )
@@ -522,11 +522,11 @@ def update_server(
     if updates.collect_messages is not None:
         server.collect_messages = updates.collect_messages
     if "project_id" in updates.model_fields_set:
-        if updates.project_id is not None:
-            assert_project_membership(db, user, updates.project_id)
         server.project_id = updates.project_id
     if updates.sensitivity is not None:
         server.sensitivity = updates.sensitivity
+    if "project_id" in updates.model_fields_set or updates.sensitivity is not None:
+        assert_can_place(db, user, server.project_id, server.sensitivity)
     apply_llm_key(db, user, server, updates.llm_key)
 
     db.commit()
@@ -562,11 +562,11 @@ def update_channel(
     if "collect_messages" in updates.model_fields_set:
         channel.collect_messages = updates.collect_messages
     if "project_id" in updates.model_fields_set:
-        if updates.project_id is not None:
-            assert_project_membership(db, user, updates.project_id)
         channel.project_id = updates.project_id
     if updates.sensitivity is not None:
         channel.sensitivity = updates.sensitivity
+    if "project_id" in updates.model_fields_set or updates.sensitivity is not None:
+        assert_can_place(db, user, channel.project_id, channel.sensitivity)
 
     db.commit()
     db.refresh(channel)
