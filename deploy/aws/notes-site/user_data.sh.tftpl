@@ -5,12 +5,15 @@ dd if=/dev/zero of=/swapfile bs=1M count=1024 status=none
 chmod 600 /swapfile && mkswap /swapfile && swapon /swapfile
 echo '/swapfile none swap defaults 0 0' >> /etc/fstab
 dnf install -y rsync tar
-curl -fsSL -o /tmp/caddy.tar.gz https://github.com/caddyserver/caddy/releases/download/v2.8.4/caddy_2.8.4_linux_arm64.tar.gz
+curl -fsSL -o /tmp/caddy.tar.gz https://github.com/caddyserver/caddy/releases/download/v2.11.9/caddy_2.11.9_linux_arm64.tar.gz
 tar -xzf /tmp/caddy.tar.gz -C /usr/local/bin caddy
 useradd --system --home /var/lib/caddy --create-home --shell /sbin/nologin caddy
 install -d -o ec2-user -g ec2-user /srv/site
 install -d /etc/caddy
 cat > /etc/caddy/Caddyfile <<'CADDY'
+{
+	key_type p384
+}
 ${domain} {
 	basic_auth {
 		reader ${basic_auth_hash}

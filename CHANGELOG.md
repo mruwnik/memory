@@ -22,6 +22,10 @@ a new, empty `## Unreleased` above it.
 
 ## Unreleased
 
+### Changes
+- Images build on `python:3.12-slim-trixie` (OpenSSL 3.5, hybrid post-quantum TLS) instead of the floating `3.12-slim` tag.
+- Caddy on AWS boxes requests P-384 certificates instead of P-256. `configure.sh` reloads Caddy once on the first nightly run after this release; existing P-256 certs are replaced at their next renewal.
+
 ## v0.5.12 (2026-12-01)
 
 ### Changes

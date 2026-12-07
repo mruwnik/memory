@@ -58,7 +58,7 @@ mv "$ALLOWED_SIGNERS.tmp" "$ALLOWED_SIGNERS"
 printf '%s\n' "${env_lines[@]}" > "$OPS_ENV.tmp"
 mv "$OPS_ENV.tmp" "$OPS_ENV"
 
-caddy=$(printf '%s {\n\treverse_proxy 127.0.0.1:8000\n}\n' "$domain")
+caddy=$(printf '{\n\tkey_type p384\n}\n%s {\n\treverse_proxy 127.0.0.1:8000\n}\n' "$domain")
 if [[ $caddy != "$(cat "$CADDYFILE" 2>/dev/null)" ]]; then
     printf '%s\n' "$caddy" > "$CADDYFILE"
     chmod 644 "$CADDYFILE"
