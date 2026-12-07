@@ -264,6 +264,10 @@ async def upsert(
             caller_role = get_caller_team_role(session, user, existing_team.id)
             if caller_role not in ("lead", "admin"):
                 return {"error": "Only team leads and admins can modify an existing team"}
+            if members is not None and (
+                outranked := outranked_removals(session, existing_team.id, members, caller_role)
+            ):
+                return {"error": f"Can't remove {', '.join(outranked)}: their team role outranks yours"}
 
         # Resolve owner: _UNSET = skip, None = clear, str/int = resolve person
         owner_id: int | None = 0  # 0 = skip
@@ -306,6 +310,32 @@ async def upsert(
             result["team"] = team_to_dict(team, include_members=True)
 
     return result
+
+
+def outranked_removals(
+    session: Session | scoped_session[Session],
+    team_id: int,
+    member_identifiers: list[str],
+    caller_role: str,
+) -> list[str]:
+    """Current members whose role outranks ``caller_role`` that setting the team
+    to ``member_identifiers`` would remove."""
+    kept = {
+        person.id
+        for identifier in member_identifiers
+        if (person := find_or_create_person(session, name=identifier, create_if_missing=False)[0])
+    }
+    rows = session.execute(
+        select(team_members.c.person_id, team_members.c.role, Person.identifier)
+        .join(Person, Person.id == team_members.c.person_id)
+        .where(team_members.c.team_id == team_id)
+    ).all()
+    caller_rank = _ROLE_RANK.get(caller_role, -1)
+    return [
+        row.identifier
+        for row in rows
+        if row.person_id not in kept and _ROLE_RANK.get(row.role, -1) > caller_rank
+    ]
 
 
 def set_team_members(
@@ -631,6 +661,14 @@ async def team_remove_member(
                 "message": f"{person_obj.identifier} is not a member of {team_obj.slug}",
                 "was_not_member": True,
             }
+
+        target_role = session.execute(
+            select(team_members.c.role).where(
+                team_members.c.team_id == team_obj.id, team_members.c.person_id == person_obj.id
+            )
+        ).scalar_one()
+        if _ROLE_RANK.get(target_role, -1) > _ROLE_RANK.get(caller_role, -1):
+            return {"error": f"Can't remove a team {target_role} — your team role is '{caller_role}'"}
 
         # Remove from team
         team_obj.members.remove(person_obj)

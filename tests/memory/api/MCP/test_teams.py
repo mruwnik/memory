@@ -302,6 +302,36 @@ async def test_team_add_member_access_control_success(
     assert result.get("success") is True or result.get("already_member") is True
 
 
+REMOVE_PERSON2 = [
+    lambda: get_fn(team_remove_member)("team-beta", "person2"),
+    lambda: get_fn(upsert)(name="Team Beta", slug="team-beta", members=["person1"]),
+]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("remove", REMOVE_PERSON2, ids=["remove-member", "upsert-members"])
+@pytest.mark.parametrize("role, stays", [("admin", True), ("lead", False), ("member", False)])
+async def test_a_lead_cannot_remove_someone_who_outranks_them(
+    db_session, user_session, teams_and_projects, remove, role, stays
+):
+    # A team admin is a project admin, so a lead removing one would take away more than a lead may grant.
+    team_id = db_session.query(Team.id).filter(Team.slug == "team-beta").scalar()
+    db_session.execute(
+        team_members.insert().values(team_id=team_id, person_id=teams_and_projects["person2"].id, role=role)
+    )
+    db_session.commit()
+
+    with mcp_auth_context(user_session.token):
+        await remove()
+
+    remaining = db_session.execute(
+        team_members.select().where(
+            team_members.c.team_id == team_id, team_members.c.person_id == teams_and_projects["person2"].id
+        )
+    ).first()
+    assert (remaining is not None) == stays
+
+
 @pytest.mark.asyncio
 async def test_team_add_member_access_control_denied(
     db_session, user_session, teams_and_projects
