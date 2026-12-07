@@ -5,7 +5,7 @@ One `terraform apply` stands up a memory instance in your own AWS account, on yo
 What it creates:
 
 - a VPC with one public subnet, a security group open on 80 and 443 only, and an Elastic IP;
-- an Ubuntu 24.04 instance with no key pair and IMDSv2 required (hop limit 1, so containers can't reach the metadata service), plus a separate data volume;
+- an Ubuntu 26.04 instance with no key pair and IMDSv2 required (hop limit 1, so containers can't reach the metadata service), plus a separate data volume;
 - one customer-managed KMS key that encrypts both volumes, the backups and the secrets;
 - a private, versioned, SSE-KMS backup bucket;
 - a private ops-output bucket for operator command output, which expires it after 14 days;
