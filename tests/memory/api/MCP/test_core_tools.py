@@ -2262,7 +2262,10 @@ async def test_admin_oauth_client_granted_read_write_is_still_admin(db_session, 
     db_session.add(state)
     db_session.flush()
     oauth_session = UserSession(
-        user_id=admin_user.id, oauth_state_id=state.id, expires_at=datetime.now() + timedelta(hours=1)
+        user_id=admin_user.id,
+        oauth_state_id=state.id,
+        oauth_client_id="c",
+        expires_at=datetime.now() + timedelta(hours=1),
     )
     db_session.add(oauth_session)
     db_session.commit()

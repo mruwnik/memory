@@ -404,6 +404,11 @@ class UserSession(Base):
     from_setup: Mapped[bool] = mapped_column(
         Boolean, nullable=False, default=False, server_default="false"
     )
+    # The OAuth client the session was issued to, whose grant caps it. NULL only
+    # for sessions no client was involved in: first-run setup and agent runs.
+    oauth_client_id: Mapped[str | None] = mapped_column(
+        String, ForeignKey("oauth_client.client_id", ondelete="CASCADE"), nullable=True, index=True
+    )
 
     # Relationship to user
     user: Mapped[User] = relationship("User", back_populates="sessions")
@@ -411,6 +416,7 @@ class UserSession(Base):
     oauth_state: Mapped[OAuthState | None] = relationship(
         "OAuthState", back_populates="session"
     )
+    oauth_client: Mapped["OAuthClientInformation | None"] = relationship("OAuthClientInformation")
 
     def __init__(self, **kwargs: Any) -> None:
         kwargs.setdefault("token", str(uuid.uuid4()))

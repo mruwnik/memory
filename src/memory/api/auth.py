@@ -26,7 +26,6 @@ from memory.common.db.models import (
     HumanUser,
     OAuthClientInformation,
     OAuthRefreshToken,
-    OAuthState,
     User,
     UserSession,
 )
@@ -215,29 +214,26 @@ def get_user_session(request: Request, db: DBSession) -> UserSession | None:
 
 
 def live_session(db: DBSession, token: str) -> UserSession | None:
-    """The session a token names, if it and the credential behind it still hold."""
-    found = live_session_and_client(db, token)
-    return found and found[0]
+    """The session a token names, if it and the credential behind it still hold.
 
-
-def live_session_and_client(
-    db: DBSession, token: str
-) -> tuple[UserSession, OAuthClientInformation | None] | None:
-    """``live_session``, with the OAuth client the session was issued to."""
+    Its OAuth client is loaded with it, in one query, so the client that caps a
+    session can't go missing between two lookups."""
     session = db.get(
         UserSession,
         hash_token(token),
-        options=[joinedload(UserSession.oauth_state).joinedload(OAuthState.client)],
+        options=[joinedload(UserSession.oauth_client), joinedload(UserSession.user)],
     )
     if session is None or is_expired(session.expires_at) or session.user is None:
         return None
     if session.api_key_id is not None and not session_key_is_valid(session):
         return None
+    client = session.oauth_client
+    if session.oauth_client_id is not None and client is None:
+        return None
     # A client the current redirect rules refuse loses its existing tokens too, not just new grants.
-    client = session_oauth_client(db, session)
     if client is not None and client_redirects_refused(client):
         return None
-    return session, client
+    return session
 
 
 def session_key_is_valid(session: UserSession) -> bool:
@@ -340,13 +336,12 @@ def lookup_principal(
       cascade-delete race from turning into a 500 — and lets downstream
       ``principal.user.id`` be a non-Optional access without comment.)
     """
-    if found := live_session_and_client(session, token):
-        user_session, client = found
+    if user_session := live_session(session, token):
         return TokenLookup(
             user=user_session.user,
             user_session=user_session,
             api_key_record=user_session.api_key,
-            client=client,
+            client=user_session.oauth_client,
         )
 
     api_key_record = lookup_api_key(token, session)
@@ -602,25 +597,7 @@ def client_redirects_refused(client: OAuthClientInformation | OAuthClientInforma
     return any(redirect_refused(str(uri)) for uri in client.redirect_uris or [])
 
 
-def session_oauth_client(db: DBSession, session: UserSession) -> OAuthClientInformation | None:
-    """The OAuth client a session was issued to: through its authorization, or
-    through the refresh token issued with it (refreshed sessions have no
-    authorization of their own). Sessions acting through an API key are minted
-    for runs, never issued to a client, so they skip the lookup."""
-    if session.oauth_state is not None:
-        return session.oauth_state.client
-    if session.api_key_id is not None:
-        return None
-    refresh = (
-        db.query(OAuthRefreshToken)
-        .options(joinedload(OAuthRefreshToken.client))
-        .filter(OAuthRefreshToken.access_token_session_id == session.id)
-        .first()
-    )
-    return refresh.client if refresh else None
-
-
-def is_web_ui_session(db: DBSession, session: UserSession) -> bool:
+def is_web_ui_session(session: UserSession) -> bool:
     """Whether the session is a person's own login to the web UI.
 
     The web UI is an OAuth client whose redirect URIs are exactly its callback
@@ -630,7 +607,7 @@ def is_web_ui_session(db: DBSession, session: UserSession) -> bool:
     """
     if session.api_key_id is not None:
         return False
-    client = session_oauth_client(db, session)
+    client = session.oauth_client
     if client is None:
         return session.from_setup and session.oauth_state_id is None
     return is_web_ui_client(client)
@@ -654,7 +631,7 @@ def get_interactive_user(
     if settings.DISABLE_AUTH:
         return user
     session = None if request_api_key(request, db) else get_user_session(request, db)
-    if session is None or not is_web_ui_session(db, session):
+    if session is None or not is_web_ui_session(session):
         raise HTTPException(status_code=403, detail="Sign in to the web UI to do this")
     return user
 
@@ -700,14 +677,8 @@ def request_client(request: Request, db: DBSession) -> OAuthClientInformation | 
         if client is None:
             raise HTTPException(status_code=401, detail="Invalid or expired session")
         return client
-    return token_client(db, get_token(request))
-
-
-def token_client(db: DBSession, token: str | None) -> OAuthClientInformation | None:
-    if not token or any(token.startswith(prefix) for prefix in API_KEY_PREFIXES):
-        return None
-    found = live_session_and_client(db, token)
-    return found and found[1]
+    session = get_user_session(request, db)
+    return session and session.oauth_client
 
 
 def request_scopes(request: Request, db: DBSession, user: User) -> list[str]:
@@ -1076,16 +1047,18 @@ class AuthenticationMiddleware(BaseHTTPMiddleware):
 
 def authenticate_into_state(request: Request) -> bool:
     """Authenticate the request, storing who in request.state so endpoints don't re-authenticate."""
+    token = get_token(request)
     with make_session() as session:
-        user, api_key = authenticate_request(request, session)
-        if not user:
+        # One lookup: the user, key and client all come from the same row.
+        principal = token and lookup_principal(token, session)
+        if not principal:
             return False
-        client = token_client(session, get_token(request))
-        request.state.authenticated_user_id = user.id
+        api_key, client = principal.api_key_record, principal.client
+        request.state.authenticated_user_id = principal.user.id
         request.state.authenticated_client_id = client and client.client_id
         # Both None for session tokens
         request.state.authenticated_key_type = api_key and api_key.key_type
         request.state.authenticated_api_key_id = api_key and api_key.id
         # Log user ID instead of email for privacy
-        logger.debug(f"Authenticated request from user_id={user.id} to {request.url.path}")
+        logger.debug(f"Authenticated request from user_id={principal.user.id} to {request.url.path}")
     return True

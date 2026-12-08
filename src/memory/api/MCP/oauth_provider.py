@@ -270,6 +270,7 @@ def make_token_from_data(
     new_session = UserSession(
         user_id=user_id,
         oauth_state_id=oauth_state_id,
+        oauth_client_id=client_id,
         expires_at=create_expiration(ACCESS_TOKEN_LIFETIME),
     )
 

@@ -376,6 +376,7 @@ async def test_verify_token_uses_user_scopes_not_oauth_state_scopes(db_session):
     session = UserSession(
         user_id=user.id,
         oauth_state_id=oauth_state.id,
+        oauth_client_id="some-mcp-client",
         expires_at=datetime.now() + timedelta(hours=1),
     )
     db_session.add(session)

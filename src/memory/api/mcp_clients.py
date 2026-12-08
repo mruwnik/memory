@@ -7,7 +7,7 @@ from datetime import datetime, timezone
 
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel
-from sqlalchemy import delete, func, or_, select, union
+from sqlalchemy import delete, func, select, union
 from sqlalchemy.orm import Session
 
 from memory.api.auth import get_interactive_user, is_web_ui_client
@@ -188,13 +188,10 @@ def delete_client(
     # A browser keeps reusing its stored client id and can't sign in again until its storage is cleared.
     if is_web_ui_client(client):
         raise HTTPException(status_code=400, detail="The web UI's own client can't be deleted; sign out instead")
-    states = select(OAuthState.id).where(OAuthState.client_id == client_id)
-    paired = select(OAuthRefreshToken.access_token_session_id).where(
-        OAuthRefreshToken.client_id == client_id
-    )
+    # Sessions first: they reference the client's authorizations as well as the client.
     db.execute(
         delete(UserSession)
-        .where(or_(UserSession.oauth_state_id.in_(states), UserSession.id.in_(paired)))
+        .where(UserSession.oauth_client_id == client_id)
         .execution_options(synchronize_session=False)
     )
     db.execute(delete(OAuthRefreshToken).where(OAuthRefreshToken.client_id == client_id))

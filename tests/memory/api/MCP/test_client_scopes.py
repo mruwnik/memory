@@ -9,11 +9,24 @@ from mcp.shared.auth import OAuthClientInformationFull
 from pydantic import AnyUrl
 from starlette.requests import Request
 
-from memory.api.auth import get_current_user, require_rest_access, token_api_key
+from memory.api.auth import (
+    authenticate_into_state,
+    get_current_user,
+    lookup_principal,
+    require_rest_access,
+    system_scopes,
+    token_api_key,
+)
 from memory.api.MCP.oauth_provider import SimpleOAuthProvider, make_token_from_data, now_naive_utc
 from memory.common import settings
 from memory.common.access_control import has_admin_scope
-from memory.common.db.models import HumanUser, InstanceSetting, OAuthClientInformation, OAuthState
+from memory.common.db.models import (
+    HumanUser,
+    InstanceSetting,
+    OAuthClientInformation,
+    OAuthRefreshToken,
+    OAuthState,
+)
 from tests.memory.api.MCP.test_mcp_gate import call, result, rpc
 
 
@@ -128,7 +141,12 @@ def test_issued_tokens_report_scopes_capped_by_the_client(db_session, granted, r
 
 def rest_request(token: str, method: str) -> Request:
     return Request(
-        {"type": "http", "method": method, "headers": [(b"authorization", f"Bearer {token}".encode())]}
+        {
+            "type": "http",
+            "method": method,
+            "path": "/api/probe",
+            "headers": [(b"authorization", f"Bearer {token}".encode())],
+        }
     )
 
 
@@ -231,3 +249,30 @@ def test_an_admins_client_granted_everything_keeps_admin_tools(db_session, mcp_c
     tools = {tool["name"] for tool in result(rpc(mcp_client, token, "tools/list"))["tools"]}
 
     assert {"people_upsert", "core_search", "journal_add"} <= tools
+
+
+@pytest.mark.parametrize("issue", [code_issued, refresh_issued])
+def test_a_client_session_stays_capped_once_its_refresh_token_is_gone(db_session, issue):
+    # A refresh rotates the token away while the session it was issued with may still be in use.
+    user = make_user(db_session, ["*"])
+    make_client(db_session, ["read"])
+    token = issue(db_session, user)
+    db_session.query(OAuthRefreshToken).delete()
+    db_session.commit()
+
+    principal = lookup_principal(token, db_session)
+
+    assert principal is not None
+    assert system_scopes(principal) == ["read"]
+
+
+@pytest.mark.parametrize("issue", [code_issued, refresh_issued])
+def test_the_middleware_takes_the_client_from_the_session_it_authenticated(db_session, issue):
+    user = make_user(db_session, ["*"])
+    make_client(db_session, ["read"])
+    request = rest_request(issue(db_session, user), "GET")
+    db_session.query(OAuthRefreshToken).delete()
+    db_session.commit()
+
+    assert authenticate_into_state(request)
+    assert request.state.authenticated_client_id == "connector"
