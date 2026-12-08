@@ -219,3 +219,15 @@ def test_only_a_capped_client_gets_a_narrowed_view_of_its_user(db_session, grant
     current = get_current_user(rest_request(code_issued(db_session, user), "GET"), db_session)
 
     assert (current is not user) == narrowed
+
+
+@pytest.mark.parametrize("issue", [code_issued, refresh_issued])
+def test_an_admins_client_granted_everything_keeps_admin_tools(db_session, mcp_client, issue):
+    # The OAuth scopes a connector requests (read write) must not stand in for the account's.
+    user = make_user(db_session, ["*"])
+    make_client(db_session, ["*"])
+    token = issue(db_session, user)
+
+    tools = {tool["name"] for tool in result(rpc(mcp_client, token, "tools/list"))["tools"]}
+
+    assert {"people_upsert", "core_search", "journal_add"} <= tools
