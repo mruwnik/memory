@@ -21,7 +21,7 @@ from typing import Annotated, Any
 from fastmcp import FastMCP
 from fastmcp.server.dependencies import get_access_token
 from pydantic import BaseModel, ConfigDict, Field, NonNegativeInt, ValidationError, WithJsonSchema
-from sqlalchemy import and_, func, or_, select, tuple_
+from sqlalchemy import ColumnElement, and_, func, or_, select, tuple_
 from sqlalchemy.exc import IntegrityError
 
 from memory.agents.cancel import cancel_tree
@@ -79,7 +79,7 @@ from memory.agents.subscriptions import (
     source_types,
 )
 from memory.agents.work import HELD_OUT
-from memory.api.auth import lookup_principal, token_api_key
+from memory.api.auth import client_capped, lookup_principal, token_api_key
 from memory.api.MCP.access import get_mcp_current_user
 from memory.api.MCP.visibility import READ_ONLY, require_scopes, visible_when
 from memory.common import settings
@@ -112,7 +112,13 @@ from memory.common.llms.registry import PROVIDERS, all_models, split_model
 from memory.common.mcp_oauth import MCPServerError, describe, revoke
 from memory.common.notify import channel_problems, get_notification_channel, user_info_for
 from memory.common.rate_limit import check_rate_limit
-from memory.common.scopes import SCOPE_AGENTS, SCOPE_AGENTS_WORK, SCOPE_WRITE, has_scope
+from memory.common.scopes import (
+    SCOPE_ADMIN,
+    SCOPE_AGENTS,
+    SCOPE_AGENTS_WORK,
+    SCOPE_WRITE,
+    has_scope,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -209,12 +215,23 @@ def subscription_summaries(db: DBSession, definition_ids: list[int]) -> dict[int
     return {d: found.get(d, empty) for d in definition_ids}
 
 
+def readable_runs() -> list[ColumnElement[bool]]:
+    """Conditions on the runs the caller may read. A narrowed credential sees only
+    runs that acted with no more than it holds. Queue and raw deliveries record no
+    scopes but carry what their subscription could read, so it sees none of those."""
+    _, scopes = caller_token()
+    if SCOPE_ADMIN in scopes or not narrowed_credential():
+        return []
+    return [AgentRun.scopes.contained_by(scopes), func.jsonb_array_length(AgentRun.scopes) > 0]
+
+
 def readable_run(
     db: DBSession, run_id: str, user_id: int, is_admin: bool, lock: bool = False
 ) -> AgentRun:
-    """A run the caller may see: theirs (any, for admins), or, when the caller is a
-    run, only one of its children."""
-    run = db.get(AgentRun, run_id, with_for_update=lock)
+    """A run the caller may see: theirs (any, for admins) within its scopes, or, when
+    the caller is a run, only one of its children."""
+    query = db.query(AgentRun).filter(AgentRun.id == run_id, *readable_runs())
+    run = (query.with_for_update() if lock else query).one_or_none()
     parent = calling_run(get_access_token())
     if (
         run is None
@@ -242,6 +259,36 @@ def shown_run(run: AgentRun, include_spec: bool = False) -> dict:
     if may_see_what_run_read(run):
         return data
     return data | dict.fromkeys(RUN_READ_FIELDS) | {"withheld": [*RUN_READ_FIELDS, "steps"]}
+
+
+def standing_work(db: DBSession, definition_id: int, user_id: int) -> bool:
+    """Whether a subscription, cron or pending timer runs the definition."""
+    subscribed = db.query(Subscription).filter(
+        Subscription.definition_id == definition_id, Subscription.user_id == user_id
+    )
+    timers = db.query(Event).filter(
+        Event.kind == TIMER,
+        Event.owner_id == user_id,
+        Event.routed_at.is_(None),
+        Event.handler.contains({"agent": definition_id}),
+    )
+    return bool(db.query(subscribed.exists()).scalar() or db.query(timers.exists()).scalar())
+
+
+def check_standing_edit(definition_id: int, user_id: int) -> None:
+    """Subscriptions, crons and timers run a definition later with the scopes they
+    were set up with, which can't carry an OAuth client's cap: a client capped below
+    its user can't change a definition they run."""
+    token, _ = caller_token()
+    with make_session() as db:
+        principal = lookup_principal(token, db, record_use=False)
+        if principal is None or not client_capped(principal):
+            return
+        if standing_work(db, definition_id, user_id):
+            raise PermissionError(
+                "This MCP client's access is limited, so it can't change an agent that "
+                "subscriptions or timers run. Widen the client's scopes on the MCP clients page."
+            )
 
 
 def unknown_field_hint(error: ValidationError) -> str:
@@ -421,6 +468,8 @@ async def upsert(
     """
     user_id, _ = caller()
     token, _ = caller_token()
+    if definition_id is not None:
+        check_standing_edit(definition_id, user_id)
     name = name.strip()
     if not name:
         raise ValueError("name is required")
@@ -506,11 +555,12 @@ async def list_all() -> dict:
             .all()
         )
         summaries = subscription_summaries(db, [d.id for d in definitions])
+        visible = readable_runs()
         result = []
         for d in definitions:
             last = (
                 db.query(AgentRun)
-                .filter(AgentRun.definition_id == d.id)
+                .filter(AgentRun.definition_id == d.id, *visible)
                 .order_by(AgentRun.created_at.desc())
                 .first()
             )
@@ -797,7 +847,7 @@ async def list_runs(
     user_id, _ = caller()
     by_run = in_run()
     with make_session() as db:
-        query = db.query(AgentRun).filter(AgentRun.user_id == user_id)
+        query = db.query(AgentRun).filter(AgentRun.user_id == user_id, *readable_runs())
         if unseen:
             query = query.filter(
                 AgentRun.seen_at.is_(None),

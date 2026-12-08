@@ -1,6 +1,8 @@
 """An OAuth client's tokens carry at most the scopes granted to the client, end to end over HTTP."""
 
-from datetime import datetime, timedelta
+import json
+from datetime import datetime, timedelta, timezone
+from decimal import Decimal
 from unittest.mock import patch
 
 import pytest
@@ -21,12 +23,17 @@ from memory.api.MCP.oauth_provider import SimpleOAuthProvider, make_token_from_d
 from memory.common import settings
 from memory.common.access_control import has_admin_scope
 from memory.common.db.models import (
+    AgentDefinition,
+    AgentRun,
+    Event,
     HumanUser,
     InstanceSetting,
     OAuthClientInformation,
     OAuthRefreshToken,
     OAuthState,
+    Subscription,
 )
+from memory.common.db.models.events import TIMER
 from tests.memory.api.MCP.test_mcp_gate import call, result, rpc
 
 
@@ -276,3 +283,142 @@ def test_the_middleware_takes_the_client_from_the_session_it_authenticated(db_se
 
     assert authenticate_into_state(request)
     assert request.state.authenticated_client_id == "connector"
+
+
+def make_run(db, user, scopes: list[str], definition: AgentDefinition | None = None) -> AgentRun:
+    run = AgentRun(
+        user_id=user.id,
+        definition_id=definition and definition.id,
+        spec={"system_prompt": "x"},
+        input="q",
+        max_cost_usd=Decimal("1"),
+        trigger_kind="manual",
+        scopes=scopes,
+        # Ended, so cancelling has nothing to stop.
+        status="done",
+    )
+    db.add(run)
+    db.commit()
+    return run
+
+
+# A run started by the user's own login, a queue delivery (which records no scopes),
+# and one started by a credential holding only what the client holds.
+RUN_SCOPES = {"wide": ["*", "read", "write"], "queued": [], "narrow": ["agents", "read"]}
+
+
+@pytest.mark.parametrize("issue", [code_issued, refresh_issued])
+@pytest.mark.parametrize(
+    "granted, listed",
+    [(["read", "agents"], {"narrow"}), (["*"], {"wide", "queued", "narrow"})],
+)
+def test_a_capped_client_lists_only_runs_within_its_scopes(db_session, mcp_client, issue, granted, listed):
+    user = make_user(db_session, ["*"])
+    make_client(db_session, granted)
+    runs = {name: make_run(db_session, user, scopes).id for name, scopes in RUN_SCOPES.items()}
+    token = issue(db_session, user)
+
+    text, _ = call(mcp_client, token, "agent_list_runs", {})
+
+    assert {r["id"] for r in json.loads(text)["runs"]} == {runs[name] for name in listed}
+
+
+@pytest.mark.parametrize("issue", [code_issued, refresh_issued])
+@pytest.mark.parametrize("tool", ["agent_wait", "agent_star", "agent_cancel"])
+@pytest.mark.parametrize("name, readable", [("wide", False), ("queued", False), ("narrow", True)])
+def test_a_capped_client_reads_only_runs_within_its_scopes(
+    db_session, mcp_client, issue, tool, name, readable
+):
+    user = make_user(db_session, ["*"])
+    make_client(db_session, ["read", "agents"])
+    run = make_run(db_session, user, RUN_SCOPES[name])
+    token = issue(db_session, user)
+    arguments = {"run_id": run.id} | ({"starred": True} if tool == "agent_star" else {})
+
+    text, is_error = call(mcp_client, token, tool, arguments)
+
+    assert is_error == (not readable)
+    assert (f"unknown run {run.id}" in text) == (not readable)
+
+
+@pytest.mark.parametrize("issue", [code_issued, refresh_issued])
+def test_a_capped_client_does_not_see_a_wider_run_as_an_agents_last(db_session, mcp_client, issue):
+    user = make_user(db_session, ["*"])
+    make_client(db_session, ["read", "agents"])
+    definition = make_definition(db_session, user)
+    make_run(db_session, user, RUN_SCOPES["wide"], definition)
+    token = issue(db_session, user)
+
+    text, _ = call(mcp_client, token, "agent_list_all", {})
+
+    assert [d["last_run"] for d in json.loads(text)["definitions"]] == [None]
+
+
+def make_definition(db, user) -> AgentDefinition:
+    definition = AgentDefinition(user_id=user.id, name="standing", description="", spec={"system_prompt": "x"})
+    db.add(definition)
+    db.commit()
+    return definition
+
+
+def subscribed(db, user, definition: AgentDefinition, kind: str) -> None:
+    config = {"cron": "0 9 * * *", "input": "go"} if kind == "cron" else {"filter": {}}
+    db.add(
+        Subscription(
+            user_id=user.id,
+            name=kind,
+            kind=kind,
+            handler={"agent": definition.id},
+            config=config,
+            definition_id=definition.id,
+        )
+    )
+    db.commit()
+
+
+def timed(db, user, definition: AgentDefinition, kind: str) -> None:
+    db.add(
+        Event(
+            kind=TIMER,
+            owner_id=user.id,
+            fire_at=datetime.now(timezone.utc) + timedelta(days=1),
+            handler={"agent": definition.id},
+            data={"input": "go"},
+        )
+    )
+    db.commit()
+
+
+def unwired(db, user, definition: AgentDefinition, kind: str) -> None:
+    pass
+
+
+@pytest.mark.parametrize("issue", [code_issued, refresh_issued])
+@pytest.mark.parametrize(
+    "wire, kind, granted, refused",
+    [
+        (subscribed, "ingest", ["read", "agents"], True),
+        (subscribed, "cron", ["read", "agents"], True),
+        (timed, "timer", ["read", "agents"], True),
+        (unwired, "none", ["read", "agents"], False),
+        (subscribed, "ingest", ["*"], False),
+    ],
+)
+def test_a_capped_client_cannot_change_an_agent_that_runs_unattended(
+    db_session, mcp_client, issue, wire, kind, granted, refused
+):
+    # Subscriptions, crons and timers run the definition later with the scopes they were set up with.
+    user = make_user(db_session, ["*"])
+    make_client(db_session, granted)
+    definition = make_definition(db_session, user)
+    wire(db_session, user, definition, kind)
+    token = issue(db_session, user)
+
+    text, _ = call(
+        mcp_client,
+        token,
+        "agent_upsert",
+        {"name": "standing", "definition_id": definition.id, "spec": {"system_prompt": "changed"}},
+    )
+
+    assert ("access is limited" in text) == refused
