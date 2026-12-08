@@ -10,12 +10,11 @@ from pydantic import BaseModel, Field
 from sqlalchemy import func
 from sqlalchemy.orm import Session as DBSession
 
-from memory.api.auth import assert_can_place, request_api_key, require_rest_access, require_scope
+from memory.api.auth import assert_can_place, request_scopes, require_rest_access, require_scope
 from memory.api.request_body import Staged, stage_upload
 from memory.common.access_control import (
     apply_access_filter_to_query,
     build_access_filter,
-    credential_scopes,
     get_user_project_roles,
     has_admin_scope,
     user_can_access,
@@ -235,7 +234,7 @@ async def upload_book(
             "title": title,
             "author": author,
             "creator_id": user.id,
-            "creator_scopes": credential_scopes(user, request_api_key(request, db)),
+            "creator_scopes": request_scopes(request, db, user),
         },
         f"Book '{file.filename}' uploaded and queued for processing",
     )
@@ -266,7 +265,7 @@ async def upload_photo(
         {
             "tags": comma_list(tags),
             "creator_id": user.id,
-            "creator_scopes": credential_scopes(user, request_api_key(request, db)),
+            "creator_scopes": request_scopes(request, db, user),
         },
         f"Photo '{file.filename}' uploaded and queued for processing",
     )

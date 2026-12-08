@@ -2246,6 +2246,7 @@ async def test_admin_oauth_client_granted_read_write_is_still_admin(db_session, 
             response_types=["code"],
             scope="read write",
             client_name="c",
+            granted_scopes=["*"],
         )
     )
     state = OAuthState(

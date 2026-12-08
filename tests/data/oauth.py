@@ -26,6 +26,7 @@ def register_client(db_session, redirect_uri: str, name: str = "Some Client") ->
             response_types=["code"],
             scope="read write",
             client_name=name,
+            granted_scopes=["*"],
         )
     )
     db_session.flush()

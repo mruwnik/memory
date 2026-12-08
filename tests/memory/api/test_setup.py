@@ -156,6 +156,7 @@ def oauth_client(db_session, client_id: str, name: str, redirect_uri: str) -> OA
         response_types=["code"],
         scope="read write",
         client_name=name,
+        granted_scopes=["*"],
     )
     db_session.add(client)
     return client

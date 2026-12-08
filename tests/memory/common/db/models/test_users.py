@@ -415,7 +415,7 @@ def make_refresh_token(db_session, user):
     db_session.add(OAuthClientInformation(
         client_id="hash-client", client_id_issued_at=0, redirect_uris=[],
         token_endpoint_auth_method="none", grant_types=[], response_types=[],
-        scope="read", client_name="Hash Client",
+        scope="read", client_name="Hash Client", granted_scopes=["*"],
     ))
     return OAuthRefreshToken(
         client_id="hash-client", user_id=user.id, scopes=["read"],

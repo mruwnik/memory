@@ -11,7 +11,7 @@ from pydantic import BaseModel
 from sqlalchemy import func, update
 from sqlalchemy.orm import Session
 
-from memory.api.auth import get_interactive_user, get_current_user, require_scope, request_api_key, system_scopes, TokenLookup
+from memory.api.auth import get_interactive_user, get_current_user, require_scope, request_scopes
 from memory.api.field_errors import field_error
 from memory.common import instance_settings, settings
 from memory.common.access_control import (
@@ -203,8 +203,7 @@ def checked_origin(body: GitSetupIn, vault: VaultGit) -> str | None:
 def get_notes_source(
     request: Request, user: User = Depends(get_current_user), db: Session = Depends(get_session)
 ) -> NotesSource:
-    scopes = system_scopes(TokenLookup(user=user, api_key_record=request_api_key(request, db)))
-    return notes_source(db, UserProxy.from_user(user, scopes=scopes))
+    return notes_source(db, UserProxy.from_user(user, scopes=request_scopes(request, db, user)))
 
 
 @router.put("/git", dependencies=[Depends(get_interactive_user)])

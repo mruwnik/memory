@@ -10,12 +10,11 @@ from sqlalchemy.orm import Session, undefer
 from memory.agents.activity import run_outcome
 from memory.agents.raw_events import container_of, container_reader
 from memory.agents.subscriptions import accessible_ids
-from memory.api.auth import request_api_key, require_rest_access
-from memory.common.access_control import UserProxy, credential_scopes, has_admin_scope
+from memory.api.auth import request_api_key, request_scopes, require_rest_access
+from memory.common.access_control import UserProxy, has_admin_scope
 from memory.common.db.connection import get_session
 from memory.common.db.models import (
     AgentRun,
-    APIKey,
     Delivery,
     DiscordChannel,
     Event,
@@ -95,9 +94,9 @@ class RawEventView(BaseModel):
     payload_withheld: bool = False
 
 
-def credential_viewer(user: User, key: APIKey | None) -> UserProxy:
-    """The caller as its credential sees: an admin's read-only key is no admin."""
-    return UserProxy.from_user(user, scopes=credential_scopes(user, key))
+def credential_viewer(request: Request, db: Session, user: User) -> UserProxy:
+    """The caller as its credential sees: an admin's read-only key or client is no admin."""
+    return UserProxy.from_user(user, scopes=request_scopes(request, db, user))
 
 
 @router.get("")
@@ -106,7 +105,7 @@ def webhook_accounts(
 ) -> list[WebhookAccount]:
     """The source accounts whose webhook logs the caller may read (an admin: all),
     each with its latest delivery."""
-    viewer = credential_viewer(user, request_api_key(request, db))
+    viewer = credential_viewer(request, db, user)
     accounts: list[tuple[str, int, str, int | None, bool]] = []
     for source, (model, owner) in ACCOUNTS.items():
         latest = (
@@ -272,7 +271,7 @@ def webhook_log(
         .limit(limit)
     )
     key = request_api_key(request, db)
-    viewer = credential_viewer(user, key)
+    viewer = credential_viewer(request, db, user)
     if not has_admin_scope(viewer):
         query = query.where(Event.owner_id == user.id)
     if before is not None:

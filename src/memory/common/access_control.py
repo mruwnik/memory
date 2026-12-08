@@ -35,7 +35,7 @@ if TYPE_CHECKING:
     from sqlalchemy.orm.scoping import scoped_session
 
     from memory.common.db.models.source_item import SourceItem
-    from memory.common.db.models.users import APIKey, User
+    from memory.common.db.models.users import APIKey, OAuthClientInformation, User
 
 
 # Protocols for duck-typed access control checks
@@ -224,17 +224,22 @@ def narrow_scopes(granted: list[str], requested: list[str]) -> list[str]:
     return [scope for scope in requested if scope in granted]
 
 
-def credential_scopes(user: User, api_key: APIKey | None) -> list[str]:
+def credential_scopes(
+    user: User, api_key: APIKey | None, client: OAuthClientInformation | None = None
+) -> list[str]:
     """The system scopes a credential carries. A login session has its user's
     scopes plus read/write. An API key has its own scopes capped by that, or
     exactly that when it has none of its own; an explicit empty list is
-    read-only rather than a fallback to the user's."""
-    session_scopes = sorted(set(user.scopes or []) | {SCOPE_READ, SCOPE_WRITE})
-    if api_key is None or api_key.scopes is None:
-        return session_scopes
-    if api_key.scopes == []:
-        return [SCOPE_READ]
-    return narrow_scopes(session_scopes, list(api_key.scopes))
+    read-only rather than a fallback to the user's. A session issued to an
+    OAuth client is further capped to the scopes granted to that client."""
+    scopes = sorted(set(user.scopes or []) | {SCOPE_READ, SCOPE_WRITE})
+    if api_key is not None and api_key.scopes == []:
+        scopes = [SCOPE_READ]
+    elif api_key is not None and api_key.scopes is not None:
+        scopes = narrow_scopes(scopes, list(api_key.scopes))
+    if client is None or SCOPE_ADMIN in client.granted_scopes:
+        return scopes
+    return narrow_scopes(scopes, list(client.granted_scopes))
 
 
 def get_user_project_roles(db: "Session | scoped_session[Session]", user: UserLike) -> dict[int, str]:

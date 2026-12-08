@@ -22,15 +22,18 @@ from mcp.server.auth.provider import (
 from mcp.server.auth.settings import ClientRegistrationOptions
 from mcp.shared.auth import OAuthClientInformationFull, OAuthToken
 
-from memory.common import settings
+from memory.common import instance_settings, settings
+from memory.common.instance_settings import MCP_CLIENT_DEFAULT_SCOPES
 from sqlalchemy import update
 from sqlalchemy.orm import Session
 
 from memory.common.db.connection import make_session
+from memory.common.access_control import credential_scopes, narrow_scopes
 from memory.common.db.models.users import (
     OAuthClientInformation,
     OAuthRefreshToken,
     OAuthState,
+    User,
     UserSession,
 )
 from memory.common.db.models.users import (
@@ -43,6 +46,7 @@ from memory.api.auth import (
     has_userinfo,
     is_expired,
     is_misplaced_on_web_ui_origin,
+    is_web_ui_callback,
     lookup_principal,
     redirect_allowed,
     redirect_refused,
@@ -54,6 +58,7 @@ from memory.common.scopes import (
     SCOPE_CLAUDE_AI,
     SCOPE_READ,
     SCOPE_WRITE,
+    known_scopes,
 )
 
 logger = logging.getLogger(__name__)
@@ -150,24 +155,6 @@ def create_expiration(lifetime_seconds: int) -> datetime:
     return (datetime.now(timezone.utc) + timedelta(seconds=lifetime_seconds)).replace(
         tzinfo=None
     )
-
-
-def resolve_session_scopes(user_session: UserSession) -> tuple[str, list[str]]:
-    """Return ``(client_id, scopes)`` for a UserSession.
-
-    When the session has no associated OAuthState (frontend logins, scheduled-
-    task helper sessions, etc.), fall back to ``"frontend"`` as the client_id
-    and the user's own scopes.  This is the *intentional* fallback for
-    password-login sessions; if a future code path creates a UserSession with
-    ``oauth_state_id=None`` that should NOT receive the user's full scopes,
-    the right fix is to add an explicit per-session scope column rather than
-    rely on this implicit grant.
-    """
-    oauth_state = user_session.oauth_state
-    if oauth_state is not None:
-        return cast(str, oauth_state.client_id), list(cast(list[str], oauth_state.scopes) or [])
-    user_scopes = user_session.user.scopes if user_session.user else []
-    return "frontend", list(user_scopes or [])
 
 
 def create_refresh_token_record(
@@ -275,7 +262,11 @@ def make_token_from_data(
     client_id: str,
     scopes: list[str],
 ) -> OAuthToken:
-    """Create OAuth token from extracted data (after auth code deletion)."""
+    """Create OAuth token from extracted data (after auth code deletion).
+
+    The refresh token keeps the OAuth scopes the client asked for; the response
+    reports them capped by what the user and client hold now, which is what every
+    request is checked against."""
     new_session = UserSession(
         user_id=user_id,
         oauth_state_id=oauth_state_id,
@@ -294,7 +285,10 @@ def make_token_from_data(
     db.add(refresh_token)
     db.commit()
 
-    return create_oauth_token(new_session.token, scopes, refresh_token.token)
+    user = db.get_one(User, user_id)
+    client = db.get(OAuthClientInformation, client_id)
+    issued = narrow_scopes(credential_scopes(user, None, client), scopes)
+    return create_oauth_token(new_session.token, issued, refresh_token.token)
 
 
 def make_token(
@@ -312,6 +306,16 @@ def make_token(
         client_id=cast(str, auth_state.client_id),
         scopes=scopes,
     )
+
+
+def registration_scopes(client: OAuthClientInformation) -> list[str]:
+    """The scopes a newly registered client is granted. The web UI is itself a
+    client, whose codes reach only this server's own pages, and it must keep its
+    user's full access or nobody could sign in to widen anything."""
+    uris = client.redirect_uris or []
+    if uris and all(is_web_ui_callback(str(uri)) for uri in uris):
+        return [SCOPE_ADMIN]
+    return sorted(known_scopes(list(instance_settings.value(MCP_CLIENT_DEFAULT_SCOPES))))
 
 
 class SimpleOAuthProvider(OAuthProvider):
@@ -351,23 +355,17 @@ class SimpleOAuthProvider(OAuthProvider):
            what the admin configured.
 
         The token returned here is consumed by the visibility middleware, so
-        it carries the credential's system scopes (``credential_scopes``: a
-        login session's are its user's plus ``read``/``write``, an API key's
-        are its own capped by its user's), plus ``MCP_GATE_SCOPE`` when they
-        include one of ``MCP_ENTRY_SCOPES``, which is what FastMCP's gate
-        checks. Not ``OAuthState.scopes``: those are only what the MCP client
-        requested at registration, so account-level admin would never reach
-        the visibility checker.
+        it carries the credential's system scopes (``system_scopes``: a login
+        session's are its user's plus ``read``/``write``, an API key's are its
+        own capped by its user's, and a session issued to an OAuth client is
+        capped again by the client's ``granted_scopes``), plus
+        ``MCP_GATE_SCOPE`` when they include one of ``MCP_ENTRY_SCOPES``,
+        which is what FastMCP's gate checks. Sourcing them from
+        ``OAuthState.scopes`` instead would drop an admin's privileges, since
+        clients request only ``read write``.
 
-        ``load_access_token`` separately uses the OAuth scopes (via
-        ``resolve_session_scopes``), for the SDK's own token endpoints.
-
-        Implementation note: the lookup, expiry check, and last-used bump
-        are shared with ``load_access_token`` via
-        :func:`lookup_principal`. Each method only contains its own
-        scope-projection / return-type logic. This is the structural fix
-        for the PR-#76 / audit-2bb3e9c6 class of drift bug — neither
-        method can quietly diverge from the other on lookup semantics.
+        Lookup, expiry and last-used bump are shared with
+        ``load_access_token`` via :func:`lookup_principal`.
         """
         with make_session() as session:
             principal = lookup_principal(token, session)
@@ -376,11 +374,7 @@ class SimpleOAuthProvider(OAuthProvider):
 
             scopes = with_gate_scope(system_scopes(principal))
             if principal.user_session is not None:
-                client_id = (
-                    cast(str, principal.user_session.oauth_state.client_id)
-                    if principal.user_session.oauth_state is not None
-                    else "frontend"
-                )
+                client_id = principal.client.client_id if principal.client else "frontend"
                 # Tokens themselves stay out of the log; correlate via the
                 # SHA-prefix id so a leaked log can't be replayed.
                 logger.info(
@@ -496,6 +490,7 @@ class SimpleOAuthProvider(OAuthProvider):
                 setattr(client, key, value)
             # client_name is optional in RFC 7591, but the column is required.
             client.client_name = client_info.client_name or ""
+            client.granted_scopes = registration_scopes(client)
             session.add(client)
             session.commit()
 
@@ -793,10 +788,8 @@ class SimpleOAuthProvider(OAuthProvider):
     def load_access_token(self, token: str) -> Optional[FastMCPAccessToken]:
         """Load and validate an access token (or bot API key).
 
-        Companion to :meth:`verify_token`; both share lookup + expiry +
-        last-used bump via :func:`lookup_principal`. This
-        method differs only in projecting OAuth-grant scopes (via
-        :func:`resolve_session_scopes`) instead of system scopes.
+        Companion to :meth:`verify_token`, with the same system scopes but
+        without the gate scope, and with the token's expiry.
         """
         with make_session() as session:
             principal = lookup_principal(token, session)
@@ -804,16 +797,10 @@ class SimpleOAuthProvider(OAuthProvider):
                 return None
 
             if principal.user_session is not None:
-                # OAuth-grant scopes path — what FastMCP checks at the
-                # OAuth gate, NOT the system scopes that gate tool
-                # visibility (those live on verify_token's path).
-                client_id, scopes = resolve_session_scopes(
-                    principal.user_session
-                )
                 return FastMCPAccessToken(
                     token=token,
-                    client_id=client_id,
-                    scopes=scopes,
+                    client_id=principal.client.client_id if principal.client else "frontend",
+                    scopes=system_scopes(principal),
                     expires_at=session_expires_at_unix(
                         principal.user_session
                     ),

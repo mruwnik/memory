@@ -769,6 +769,9 @@ def parse_csv_set(key: str, default: frozenset[str] = frozenset()) -> frozenset[
     return frozenset(s.strip().lower() for s in value.split(",") if s.strip())
 
 
+# Scopes a newly registered MCP client is granted (instance_settings.MCP_CLIENT_DEFAULT_SCOPES).
+MCP_CLIENT_DEFAULT_SCOPES: frozenset[str] = parse_csv_set("MCP_CLIENT_DEFAULT_SCOPES")
+
 # Set by the compose api service, whose restart policy brings the api back after
 # POST /api/settings/restart makes it exit. A host-run api has nothing to restart it.
 API_SELF_RESTART = boolean_env("API_SELF_RESTART", False)

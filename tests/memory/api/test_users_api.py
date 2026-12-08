@@ -975,7 +975,7 @@ def test_delete_user_with_oauth_refresh_tokens(client, db_session, regular_user)
         client_id="delete-user-client", client_id_issued_at=datetime.now().timestamp(),
         redirect_uris=["https://example.com/callback"], token_endpoint_auth_method="none",
         grant_types=["authorization_code", "refresh_token"], response_types=["code"],
-        scope="read", client_name="Deletion test",
+        scope="read", client_name="Deletion test", granted_scopes=["*"],
     )
     session = UserSession(user_id=user_id, expires_at=datetime.now() + timedelta(hours=1))
     db_session.add_all([oauth_client, session])

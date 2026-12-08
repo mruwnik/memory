@@ -439,6 +439,9 @@ class OAuthClientInformation(Base):
     tos_uri: Mapped[str | None] = mapped_column(String, nullable=True)
     policy_uri: Mapped[str | None] = mapped_column(String, nullable=True)
     jwks_uri: Mapped[str | None] = mapped_column(String, nullable=True)
+    # System scopes (memory.common.scopes) the client's tokens are capped to, on top of
+    # their user's. Distinct from ``scope``, the OAuth scopes the client registered with.
+    granted_scopes: Mapped[list[str]] = mapped_column(ARRAY(String), nullable=False)
 
     sessions: Mapped[list[OAuthState]] = relationship(
         "OAuthState", back_populates="client", cascade="all, delete-orphan"

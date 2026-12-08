@@ -216,6 +216,14 @@ def get_user_session(request: Request, db: DBSession) -> UserSession | None:
 
 def live_session(db: DBSession, token: str) -> UserSession | None:
     """The session a token names, if it and the credential behind it still hold."""
+    found = live_session_and_client(db, token)
+    return found and found[0]
+
+
+def live_session_and_client(
+    db: DBSession, token: str
+) -> tuple[UserSession, OAuthClientInformation | None] | None:
+    """``live_session``, with the OAuth client the session was issued to."""
     session = db.get(
         UserSession,
         hash_token(token),
@@ -229,7 +237,7 @@ def live_session(db: DBSession, token: str) -> UserSession | None:
     client = session_oauth_client(db, session)
     if client is not None and client_redirects_refused(client):
         return None
-    return session
+    return session, client
 
 
 def session_key_is_valid(session: UserSession) -> bool:
@@ -295,6 +303,8 @@ class TokenLookup:
     user: User
     user_session: UserSession | None = None
     api_key_record: APIKey | None = None
+    # The OAuth client a session was issued to, whose grant caps its scopes.
+    client: OAuthClientInformation | None = None
 
 
 def lookup_principal(
@@ -330,11 +340,13 @@ def lookup_principal(
       cascade-delete race from turning into a 500 — and lets downstream
       ``principal.user.id`` be a non-Optional access without comment.)
     """
-    if user_session := live_session(session, token):
+    if found := live_session_and_client(session, token):
+        user_session, client = found
         return TokenLookup(
             user=user_session.user,
             user_session=user_session,
             api_key_record=user_session.api_key,
+            client=client,
         )
 
     api_key_record = lookup_api_key(token, session)
@@ -355,14 +367,31 @@ def lookup_principal(
 
 def token_api_key(token: str, db: DBSession) -> APIKey | None:
     """The API key a bearer token acts through: the key itself, or the key a
-    minted session is bound to. None for a login session or invalid token."""
+    minted session is bound to. None for a login session or invalid token.
+
+    Work a caller leaves behind (subscriptions, timers, claimed runs) acts later
+    with this key's scopes, or its user's when there is none. That can't carry an
+    OAuth client's cap, so a client capped below its user is refused here."""
     principal = lookup_principal(token, db, record_use=False)
-    return principal.api_key_record if principal else None
+    if principal is None:
+        return None
+    if client_capped(principal):
+        raise PermissionError(
+            "This MCP client's access is limited, so it can't do this. "
+            "Widen the client's scopes on the MCP clients page, or use an API key."
+        )
+    return principal.api_key_record
 
 
 def system_scopes(principal: TokenLookup) -> list[str]:
     """The system scopes that gate a principal's MCP tools; see ``verify_token``."""
-    return credential_scopes(principal.user, principal.api_key_record)
+    return credential_scopes(principal.user, principal.api_key_record, principal.client)
+
+
+def client_capped(principal: TokenLookup) -> bool:
+    """Whether the principal's OAuth client holds fewer scopes than the credential would without it."""
+    uncapped = credential_scopes(principal.user, principal.api_key_record)
+    return set(system_scopes(principal)) != set(uncapped)
 
 
 def authenticate_request(
@@ -418,12 +447,14 @@ class CredentialUser:
         return getattr(self.account, name)
 
 
-def credential_user(user: User, key: APIKey | None) -> User:
-    if key is None:
+def credential_user(
+    user: User, key: APIKey | None, client: OAuthClientInformation | None = None
+) -> User:
+    if key is None and client is None:
         return user
     # Endpoint annotations describe the account interface; this view forwards
     # its fields while keeping authorization scopes separate from the ORM row.
-    return cast(User, CredentialUser(user, credential_scopes(user, key)))
+    return cast(User, CredentialUser(user, credential_scopes(user, key, client)))
 
 
 def get_current_user(request: Request, db: DBSession = Depends(get_session)) -> User:
@@ -436,7 +467,7 @@ def get_current_user(request: Request, db: DBSession = Depends(get_session)) -> 
     if hasattr(request.state, "authenticated_user_id"):
         user = db.get(User, request.state.authenticated_user_id)
         if user:
-            return credential_user(user, request_api_key(request, db))
+            return credential_user(user, request_api_key(request, db), request_client(request, db))
         # User was deleted after middleware authenticated - fall through to re-auth
         # which will also fail, returning appropriate 401
 
@@ -447,7 +478,7 @@ def get_current_user(request: Request, db: DBSession = Depends(get_session)) -> 
     if not user:
         raise HTTPException(status_code=401, detail="Invalid or expired session")
 
-    return credential_user(user, key)
+    return credential_user(user, key, request_client(request, db))
 
 
 DEFAULT_PORTS = {"http": 80, "https": 443}
@@ -628,7 +659,7 @@ def require_rest_access(
 ) -> User:
     """General REST reads require read; mutations require write."""
     scope = "read" if request.method in {"GET", "HEAD", "OPTIONS"} else "write"
-    if not has_scope(credential_scopes(user, request_api_key(request, db)), scope):
+    if not has_scope(request_scopes(request, db, user), scope):
         raise HTTPException(status_code=403, detail="Insufficient permissions")
     return user
 
@@ -650,6 +681,33 @@ def request_api_key(request: Request, db: DBSession) -> APIKey | None:
     return session.api_key if session else None
 
 
+def request_client(request: Request, db: DBSession) -> OAuthClientInformation | None:
+    """The OAuth client the session that authenticated ``request`` was issued to;
+    None for an API key or a session issued to no client."""
+    if hasattr(request.state, "authenticated_user_id"):
+        client_id = getattr(request.state, "authenticated_client_id", None)
+        if client_id is None:
+            return None
+        client = db.get(OAuthClientInformation, client_id)
+        # Deleted since the middleware ran: its tokens are revoked.
+        if client is None:
+            raise HTTPException(status_code=401, detail="Invalid or expired session")
+        return client
+    return token_client(db, get_token(request))
+
+
+def token_client(db: DBSession, token: str | None) -> OAuthClientInformation | None:
+    if not token or any(token.startswith(prefix) for prefix in API_KEY_PREFIXES):
+        return None
+    found = live_session_and_client(db, token)
+    return found and found[1]
+
+
+def request_scopes(request: Request, db: DBSession, user: User) -> list[str]:
+    """The system scopes of the credential that authenticated ``request``."""
+    return credential_scopes(user, request_api_key(request, db), request_client(request, db))
+
+
 def require_scope(scope: str):
     """Dependency that checks if user has required scope.
 
@@ -666,8 +724,7 @@ def require_scope(scope: str):
     ) -> User:
         # An API key's own scopes apply, so a narrow key can't borrow its
         # owner's wider grant.
-        principal = TokenLookup(user=user, api_key_record=request_api_key(request, db))
-        if has_scope(system_scopes(principal), scope):
+        if has_scope(request_scopes(request, db, user), scope):
             return user
         raise HTTPException(status_code=403, detail="Insufficient permissions")
 
@@ -1016,7 +1073,9 @@ def authenticate_into_state(request: Request) -> bool:
         user, api_key = authenticate_request(request, session)
         if not user:
             return False
+        client = token_client(session, get_token(request))
         request.state.authenticated_user_id = user.id
+        request.state.authenticated_client_id = client and client.client_id
         # Both None for session tokens
         request.state.authenticated_key_type = api_key and api_key.key_type
         request.state.authenticated_api_key_id = api_key and api_key.id

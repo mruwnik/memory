@@ -26,7 +26,6 @@ from memory.api.users import revoke_user_credentials
 from memory.common.access_control import credential_scopes
 from memory.api.MCP.oauth_provider import (
     SimpleOAuthProvider,
-    resolve_session_scopes,
     make_token,
     make_token_from_data,
     now_naive_utc,
@@ -73,6 +72,7 @@ def create_oauth_client(db_session, client_id="test-client"):
         response_types=["code"],
         scope="read write",
         client_name="Test Client",
+        granted_scopes=["*"],
     )
     db_session.add(client)
     db_session.commit()
@@ -777,100 +777,31 @@ async def test_verify_token_api_key_is_reusable_and_records_use(db_session):
     assert stored.last_used_at is not None
 
 
-# --- resolve_session_scopes tests ---
-
-
-def testresolve_session_scopes_uses_oauth_state_when_present(db_session):
-    """When the session has an OAuthState, return its client_id and scopes."""
-    user = create_test_user(db_session, scopes=["organizer", "github"])
-
-    oauth_state = OAuthState(
-        client_id="my-mcp-client",
-        user_id=user.id,
-        scopes=["read"],
-        redirect_uri="http://localhost/callback",
-        code_challenge="abc",
-        code_challenge_method="S256",
-        state="state-token",
-    )
-    db_session.add(oauth_state)
-    db_session.commit()
-
-    session = UserSession(
-        user_id=user.id,
-        oauth_state_id=oauth_state.id,
-        expires_at=datetime.now() + timedelta(hours=1),
-    )
-    db_session.add(session)
-    db_session.commit()
-
-    client_id, scopes = resolve_session_scopes(session)
-
-    assert client_id == "my-mcp-client"
-    assert scopes == ["read"]
-    # OAuth-issued tokens must NOT silently get the user's full scopes.
-    assert "organizer" not in scopes
-    assert "github" not in scopes
-
-
-def testresolve_session_scopes_falls_back_to_user_scopes_for_frontend(db_session):
-    """Sessions without OAuthState fall back to client_id='frontend' + user scopes."""
-    user = create_test_user(db_session, scopes=["organizer", "github"])
-
-    session = UserSession(
-        user_id=user.id,
-        oauth_state_id=None,
-        expires_at=datetime.now() + timedelta(hours=1),
-    )
-    db_session.add(session)
-    db_session.commit()
-
-    client_id, scopes = resolve_session_scopes(session)
-
-    assert client_id == "frontend"
-    assert sorted(scopes) == ["github", "organizer"]
-
-
+@pytest.mark.parametrize("with_state", [True, False])
+@pytest.mark.parametrize(
+    "granted, expected",
+    [
+        (["read"], ["read"]),
+        (["*"], ["organizer", "people", "read", "write"]),
+        (["people", "github"], ["people"]),
+    ],
+)
 @pytest.mark.asyncio
-async def test_load_access_token_does_not_grant_user_scopes_to_oauth_session(db_session):
-    """Regression: load_access_token must NOT widen OAuth-issued tokens to user scopes.
-
-    A future change that creates UserSession rows with oauth_state_id=None and
-    expects them to be downscoped would break here — the right answer is an
-    explicit per-session scope column, not implicit user-scope grant.
-    """
+async def test_load_access_token_caps_a_client_session_to_the_client_grant(
+    db_session, with_state, granted, expected
+):
     user = create_test_user(db_session, scopes=["organizer", "people"])
-    create_oauth_client(db_session, client_id="downscoped-client")
-    oauth_state = OAuthState(
-        client_id="downscoped-client",
-        user_id=user.id,
-        scopes=["read"],
-        redirect_uri="http://localhost/callback",
-        redirect_uri_provided_explicitly=False,
-        code_challenge="abc",
-        state="state-token-2",
-        expires_at=datetime.utcnow() + timedelta(hours=1),
-    )
-    db_session.add(oauth_state)
+    create_oauth_client(db_session).granted_scopes = granted
     db_session.commit()
+    # A refreshed session has no OAuthState: its refresh token names the client.
+    issue = code_exchange_token if with_state else refresh_exchange_token
+    token = issue(db_session, user)
 
-    session = UserSession(
-        user_id=user.id,
-        oauth_state_id=oauth_state.id,
-        expires_at=datetime.now() + timedelta(hours=1),
-    )
-    db_session.add(session)
-    db_session.commit()
-    session_id = session.token
-
-    provider = SimpleOAuthProvider()
-    result = await provider.load_access_token(session_id)
+    result = await SimpleOAuthProvider().load_access_token(token)
 
     assert result is not None
-    assert result.client_id == "downscoped-client"
-    assert result.scopes == ["read"]
-    assert "organizer" not in result.scopes
-    assert "people" not in result.scopes
+    assert result.client_id == "test-client"
+    assert sorted(result.scopes) == expected
 
 
 # --- Connection pool / leak regression tests (issue #72) ---

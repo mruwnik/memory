@@ -28,6 +28,7 @@ def add_client(db_session, client_id: str, age_days: int) -> OAuthClientInformat
         response_types=["code"],
         scope="read write",
         client_name="",
+        granted_scopes=["*"],
     )
     db_session.add(client)
     db_session.flush()

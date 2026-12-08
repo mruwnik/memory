@@ -23,6 +23,7 @@ from memory.common import settings
 from memory.common.db.connection import make_session
 from memory.common.db.models import InstanceSetting
 from memory.common.encryption import decrypt_value, encrypt_value
+from memory.common.scopes import ALL_SCOPE_VALUES, SCOPE_READ
 
 logger = logging.getLogger(__name__)
 
@@ -161,6 +162,17 @@ SYNC_COMICS = register(
         default=False,
         description="Daily sync of the xkcd and SMBC comics",
         from_env=False,
+    )
+)
+
+MCP_CLIENT_DEFAULT_SCOPES = register(
+    Setting(
+        key="mcp_client_default_scopes",
+        kind="list",
+        applies="live",
+        default=frozenset({SCOPE_READ}),
+        description="Scopes a newly registered MCP client is granted, capped by its user's",
+        choices=ALL_SCOPE_VALUES,
     )
 )
 
