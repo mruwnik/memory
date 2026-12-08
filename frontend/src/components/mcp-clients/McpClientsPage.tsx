@@ -59,8 +59,8 @@ export const McpClientsPage = () => {
                 client.last_token_at ? `Last signed in or refreshed ${when(client.last_token_at)}` : 'Never signed in',
                 admin && (client.users.length ? `Used by ${client.users.map(u => u.email).join(', ')}` : 'No users'),
               ]}
-              actions={<>
-                {!client.web_ui && <Button size="sm" onClick={() => setEditing(client)}>Edit scopes</Button>}
+              actions={!client.web_ui && <>
+                <Button size="sm" onClick={() => setEditing(client)}>Edit scopes</Button>
                 <ConfirmButton
                   confirm={`Delete ${client.name || 'this client'}? Its tokens stop working at once; it can connect again and will get the default scopes.`}
                   onConfirm={() => run(async () => { await remove(client.client_id); await load() }, 'Client deleted.')}>

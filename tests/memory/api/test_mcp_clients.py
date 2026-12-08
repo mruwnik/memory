@@ -145,13 +145,18 @@ def test_only_an_admin_changes_a_client_shared_by_several_users(api, db_session,
     assert statuses == [403, 200]
 
 
-def test_the_web_ui_client_keeps_full_access(api, db_session, admin):
+@pytest.mark.parametrize("method", ["patch", "delete"])
+def test_the_web_ui_client_is_neither_narrowed_nor_deleted(api, db_session, admin, method):
     web = register_client(db_session, web_ui_redirect())
     authorization(db_session, web, web_ui_redirect(), admin.id)
 
-    response = api.patch(f"/api/mcp-clients/{web}", json={"scopes": ["read"]}, headers=headers(db_session, admin))
+    response = api.request(
+        method.upper(), f"/api/mcp-clients/{web}", json={"scopes": ["read"]}, headers=headers(db_session, admin)
+    )
 
     assert response.status_code == 400
+    db_session.expire_all()
+    assert db_session.get_one(OAuthClientInformation, web).granted_scopes == ["*"]
 
 
 def test_deleting_a_client_revokes_its_tokens(api, db_session, alice):

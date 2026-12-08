@@ -264,9 +264,9 @@ def make_token_from_data(
 ) -> OAuthToken:
     """Create OAuth token from extracted data (after auth code deletion).
 
-    The refresh token keeps the OAuth scopes the client asked for; the response
-    reports them capped by what the user and client hold now, which is what every
-    request is checked against."""
+    The refresh token keeps the OAuth scopes the client asked for; for a client
+    granted less than everything, the response reports them capped by what the
+    user and client hold now, which is what every request is checked against."""
     new_session = UserSession(
         user_id=user_id,
         oauth_state_id=oauth_state_id,
@@ -285,9 +285,10 @@ def make_token_from_data(
     db.add(refresh_token)
     db.commit()
 
-    user = db.get_one(User, user_id)
     client = db.get(OAuthClientInformation, client_id)
-    issued = narrow_scopes(credential_scopes(user, None, client), scopes)
+    issued = scopes
+    if client is None or SCOPE_ADMIN not in client.granted_scopes:
+        issued = narrow_scopes(credential_scopes(db.get_one(User, user_id), None, client), scopes)
     return create_oauth_token(new_session.token, issued, refresh_token.token)
 
 

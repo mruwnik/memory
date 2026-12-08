@@ -79,12 +79,13 @@ it('starts a full-access client with every offered scope ticked', async () => {
   expect(screen.getAllByRole('checkbox').every(box => (box as HTMLInputElement).checked)).toBe(true)
 })
 
-it('does not offer to narrow the web UI client', async () => {
+it('does not offer to narrow or delete the web UI client', async () => {
   list.mockResolvedValue([client({ web_ui: true, granted_scopes: ['*'], name: 'React Memory App' })])
   renderWithUser(<McpClientsPage />)
 
   expect(await screen.findByText('web UI')).toBeInTheDocument()
   expect(screen.queryByRole('button', { name: 'Edit scopes' })).not.toBeInTheDocument()
+  expect(screen.queryByRole('button', { name: 'Delete' })).not.toBeInTheDocument()
 })
 
 it('deletes a client after confirming', async () => {

@@ -39,7 +39,7 @@ from memory.common.access_control import (
 from memory.common.db.models.base import Base
 from memory.common.db.models.source_item import chain_placement
 from memory.common.db.models.users import hash_token, verify_password
-from memory.common.scopes import has_scope
+from memory.common.scopes import SCOPE_ADMIN, has_scope
 
 T = TypeVar("T", bound=Base)
 
@@ -450,7 +450,8 @@ class CredentialUser:
 def credential_user(
     user: User, key: APIKey | None, client: OAuthClientInformation | None = None
 ) -> User:
-    if key is None and client is None:
+    # The ORM row where nothing narrows it, so endpoints can still write to it.
+    if key is None and (client is None or SCOPE_ADMIN in client.granted_scopes):
         return user
     # Endpoint annotations describe the account interface; this view forwards
     # its fields while keeping authorization scopes separate from the ORM row.

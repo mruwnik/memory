@@ -185,6 +185,9 @@ def delete_client(
 ) -> dict:
     """Delete a client and every token issued to it. It can register and ask to sign in again."""
     client = managed_client(db, client_id, user)
+    # A browser keeps reusing its stored client id and can't sign in again until its storage is cleared.
+    if is_web_ui_client(client):
+        raise HTTPException(status_code=400, detail="The web UI's own client can't be deleted; sign out instead")
     states = select(OAuthState.id).where(OAuthState.client_id == client_id)
     paired = select(OAuthRefreshToken.access_token_session_id).where(
         OAuthRefreshToken.client_id == client_id
