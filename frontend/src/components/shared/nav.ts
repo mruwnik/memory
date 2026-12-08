@@ -45,6 +45,7 @@ export const NAV_SECTIONS: NavSection[] = [
       { to: '/celery', title: 'Celery tasks', description: 'Beat schedule status and ingestion overview', scope: 'admin' },
       { to: '/server-settings', title: 'Server settings', description: 'Voyage key, modules, MCP servers and search limits for this server', scope: 'admin' },
       { to: '/ssh-keys', title: 'SSH keys', description: 'Manage SSH identities for Notes' },
+      { to: '/mcp-clients', title: 'MCP clients', description: 'Apps connected over OAuth, and the scopes each may use' },
       { to: '/users', title: 'User management', description: 'Manage users, permissions, and API keys', scope: 'admin:users' },
     ],
   },

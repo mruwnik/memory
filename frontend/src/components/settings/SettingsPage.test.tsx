@@ -238,6 +238,28 @@ describe('SettingsPage toggles', () => {
     expect(within(card).getByText(label)).toBeInTheDocument()
   })
 
+  it('saves the default scopes for new MCP clients', async () => {
+    const defaults = row({ key: 'mcp_client_default_scopes', kind: 'list', description: 'Default client scopes', env_var: 'MCP_CLIENT_DEFAULT_SCOPES', value: ['read'], choices: ['notes', 'read', 'write'] })
+    const calls = install(state([defaults]))
+    const { user } = renderWithRouter(<SettingsPage />)
+
+    const card = await screen.findByRole('region', { name: 'MCP clients' })
+    await user.type(within(card).getByRole('combobox', { name: 'Default scopes' }), 'notes')
+    await user.click(screen.getByRole('option', { name: 'notes' }))
+    await user.click(within(card).getByRole('button', { name: 'Save defaults' }))
+
+    await waitFor(() => expect(calls.find(c => c.method === 'PATCH')?.body).toEqual({ values: { mcp_client_default_scopes: ['read', 'notes'] } }))
+  })
+
+  it('shows operator-set default client scopes without controls', async () => {
+    install(state([row({ key: 'mcp_client_default_scopes', kind: 'list', env_var: 'MCP_CLIENT_DEFAULT_SCOPES', value: ['read', 'write'], choices: ['read', 'write'], source: 'env', locked: true })]))
+    renderWithRouter(<SettingsPage />)
+
+    const card = await screen.findByRole('region', { name: 'MCP clients' })
+    expect(within(card).getByText(/read, write\. Set by the operator in the environment \(MCP_CLIENT_DEFAULT_SCOPES\)/)).toBeInTheDocument()
+    expect(within(card).queryByRole('button')).toBeNull()
+  })
+
   it('files only the search ceilings under Search and warns when the MCP setting is missing', async () => {
     install(state([row({}), row({ key: 'enable_some_module', description: 'Some module', env_var: 'ENABLE_SOME_MODULE' })]))
     renderWithRouter(<SettingsPage />)

@@ -184,3 +184,19 @@ def test_a_client_cannot_manage_clients(api, db_session, alice, make_token):
     response = api.get("/api/mcp-clients", headers={"Authorization": f"Bearer {token}"})
 
     assert response.status_code == 403
+
+
+@pytest.mark.parametrize(
+    "scopes, included, excluded",
+    [
+        (["notes"], {"read", "write", "notes"}, {"*", "people", "github"}),
+        (["*"], {"*", "read", "people", "github"}, set()),
+    ],
+)
+def test_the_scope_editor_offers_only_scopes_the_user_holds(api, db_session, scopes, included, excluded):
+    user = make_user(db_session, "carol@example.com", scopes)
+
+    offered = {s["value"] for s in api.get("/api/mcp-clients/scopes", headers=headers(db_session, user)).json()}
+
+    assert included <= offered
+    assert not excluded & offered

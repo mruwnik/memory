@@ -11,8 +11,8 @@ from sqlalchemy import delete, func, or_, select, union
 from sqlalchemy.orm import Session
 
 from memory.api.auth import get_interactive_user, is_web_ui_client
-from memory.api.users import scopes_beyond
-from memory.common.access_control import has_admin_scope
+from memory.api.users import ScopeResponse, scopes_beyond
+from memory.common.access_control import credential_scopes, has_admin_scope, narrow_scopes
 from memory.common.db.connection import get_session
 from memory.common.db.models import (
     OAuthClientInformation,
@@ -21,7 +21,9 @@ from memory.common.db.models import (
     User,
     UserSession,
 )
-from memory.common.scopes import validate_scopes
+from memory.common.module_settings import enabled_modules
+from memory.common.modules import scopes_hidden
+from memory.common.scopes import ALL_SCOPE_VALUES, VALID_SCOPES, validate_scopes
 
 logger = logging.getLogger(__name__)
 
@@ -123,6 +125,18 @@ def list_clients(
         mine = [client_id for client_id, ids in user_ids.items() if user.id in ids]
         query = query.filter(OAuthClientInformation.client_id.in_(mine))
     return views(db, query.all(), user_ids)
+
+
+@router.get("/scopes")
+def grantable_scopes(user: User = Depends(get_interactive_user)) -> list[ScopeResponse]:
+    """The scopes the caller can grant a client: the ones they hold."""
+    held = set(narrow_scopes(credential_scopes(user, None), sorted(ALL_SCOPE_VALUES)))
+    hidden = scopes_hidden(enabled_modules())
+    return [
+        ScopeResponse(**scope)
+        for scope in VALID_SCOPES
+        if scope["value"] in held and scope["value"] not in hidden
+    ]
 
 
 def managed_client(db: Session, client_id: str, user: User) -> OAuthClientInformation:

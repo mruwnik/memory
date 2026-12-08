@@ -14,6 +14,7 @@ import { SettingsPage } from '@/components/settings'
 import { PeopleManagement } from '@/components/people'
 import { SetupWizard } from '@/components/setup/SetupWizard'
 import { SSHKeysPage } from '@/components/SSHKeysPage'
+import { McpClientsPage } from '@/components/mcp-clients'
 import IngestionOverview from '@/components/IngestionOverview'
 import IngestedItems from '@/components/ingestion/IngestedItems'
 import Projects from '@/components/projects/Projects'
@@ -122,6 +123,7 @@ const AuthWrapper = () => {
     { path: '/ingestion', element: <IngestionOverview standalone /> },
     { path: '/ingestion/items', element: <IngestedItems /> },
     { path: '/ssh-keys', element: <SSHKeysPage /> },
+    { path: '/mcp-clients', element: <McpClientsPage /> },
     { path: '/calendar', element: <Calendar /> },
     { path: '/tasks', element: <Tasks /> },
     { path: '/deadlines', element: <Deadlines />, scope: 'organizer' },
