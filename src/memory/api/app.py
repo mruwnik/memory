@@ -37,6 +37,7 @@ from memory.api.identity import router as identity_router
 from memory.api.google_drive import router as google_drive_router
 from memory.api.request_limits import RequestRateLimitMiddleware
 from memory.api.security_headers import SecurityHeadersMiddleware
+from memory.api.mcp_clients import router as mcp_clients_router
 from memory.api.mcp_servers import router as mcp_servers_router
 from memory.api.email_accounts import router as email_accounts_router
 from memory.api.article_feeds import router as article_feeds_router
@@ -482,6 +483,7 @@ async def serve_file(
 app.include_router(auth_router)
 app.include_router(identity_router)
 app.include_router(google_drive_router)
+app.include_router(mcp_clients_router)
 app.include_router(mcp_servers_router)
 app.include_router(email_accounts_router)
 app.include_router(article_feeds_router)

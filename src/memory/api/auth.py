@@ -632,6 +632,12 @@ def is_web_ui_session(db: DBSession, session: UserSession) -> bool:
     client = session_oauth_client(db, session)
     if client is None:
         return session.from_setup and session.oauth_state_id is None
+    return is_web_ui_client(client)
+
+
+def is_web_ui_client(client: OAuthClientInformation) -> bool:
+    """Whether the client is the web UI: its redirect URIs are exactly its callback on
+    this server, so its codes and tokens land nowhere else."""
     uris = client.redirect_uris or []
     return bool(uris) and all(is_web_ui_callback(str(uri)) for uri in uris)
 

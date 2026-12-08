@@ -46,7 +46,7 @@ from memory.api.auth import (
     has_userinfo,
     is_expired,
     is_misplaced_on_web_ui_origin,
-    is_web_ui_callback,
+    is_web_ui_client,
     lookup_principal,
     redirect_allowed,
     redirect_refused,
@@ -312,8 +312,7 @@ def registration_scopes(client: OAuthClientInformation) -> list[str]:
     """The scopes a newly registered client is granted. The web UI is itself a
     client, whose codes reach only this server's own pages, and it must keep its
     user's full access or nobody could sign in to widen anything."""
-    uris = client.redirect_uris or []
-    if uris and all(is_web_ui_callback(str(uri)) for uri in uris):
+    if is_web_ui_client(client):
         return [SCOPE_ADMIN]
     return sorted(known_scopes(list(instance_settings.value(MCP_CLIENT_DEFAULT_SCOPES))))
 
