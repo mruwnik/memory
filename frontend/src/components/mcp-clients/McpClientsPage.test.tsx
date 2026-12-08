@@ -46,7 +46,7 @@ it('lists clients with where they redirect and what they may do', async () => {
   const row = (await screen.findByText('Claude')).closest('li')!
   expect(within(row).getByText('claude.ai')).toBeInTheDocument()
   expect(within(row).getByText('Scopes: read')).toBeInTheDocument()
-  expect(within(row).getByText('limited')).toBeInTheDocument()
+  expect(within(row).queryByText('full access')).not.toBeInTheDocument()
   expect(within(row).queryByText(/Used by/)).not.toBeInTheDocument()
 })
 
@@ -63,8 +63,8 @@ it('grants a client the scopes picked from those the user holds', async () => {
   const { user } = renderWithUser(<McpClientsPage />)
 
   await user.click(await screen.findByRole('button', { name: 'Edit scopes' }))
-  expect(screen.getByRole('checkbox', { name: /^Read/ })).toBeChecked()
-  await user.click(screen.getByRole('checkbox', { name: /^Notes/ }))
+  expect(screen.getByRole('checkbox', { name: /^Read Search/ })).toBeChecked()
+  await user.click(screen.getByRole('checkbox', { name: /^Notes View/ }))
   await user.click(screen.getByRole('button', { name: 'Save scopes' }))
 
   await waitFor(() => expect(setScopes).toHaveBeenCalledWith('c1', ['notes', 'read']))

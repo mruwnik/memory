@@ -5,6 +5,15 @@ import { Badge, Button, Checkbox, ConfirmButton, EmptyState, Fieldset, FormActio
 
 const FULL_ACCESS = '*'
 
+const CATEGORY_TITLES: Record<string, string> = {
+  special: 'Everything',
+  core: 'Knowledge base',
+  integrations: 'Integrations',
+  research: 'Research',
+  organization: 'Organisation and planning',
+  ai: 'AI',
+}
+
 const when = (iso: string | null) => iso && new Date(iso).toLocaleString()
 
 const hostOf = (uri: string) => {
@@ -49,9 +58,7 @@ export const McpClientsPage = () => {
             <Row key={client.client_id} title={client.name || client.client_id}
               badges={<>
                 {client.web_ui && <Badge tone="info">web UI</Badge>}
-                <Badge tone={client.granted_scopes.includes(FULL_ACCESS) ? 'warning' : 'neutral'}>
-                  {client.granted_scopes.includes(FULL_ACCESS) ? 'full access' : 'limited'}
-                </Badge>
+                {client.granted_scopes.includes(FULL_ACCESS) && <Badge tone="warning">full access</Badge>}
               </>}
               meta={[
                 client.redirect_uris.map(hostOf).join(', '),
@@ -89,6 +96,7 @@ interface ScopeEditorProps {
 
 const ScopeEditor = ({ client, grantable, onClose, onSave }: ScopeEditorProps) => {
   const offered = new Set(grantable.map(s => s.value))
+  const categories = [...new Set(grantable.map(s => s.category))]
   // Full access the editor can't grant as such still covers every scope they can.
   const [picked, setPicked] = useState(() => new Set(
     client.granted_scopes.includes(FULL_ACCESS) && !offered.has(FULL_ACCESS) ? offered : client.granted_scopes.filter(s => offered.has(s)),
@@ -109,12 +117,16 @@ const ScopeEditor = ({ client, grantable, onClose, onSave }: ScopeEditorProps) =
     <Modal title={`Scopes for ${client.name || client.client_id}`} onClose={onClose}>
       <form className="space-y-4" onSubmit={e => { e.preventDefault(); void submit() }}>
         {notice}
-        <Fieldset legend="Granted scopes" hint="Only scopes you hold are offered. A change applies to the client's next request.">
-          {grantable.map(scope => (
-            <Checkbox key={scope.value} label={`${scope.label} (${scope.value}): ${scope.description}`}
-              checked={picked.has(scope.value)} onChange={() => toggle(scope.value)} />
-          ))}
-        </Fieldset>
+        <p className="text-sm text-slate-600">Only scopes you hold are offered. A change applies to the client's next request.</p>
+        {categories.map(category => (
+          <Fieldset key={category} legend={CATEGORY_TITLES[category] ?? category}>
+            {grantable.filter(s => s.category === category).map(scope => (
+              <Checkbox key={scope.value} className="w-full"
+                label={<span><span className="font-medium">{scope.label}</span> <span className="text-slate-600">{scope.description}</span></span>}
+                checked={picked.has(scope.value)} onChange={() => toggle(scope.value)} />
+            ))}
+          </Fieldset>
+        ))}
         <FormActions>
           <Button onClick={onClose}>Cancel</Button>
           <Button type="submit" variant="primary" disabled={busy}>{busy ? 'Saving...' : 'Save scopes'}</Button>
