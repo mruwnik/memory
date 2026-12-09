@@ -1004,6 +1004,7 @@ def password_change_setup(db_session, user):
         client_id="test-client", client_secret="s", client_id_issued_at=0,
         redirect_uris=["http://localhost/cb"], token_endpoint_auth_method="client_secret_post",
         grant_types=["authorization_code"], response_types=["code"], scope="read", client_name="c",
+        granted_scopes=["*"],
     ))
     current = UserSession(token="current-tab", user_id=user.id, expires_at=datetime.now() + timedelta(days=1))
     other = UserSession(token="stolen-cookie", user_id=user.id, expires_at=datetime.now() + timedelta(days=1))

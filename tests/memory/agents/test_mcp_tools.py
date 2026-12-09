@@ -441,6 +441,9 @@ def run_that_read(db, user, scopes: list[str]) -> AgentRun:
         (["*"], ["agents", "read", "write"], WITHHELD),
         (["agents", "read"], ["agents", "read", "write"], RUN_DATA),
         (["agents", "read"], ["*"], RUN_DATA),
+        # Queue and raw deliveries record no scopes; they read with their subscription's.
+        ([], ["agents", "read"], WITHHELD),
+        ([], ["*"], RUN_DATA),
     ],
 )
 async def test_a_run_shows_what_it_read_only_to_a_credential_that_may_read_it_all(

@@ -311,24 +311,24 @@ RUN_SCOPES = {"wide": ["*", "read", "write"], "queued": [], "narrow": ["agents",
 
 @pytest.mark.parametrize("issue", [code_issued, refresh_issued])
 @pytest.mark.parametrize(
-    "granted, listed",
+    "granted, shown",
     [(["read", "agents"], {"narrow"}), (["*"], {"wide", "queued", "narrow"})],
 )
-def test_a_capped_client_lists_only_runs_within_its_scopes(db_session, mcp_client, issue, granted, listed):
+def test_a_capped_client_sees_what_only_runs_within_its_scopes_read(db_session, mcp_client, issue, granted, shown):
     user = make_user(db_session, ["*"])
     make_client(db_session, granted)
-    runs = {name: make_run(db_session, user, scopes).id for name, scopes in RUN_SCOPES.items()}
+    runs = {make_run(db_session, user, scopes).id: name for name, scopes in RUN_SCOPES.items()}
     token = issue(db_session, user)
 
     text, _ = call(mcp_client, token, "agent_list_runs", {})
 
-    assert {r["id"] for r in json.loads(text)["runs"]} == {runs[name] for name in listed}
+    listed = json.loads(text)["runs"]
+    assert {runs[r["id"]] for r in listed if "withheld" not in r} == shown
+    assert {runs[r["id"]] for r in listed} == set(RUN_SCOPES)
 
 
 @pytest.mark.parametrize("issue", [code_issued, refresh_issued])
-@pytest.mark.parametrize(
-    "tool, extra", [("agent_wait", {}), ("agent_star", {"starred": True}), ("agent_cancel", {})]
-)
+@pytest.mark.parametrize("tool, extra", [("agent_wait", {}), ("agent_star", {"starred": True})])
 @pytest.mark.parametrize("name, readable", [("wide", False), ("queued", False), ("narrow", True)])
 def test_a_capped_client_reads_only_runs_within_its_scopes(
     db_session, mcp_client, issue, tool, extra, name, readable
@@ -338,14 +338,13 @@ def test_a_capped_client_reads_only_runs_within_its_scopes(
     run = make_run(db_session, user, RUN_SCOPES[name])
     token = issue(db_session, user)
 
-    text, is_error = call(mcp_client, token, tool, {"run_id": run.id} | extra)
+    text, _ = call(mcp_client, token, tool, {"run_id": run.id} | extra)
 
-    assert is_error == (not readable)
-    assert (f"unknown run {run.id}" in text) == (not readable)
+    assert ('"withheld"' not in text) == readable
 
 
 @pytest.mark.parametrize("issue", [code_issued, refresh_issued])
-def test_a_capped_client_does_not_see_a_wider_run_as_an_agents_last(db_session, mcp_client, issue):
+def test_a_capped_client_does_not_see_what_an_agents_wider_last_run_read(db_session, mcp_client, issue):
     user = make_user(db_session, ["*"])
     make_client(db_session, ["read", "agents"])
     definition = make_definition(db_session, user)
@@ -354,7 +353,7 @@ def test_a_capped_client_does_not_see_a_wider_run_as_an_agents_last(db_session, 
 
     text, _ = call(mcp_client, token, "agent_list_all", {})
 
-    assert [d["last_run"] for d in json.loads(text)["definitions"]] == [None]
+    assert [d["last_run"]["input"] for d in json.loads(text)["definitions"]] == [None]
 
 
 def make_definition(db, user) -> AgentDefinition:

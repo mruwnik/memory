@@ -21,7 +21,7 @@ from typing import Annotated, Any
 from fastmcp import FastMCP
 from fastmcp.server.dependencies import get_access_token
 from pydantic import BaseModel, ConfigDict, Field, NonNegativeInt, ValidationError, WithJsonSchema
-from sqlalchemy import ColumnElement, and_, func, or_, select, tuple_
+from sqlalchemy import and_, func, or_, select, tuple_
 from sqlalchemy.exc import IntegrityError
 
 from memory.agents.cancel import cancel_tree
@@ -112,13 +112,7 @@ from memory.common.llms.registry import PROVIDERS, all_models, split_model
 from memory.common.mcp_oauth import MCPServerError, describe, revoke
 from memory.common.notify import channel_problems, get_notification_channel, user_info_for
 from memory.common.rate_limit import check_rate_limit
-from memory.common.scopes import (
-    SCOPE_ADMIN,
-    SCOPE_AGENTS,
-    SCOPE_AGENTS_WORK,
-    SCOPE_WRITE,
-    has_scope,
-)
+from memory.common.scopes import SCOPE_AGENTS, SCOPE_AGENTS_WORK, SCOPE_WRITE, has_scope
 
 logger = logging.getLogger(__name__)
 
@@ -215,23 +209,12 @@ def subscription_summaries(db: DBSession, definition_ids: list[int]) -> dict[int
     return {d: found.get(d, empty) for d in definition_ids}
 
 
-def readable_runs() -> list[ColumnElement[bool]]:
-    """Conditions on the runs the caller may read. A narrowed credential sees only
-    runs that acted with no more than it holds. Queue and raw deliveries record no
-    scopes but carry what their subscription could read, so it sees none of those."""
-    _, scopes = caller_token()
-    if SCOPE_ADMIN in scopes or not narrowed_credential():
-        return []
-    return [AgentRun.scopes.contained_by(scopes), func.jsonb_array_length(AgentRun.scopes) > 0]
-
-
 def readable_run(
     db: DBSession, run_id: str, user_id: int, is_admin: bool, lock: bool = False
 ) -> AgentRun:
-    """A run the caller may see: theirs (any, for admins) within its scopes, or, when
-    the caller is a run, only one of its children."""
-    query = db.query(AgentRun).filter(AgentRun.id == run_id, *readable_runs())
-    run = (query.with_for_update() if lock else query).one_or_none()
+    """A run the caller may see: theirs (any, for admins), or, when the caller is a
+    run, only one of its children."""
+    run = db.get(AgentRun, run_id, with_for_update=lock)
     parent = calling_run(get_access_token())
     if (
         run is None
@@ -246,17 +229,21 @@ def readable_run(
 RUN_READ_FIELDS = ("input", "result", "error", "trigger_ref")
 
 
-def may_see_what_run_read(run: AgentRun) -> bool:
+def may_see_what_run_read(run: AgentRun, narrowed: bool) -> bool:
     """Whether the caller's credential holds every scope the run acted with, so
-    showing what the run read shows nothing the credential couldn't read itself."""
+    showing what the run read shows nothing the credential couldn't read itself.
+    Queue and raw deliveries record no scopes but read with their subscription's,
+    so only a credential holding all its account's scopes sees what they read."""
+    if not run.scopes:
+        return not narrowed
     granted = narrow_scopes(caller_token()[1], run.scopes)
     return set(granted) >= set(run.scopes)
 
 
-def shown_run(run: AgentRun, include_spec: bool = False) -> dict:
+def shown_run(run: AgentRun, narrowed: bool, include_spec: bool = False) -> dict:
     """The run as the caller may see it: RUN_READ_FIELDS only to a credential that may see what it read."""
     data = run.serialize(include_spec=include_spec)
-    if may_see_what_run_read(run):
+    if may_see_what_run_read(run, narrowed):
         return data
     return data | dict.fromkeys(RUN_READ_FIELDS) | {"withheld": [*RUN_READ_FIELDS, "steps"]}
 
@@ -540,19 +527,19 @@ async def list_all() -> dict:
             .all()
         )
         summaries = subscription_summaries(db, [d.id for d in definitions])
-        visible = readable_runs()
+        narrowed = narrowed_credential()
         result = []
         for d in definitions:
             last = (
                 db.query(AgentRun)
-                .filter(AgentRun.definition_id == d.id, *visible)
+                .filter(AgentRun.definition_id == d.id)
                 .order_by(AgentRun.created_at.desc())
                 .first()
             )
             result.append(
                 d.serialize()
                 | {
-                    "last_run": shown_run(last) if last else None,
+                    "last_run": shown_run(last, narrowed) if last else None,
                     "subscriptions": summaries[d.id],
                     "changed_tools": changed_tools(db, d),
                     "problems": stored_spec_problems(db, user_id, d.spec),
@@ -770,13 +757,13 @@ async def wait(
     whichever is first: a timeout returns the run as it is, so check its `status`. Handing you an ended run of
     yours marks it seen (agent_list_runs unseen), which is the only thing it writes.
     Admins can read any user's run. Called by a run, it reaches only that run's children.
-    A credential narrower than your account reaches only runs agent_list_runs shows it.
-    A credential lacking a scope the run acted with gets the run's status and cost but
-    not what it read: input, result, error, trigger_ref and steps are withheld (listed
-    under `withheld`).
+    A credential lacking a scope the run acted with (or, for a queue or raw delivery,
+    any of your account's) gets the run's status and cost but not what it read: input,
+    result, error, trigger_ref and steps are withheld (listed under `withheld`).
     """
     user_id, is_admin = caller()
     by_run = in_run()
+    narrowed = narrowed_credential()
     deadline = time.monotonic() + min(max(wait, 0), settings.AGENT_MAX_WAIT_SEC)
     while True:
         with make_session() as db:
@@ -785,10 +772,10 @@ async def wait(
             if finished and found.user_id == user_id and not by_run:
                 mark_seen(found)
             if result_only:
-                payload = {"run": shown_run(found)}
+                payload = {"run": shown_run(found, narrowed)}
                 steps = []
-            elif not may_see_what_run_read(found):
-                payload = {"run": shown_run(found, include_spec=True), "steps": []}
+            elif not may_see_what_run_read(found, narrowed):
+                payload = {"run": shown_run(found, narrowed, include_spec=True), "steps": []}
                 steps = []
             else:
                 steps = (
@@ -823,7 +810,7 @@ async def list_runs(
     before_id: str | None = None,
     unseen: bool = False,
 ) -> dict:
-    """Your runs, newest first, optionally only a definition's or a prebuilt or system agent's (by slug). To page, pass the last run's `created_at` as `before` and its `id` as `before_id`; `limit` is at most 200. A credential narrower than your account sees only runs that ran with no more scopes than it holds, and no queue or raw deliveries.
+    """Your runs, newest first, optionally only a definition's or a prebuilt or system agent's (by slug). To page, pass the last run's `created_at` as `before` and its `id` as `before_id`; `limit` is at most 200.
 
     With `unseen`, only the runs you started with agent_run that have ended and that
     neither agent_wait nor an unseen listing has handed you yet. It marks the runs it
@@ -834,7 +821,7 @@ async def list_runs(
     user_id, _ = caller()
     by_run = in_run()
     with make_session() as db:
-        query = db.query(AgentRun).filter(AgentRun.user_id == user_id, *readable_runs())
+        query = db.query(AgentRun).filter(AgentRun.user_id == user_id)
         if unseen:
             query = query.filter(
                 AgentRun.seen_at.is_(None),
@@ -865,7 +852,8 @@ async def list_runs(
         if unseen and not by_run:
             for r in runs:
                 mark_seen(r)
-        return {"runs": [shown_run(r) for r in runs]}
+        narrowed = narrowed_credential()
+        return {"runs": [shown_run(r, narrowed) for r in runs]}
 
 
 @agent_mcp.tool()
@@ -883,7 +871,7 @@ def cancel_run(run_id: str, user_id: int, is_admin: bool) -> dict:
         found = readable_run(db, run_id, user_id, is_admin, lock=True)
         cancel_tree(db, found, datetime.now(timezone.utc))
         db.flush()
-        return shown_run(found)
+        return shown_run(found, narrowed_credential())
 
 
 @agent_mcp.tool()
@@ -896,7 +884,7 @@ async def star(run_id: str, starred: bool) -> dict:
         found = readable_run(db, run_id, user_id, is_admin)
         found.starred = starred
         db.flush()
-        return shown_run(found)
+        return shown_run(found, narrowed_credential())
 
 
 class WorkerUsage(BaseModel):
