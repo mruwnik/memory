@@ -20,6 +20,26 @@ Changes on master collect under `## Unreleased` at the top, in the same
 sections. Cutting a release renames it to `## vX.Y.Z (YYYY-MM-DD)` and starts
 a new, empty `## Unreleased` above it.
 
+## Unreleased
+
+### Changes
+- An agent definition lists the worker-only (`runner_only`) definitions its runs may start (`may_start` on `agent_upsert`, by id or name, and "May start on workers" in the agent editor). A run starts a worker-only child only if the child is on its own definition's list, since a worker runs the child with its own tools rather than the parent's; runs of inline specs and prebuilt agents can't start one. Only a credential holding all your account's scopes can change the list.
+
+### Required env vars
+None
+
+### Manual steps
+- Every list starts empty, so agents whose runs start worker-only children (server agents handing work to Claude Code workers) stop doing so until their owner adds those children to the agent's "May start on workers" (or `agent_upsert(..., may_start=[...])`).
+
+### Other changes for operators
+None
+
+### Migrations
+- `20270118_agent_may_start`: adds `agent_definitions.may_start` (an integer array, default empty). Fast.
+
+### Post-deploy commands
+None
+
 ## v0.7.0 (2026-12-09)
 
 ### Changes

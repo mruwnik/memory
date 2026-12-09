@@ -29,6 +29,7 @@ const agents = {
   deleteDefinition: vi.fn(),
   startRun: vi.fn(),
   listRuns: vi.fn(),
+  listDefinitions: vi.fn().mockResolvedValue([]),
   listSubscriptions: vi.fn().mockResolvedValue({ subscriptions: [], timers: [] }),
 }
 
@@ -83,7 +84,7 @@ describe('AgentEditor', () => {
   })
 
   it('starts blank when Back returns from a just-created agent to New agent', async () => {
-    const created = { id: 7, name: 'digest', description: 'daily', spec: defaultSpec('anthropic/claude-sonnet-5-5') }
+    const created = { id: 7, name: 'digest', description: 'daily', spec: defaultSpec('anthropic/claude-sonnet-5-5'), may_start: [] }
     saveDefinition.mockResolvedValue(created)
     agents.getDefinition.mockResolvedValue(created)
     agents.listRuns.mockResolvedValue([])
@@ -100,8 +101,8 @@ describe('AgentEditor', () => {
   })
 
   it('does not ask to discard when saving a new agent takes you to its page', async () => {
-    saveDefinition.mockResolvedValue({ id: 7, name: 'digest', description: '', spec: defaultSpec('anthropic/claude-sonnet-5-5') })
-    agents.getDefinition.mockResolvedValue({ id: 7, name: 'digest', description: '', spec: defaultSpec('anthropic/claude-sonnet-5-5') })
+    saveDefinition.mockResolvedValue({ id: 7, name: 'digest', description: '', spec: defaultSpec('anthropic/claude-sonnet-5-5'), may_start: [] })
+    agents.getDefinition.mockResolvedValue({ id: 7, name: 'digest', description: '', spec: defaultSpec('anthropic/claude-sonnet-5-5'), may_start: [] })
     agents.listRuns.mockResolvedValue([])
     const { user } = renderAt('/agents/new')
     await user.type(await screen.findByLabelText('Name'), 'digest')
@@ -111,7 +112,7 @@ describe('AgentEditor', () => {
   })
 
   it('does not ask to discard when deleting an agent with unsaved edits', async () => {
-    const stored = { id: 7, name: 'digest', description: '', spec: defaultSpec('anthropic/claude-sonnet-5-5') }
+    const stored = { id: 7, name: 'digest', description: '', spec: defaultSpec('anthropic/claude-sonnet-5-5'), may_start: [] }
     agents.getDefinition.mockResolvedValue(stored)
     agents.listRuns.mockResolvedValue([])
     agents.deleteDefinition.mockResolvedValue(undefined)
@@ -125,7 +126,7 @@ describe('AgentEditor', () => {
   })
 
   it('shows the warnings a save returns, until the next save', async () => {
-    const stored = { id: 7, name: 'digest', description: '', spec: defaultSpec('anthropic/claude-sonnet-5-5') }
+    const stored = { id: 7, name: 'digest', description: '', spec: defaultSpec('anthropic/claude-sonnet-5-5'), may_start: [] }
     const warning = 'An ingest subscription feeds this agent: outside content can now steer web_fetch'
     agents.getDefinition.mockResolvedValue(stored)
     agents.listRuns.mockResolvedValue([])
@@ -141,8 +142,29 @@ describe('AgentEditor', () => {
     await waitFor(() => expect(screen.queryByText(warning)).not.toBeInTheDocument())
   })
 
+  it('saves the worker-only agents it may start, offering only those', async () => {
+    const spec = defaultSpec('anthropic/claude-sonnet-5-5')
+    const stored = { id: 7, name: 'triage', description: '', spec, may_start: [] }
+    agents.getDefinition.mockResolvedValue(stored)
+    agents.listRuns.mockResolvedValue([])
+    agents.listDefinitions.mockResolvedValue([
+      stored,
+      { id: 8, name: 'coder', description: '', spec: { ...spec, placement: 'runner_only' }, may_start: [] },
+      { id: 9, name: 'digest', description: '', spec, may_start: [] },
+    ])
+    saveDefinition.mockResolvedValue({ ...stored, may_start: [8] })
+    const { user } = renderAt('/agents/7')
+    await user.click(await screen.findByLabelText('May start on workers'))
+    expect(within(screen.getByRole('listbox')).getAllByRole('option').map(o => o.textContent)).toEqual(['coder'])
+
+    await user.click(screen.getByRole('option', { name: 'coder' }))
+    await user.click(screen.getByRole('button', { name: 'Save' }))
+
+    await waitFor(() => expect(saveDefinition).toHaveBeenCalledWith(expect.objectContaining({ mayStart: [8] })))
+  })
+
   it('asks before leaving a dirty agent', async () => {
-    agents.getDefinition.mockResolvedValue({ id: 7, name: 'digest', description: '', spec: defaultSpec('anthropic/claude-sonnet-5-5') })
+    agents.getDefinition.mockResolvedValue({ id: 7, name: 'digest', description: '', spec: defaultSpec('anthropic/claude-sonnet-5-5'), may_start: [] })
     agents.listRuns.mockResolvedValue([])
     const { user } = renderAt('/agents/7')
     await user.type(await screen.findByLabelText('Name'), '!')

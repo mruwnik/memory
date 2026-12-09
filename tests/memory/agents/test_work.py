@@ -16,7 +16,7 @@ from memory.api.MCP.servers import agent
 from memory.api.MCP.visibility import get_visibility_checker
 from memory.common import settings
 from memory.common.celery_app import RUN_AGENT
-from memory.common.db.models import AgentRun, APIKey, HumanUser, LLMProviderKey
+from memory.common.db.models import AgentDefinition, AgentRun, APIKey, HumanUser, LLMProviderKey
 from memory.workers.tasks.maintenance import sweep_agent_runs
 from tests.conftest import mcp_auth_context
 from tests.data.agent_runs import call_as_run
@@ -960,6 +960,19 @@ async def test_a_narrowed_key_cannot_put_its_own_spec_on_workers(
             await agent.run.fn(input="hi", agent=BASE | placement)
         with pytest.raises(ValueError, match="workers"):
             await agent.run.fn(input="hi", agent=BASE, **placement)
+
+
+@pytest.mark.asyncio
+async def test_a_narrowed_key_cannot_let_an_agent_start_worker_runs(
+    db_session, regular_user, fake_providers, no_celery_dispatch
+):
+    worker = AgentDefinition(user_id=regular_user.id, name="worker", spec=BASE | WORKERS)
+    db_session.add(worker)
+    db_session.commit()
+
+    with mcp_auth_context(key_token(db_session, regular_user, ["agents"])):
+        with pytest.raises(ValueError, match="may_start"):
+            await agent.upsert.fn(name="triage", spec=BASE, may_start=[worker.id])
 
 
 @pytest.mark.asyncio

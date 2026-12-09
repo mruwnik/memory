@@ -237,7 +237,10 @@ async def test_a_run_hands_a_worker_only_definition_to_workers(
     )
     db_session.add(escalation)
     db_session.commit()
-    parent = add_run(db_session, admin_user)
+    starter = AgentDefinition(user_id=admin_user.id, name="starter", spec=CHILD, may_start=[escalation.id])
+    db_session.add(starter)
+    db_session.commit()
+    parent = add_run(db_session, admin_user, definition_id=starter.id)
 
     child = await submit(mint_session(admin_user.id, 600, None), parent.id, "ea-escalation")
 

@@ -53,6 +53,43 @@ async def test_upsert_creates_then_updates(
 
 
 @pytest.mark.asyncio
+async def test_upsert_stores_may_start_as_ids_and_keeps_it_when_omitted(
+    db_session, regular_user, user_session, fake_providers
+):
+    with mcp_auth_context(user_session.token):
+        worker = await agent.upsert.fn(name="worker", spec=SPEC)
+        other = await agent.upsert.fn(name="other", spec=SPEC)
+        created = await agent.upsert.fn(name="triage", spec=SPEC, may_start=["worker", other["id"]])
+        updated = await agent.upsert.fn(name="triage", spec=SPEC, definition_id=created["id"])
+
+    assert created["may_start"] == updated["may_start"] == [worker["id"], other["id"]]
+
+
+@pytest.mark.asyncio
+async def test_deleting_a_definition_drops_it_from_may_start_lists(
+    db_session, regular_user, user_session, fake_providers
+):
+    with mcp_auth_context(user_session.token):
+        worker = await agent.upsert.fn(name="worker", spec=SPEC)
+        kept = await agent.upsert.fn(name="kept", spec=SPEC)
+        triage = await agent.upsert.fn(name="triage", spec=SPEC, may_start=[worker["id"], kept["id"]])
+        await agent.delete.fn(definition_id=worker["id"])
+        fetched = await agent.fetch.fn(definition_id=triage["id"])
+
+    assert fetched["may_start"] == [kept["id"]]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("entry", ["nope", 10**6])
+async def test_upsert_refuses_may_start_entries_that_are_not_your_definitions(
+    db_session, regular_user, user_session, fake_providers, entry
+):
+    with mcp_auth_context(user_session.token):
+        with pytest.raises(ValueError, match="unknown agent definition"):
+            await agent.upsert.fn(name="triage", spec=SPEC, may_start=[entry])
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     "spec,expected",
     [

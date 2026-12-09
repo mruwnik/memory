@@ -410,13 +410,22 @@ async def check_spec(spec: AgentSpec) -> None:
 @agent_mcp.tool(annotations=writes(destructive=True, idempotent=False))
 @visible_when(require_scopes(SCOPE_AGENTS))
 async def upsert(
-    name: str, spec: SpecInput, description: str | None = None, definition_id: int | None = None
+    name: str,
+    spec: SpecInput,
+    description: str | None = None,
+    definition_id: int | None = None,
+    may_start: list[int | str] | None = None,
 ) -> dict:
     """Create an agent definition, or update the one with `definition_id`.
 
     An update replaces the whole spec: fields left out go back to their defaults
     (no tools, the server's caps), so agent_fetch it first and send every field to
-    keep. An omitted description is kept.
+    keep. An omitted description or may_start is kept.
+
+    `may_start` lists your definitions (by id or name; stored as ids) that this agent's
+    runs may start as runner_only children with agent_run. A worker runs such a child
+    with its own tools, not this agent's, so none is allowed unless listed here.
+    Changing it takes a credential holding all your account's scopes.
 
     `spec` fields: system_prompt, model ("anthropic/claude-sonnet-5-5"), max_output_tokens
     (omit for the most each run can afford, up to 16000), reasoning (off|low|medium|high),
@@ -464,6 +473,8 @@ async def upsert(
                 definition.description = description
             # An unchanged save writes nothing on its own, and it is how changed tools are accepted.
             definition.updated_at = datetime.now(timezone.utc)
+        if may_start is not None:
+            definition.may_start = startable_ids(db, user_id, definition.may_start or [], may_start)
         definition.spec = parsed.model_dump(mode="json")
         try:
             db.flush()
@@ -510,6 +521,12 @@ def delete_definition(definition_id: int, user_id: int, token: str) -> dict:
         )
         for timer in timers.with_for_update():
             finish(timer, SKIPPED_CANCELLED)
+        db.query(AgentDefinition).filter(
+            AgentDefinition.user_id == user_id, AgentDefinition.may_start.contains([definition_id])
+        ).update(
+            {AgentDefinition.may_start: func.array_remove(AgentDefinition.may_start, definition_id)},
+            synchronize_session=False,
+        )
         db.delete(definition)
     return {"deleted": definition_id}
 
@@ -589,6 +606,25 @@ async def fetch(definition_id: int) -> dict:
     with make_session() as db:
         definition = owned_definition(db, definition_id, user_id)
         return definition.serialize() | {"changed_tools": changed_tools(db, definition)}
+
+
+def startable_ids(
+    db: DBSession, user_id: int, current: list[int], entries: list[int | str]
+) -> list[int]:
+    """`entries` as definition ids. Only a full credential may change them: like
+    putting an agent on workers, listing one lets runs reach a worker's tools."""
+    ids = list(dict.fromkeys(definition_ref(db, user_id, e).id for e in entries))
+    if ids != current and narrowed_credential():
+        raise ValueError("only a credential holding all your account's scopes can change may_start")
+    return ids
+
+
+def definition_ref(db: DBSession, user_id: int, ref: int | str) -> AgentDefinition:
+    if isinstance(ref, int):
+        return owned_definition(db, ref, user_id)
+    if definition := named_definition(db, user_id, ref):
+        return definition
+    raise ValueError(f"unknown agent definition {ref!r}")
 
 
 def named_definition(db: DBSession, user_id: int, name: str) -> AgentDefinition | None:
@@ -683,7 +719,8 @@ async def run(
     AGENT_MAX_SPAWN_DEPTH deep. A server_only child gets half of what the run has left of
     its budget, which it holds until it finishes; a child spec's own max_cost_usd is
     capped at what the run has left, and taking all of it ends the run budget_exceeded.
-    A runner_only child, which must be one of your saved definitions, waits for one of
+    A runner_only child, which must be one of your saved definitions on the may_start
+    list of the run's own definition (see agent_upsert), waits for one of
     your workers to claim it as any worker run does, costs the run nothing, and keeps
     going when the run ends; cancelling the run cancels it. A server_only child still
     running when the run ends is cancelled, so wait for the ones whose results you need.

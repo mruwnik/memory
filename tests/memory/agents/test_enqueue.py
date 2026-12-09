@@ -826,7 +826,7 @@ def test_worker_runs_start_without_a_key_or_a_live_worker(
     no_celery_dispatch.assert_not_called()
 
 
-def running_parent(db, user) -> AgentRun:
+def running_parent(db, user, definition: AgentDefinition | None = None) -> AgentRun:
     parent = AgentRun(
         user_id=user.id,
         spec=SPEC,
@@ -834,17 +834,27 @@ def running_parent(db, user) -> AgentRun:
         max_cost_usd=Decimal("1"),
         trigger_kind="manual",
         status="running",
+        definition_id=definition and definition.id,
     )
     db.add(parent)
     db.commit()
     return parent
 
 
+def starting_definition(db, user, may_start: list[int]) -> AgentDefinition:
+    d = AgentDefinition(user_id=user.id, name="starter", spec=SPEC, may_start=may_start)
+    db.add(d)
+    db.commit()
+    return d
+
+
 def test_a_runs_child_from_a_worker_only_definition_waits_for_a_worker(
     db_session, regular_user, no_celery_dispatch
 ):
-    parent = running_parent(db_session, regular_user)
     escalation = definition(db_session, regular_user, placement="runner_only")
+    parent = running_parent(
+        db_session, regular_user, starting_definition(db_session, regular_user, [escalation.id])
+    )
 
     child = enqueue_run(
         db_session,
@@ -859,6 +869,33 @@ def test_a_runs_child_from_a_worker_only_definition_waits_for_a_worker(
     assert (child.executor, child.parent_run_id, child.depth) == ("workers", parent.id, 1)
     assert (child.max_cost_usd, child.provider_key_id) == (Decimal(0), None)
     no_celery_dispatch.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "starter",
+    [
+        lambda db, user, child: None,
+        lambda db, user, child: starting_definition(db, user, []),
+        lambda db, user, child: starting_definition(db, user, [child.id + 1]),
+    ],
+    ids=["no definition", "empty list", "lists another"],
+)
+def test_a_runs_worker_only_child_must_be_on_its_definitions_may_start(
+    db_session, regular_user, no_celery_dispatch, starter
+):
+    escalation = definition(db_session, regular_user, placement="runner_only")
+    parent = running_parent(db_session, regular_user, starter(db_session, regular_user, escalation))
+
+    with pytest.raises(SpecInvalid, match="may_start"):
+        enqueue_run(
+            db_session,
+            user_id=regular_user.id,
+            spec=AgentSpec.model_validate(escalation.spec),
+            input="hi",
+            trigger=TriggerInfo(kind="agent"),
+            definition=escalation,
+            parent=parent,
+        )
 
 
 @pytest.mark.parametrize(

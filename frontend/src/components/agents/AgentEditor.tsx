@@ -1,18 +1,19 @@
 import { useCallback, useEffect, useMemo, useState } from 'react'
 import { useNavigate, useParams } from 'react-router-dom'
-import { defaultSpec, useAgents, type AgentRun, type AgentSpec, type Catalog } from '@/hooks/useAgents'
+import { defaultSpec, useAgents, type AgentDefinition, type AgentRun, type AgentSpec, type Catalog } from '@/hooks/useAgents'
 import { formatRelativeTime } from '@/components/sources/shared'
 import { SpecEditor } from './SpecEditor'
 import { StatusBadge } from './StatusBadge'
 import { AgentSubscriptions } from './AgentSubscriptions'
-import { Button, ConfirmButton, Field, FieldRow, FormActions, Input, List, Notice, Page, Row, Section, Textarea, useActionNotice, useSubmit, useUnsavedGuard } from '@/components/shared/ui'
+import { Button, ConfirmButton, Field, FieldRow, FormActions, Input, List, MultiSelect, Notice, Page, Row, Section, Textarea, useActionNotice, useSubmit, useUnsavedGuard } from '@/components/shared/ui'
 import { isForbiddenOrMissing } from '@/hooks/useMCP'
 import { formatCost } from '@/utils/format'
 
 // agent_fetch reports a missing agent with no status code; access denials and HTTP 403/404 arrive typed.
 const UNKNOWN_AGENT = /unknown agent definition/i
 
-const snapshot = (name: string, description: string, spec: AgentSpec | null) => JSON.stringify({ name, description, spec })
+const snapshot = (name: string, description: string, spec: AgentSpec | null, mayStart: number[]) =>
+  JSON.stringify({ name, description, spec, mayStart })
 
 export default function AgentEditorPage() {
   const { id } = useParams()
@@ -25,11 +26,13 @@ function AgentEditor({ id }: { id: string | undefined }) {
   const definitionId = isNew ? undefined : Number(id)
   const validId = isNew || Number.isInteger(definitionId)
   const navigate = useNavigate()
-  const { catalog: loadCatalog, getDefinition, saveDefinition, deleteDefinition, startRun, listRuns } = useAgents()
+  const { catalog: loadCatalog, getDefinition, listDefinitions, saveDefinition, deleteDefinition, startRun, listRuns } = useAgents()
   const [catalog, setCatalog] = useState<Catalog | null>(null)
   const [name, setName] = useState('')
   const [description, setDescription] = useState('')
   const [spec, setSpec] = useState<AgentSpec | null>(null)
+  const [mayStart, setMayStart] = useState<number[]>([])
+  const [others, setOthers] = useState<AgentDefinition[]>([])
   const [runs, setRuns] = useState<AgentRun[]>([])
   const [input, setInput] = useState('')
   const [loadError, setLoadError] = useState<string | null>(null)
@@ -42,7 +45,7 @@ function AgentEditor({ id }: { id: string | undefined }) {
   const saving = useSubmit()
   const running = useSubmit()
   const { run: act, notice } = useActionNotice()
-  const current = useMemo(() => snapshot(name, description, spec), [name, description, spec])
+  const current = useMemo(() => snapshot(name, description, spec, mayStart), [name, description, spec, mayStart])
   const dirty = saved !== null && current !== saved
   const { dialog: leaveDialog, bypass } = useUnsavedGuard(dirty, `Discard unsaved changes to ${name || 'this agent'}?`)
 
@@ -54,20 +57,22 @@ function AgentEditor({ id }: { id: string | undefined }) {
         setCatalog(c)
         if (!isNew) return
         setSpec(defaultSpec(c.default_model))
-        setSaved(snapshot('', '', defaultSpec(c.default_model)))
+        setSaved(snapshot('', '', defaultSpec(c.default_model), []))
       })
       .catch(e => setLoadError(e.message))
+    listDefinitions().then(setOthers).catch(e => setLoadError(e.message))
     if (definitionId === undefined) return
     getDefinition(definitionId)
       .then(d => {
         setName(d.name)
         setDescription(d.description)
         setSpec(d.spec)
+        setMayStart(d.may_start)
         setChangedTools(d.changed_tools ?? [])
-        setSaved(snapshot(d.name, d.description, d.spec))
+        setSaved(snapshot(d.name, d.description, d.spec, d.may_start))
       })
       .catch(e => isForbiddenOrMissing(e) || UNKNOWN_AGENT.test(e.message) ? setMissing(true) : setLoadError(e.message))
-  }, [loadCatalog, getDefinition, isNew, definitionId, validId])
+  }, [loadCatalog, getDefinition, listDefinitions, isNew, definitionId, validId])
   useEffect(load, [load])
 
   const loadRuns = useCallback(() => {
@@ -79,12 +84,13 @@ function AgentEditor({ id }: { id: string | undefined }) {
 
   const save = () => saving.submit(async () => {
     if (!spec) return
-    const stored = await saveDefinition({ name: name.trim(), description, spec, id: definitionId })
+    const stored = await saveDefinition({ name: name.trim(), description, spec, mayStart, id: definitionId })
     setName(stored.name)
     setSpec(stored.spec)
+    setMayStart(stored.may_start)
     setChangedTools([])
     setWarnings(stored.warnings ?? [])
-    setSaved(snapshot(stored.name, stored.description, stored.spec))
+    setSaved(snapshot(stored.name, stored.description, stored.spec, stored.may_start))
     if (isNew) bypass(() => navigate(`/agents/${stored.id}`))
   })
 
@@ -98,6 +104,11 @@ function AgentEditor({ id }: { id: string | undefined }) {
     await deleteDefinition(definitionId)
     bypass(() => navigate('/agents'))
   })
+
+  // Only worker-only children need listing; a listed agent that has since changed placement stays removable.
+  const startable = others
+    .filter(d => d.id !== definitionId && (d.spec.placement === 'runner_only' || mayStart.includes(d.id)))
+    .map(d => ({ value: String(d.id), label: d.name }))
 
   const back = { to: '/agents', label: 'Agents' }
   if (!validId || missing) return <Page back={back} title="Agent" error="This agent doesn't exist or isn't yours" />
@@ -119,6 +130,13 @@ function AgentEditor({ id }: { id: string | undefined }) {
         </Notice>
       )}
       <SpecEditor value={spec} catalog={catalog} onChange={setSpec} onValidityChange={setValid} />
+      {startable.length > 0 && (
+        <Field label="May start on workers"
+          hint="Worker-only agents this agent's runs may start with agent_run. A worker runs them with its own tools, not this agent's.">
+          <MultiSelect options={startable} value={mayStart.map(String)} placeholder="Search worker-only agents..."
+            onChange={ids => setMayStart(ids.map(Number))} />
+        </Field>
+      )}
       <FormActions className="items-center pb-6 border-b border-slate-200">
         {saving.error && <Notice tone="error" className="basis-full">{saving.error}</Notice>}
         {warnings.map(w => <Notice key={w} tone="warning" className="basis-full">{w}</Notice>)}

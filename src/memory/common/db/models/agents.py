@@ -67,6 +67,11 @@ class AgentDefinition(Base):
         Text, nullable=False, default="", server_default=""
     )
     spec: Mapped[dict[str, Any]] = mapped_column(JSONB, nullable=False)
+    # The definitions its runs may start as worker-only children: the owner's consent,
+    # since a worker runs a child with its own tools, beyond this agent's.
+    may_start: Mapped[list[int]] = mapped_column(
+        ARRAY(Integer), nullable=False, default=list, server_default="{}"
+    )
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now()
     )
@@ -85,6 +90,7 @@ class AgentDefinition(Base):
             "name": self.name,
             "description": self.description,
             "spec": self.spec,
+            "may_start": self.may_start,
             "created_at": iso(self.created_at),
             "updated_at": iso(self.updated_at),
         }

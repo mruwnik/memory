@@ -168,13 +168,14 @@ def validation_details(error: ValidationError) -> str:
 
 
 def child_problems(
-    parent: AgentRun, spec: AgentSpec, definition: AgentDefinition | None
+    db: DBSession, parent: AgentRun, spec: AgentSpec, definition: AgentDefinition | None
 ) -> list[str]:
     """Why `parent` can't start a run of `spec`: a child stays inside its parent's
     depth limit and tools. It runs on the server, under the parent's budget, or only on
     workers, which cost nothing; a placement that moves between them would leave the
     parent's budget. Only an owner's saved definition goes to workers, so a run never
-    writes the prompt a worker executes."""
+    writes the prompt a worker executes, and only one on the may_start list of the
+    parent's own definition: a worker runs it with the worker's tools, not the parent's."""
     problems = []
     if parent.status in TERMINAL_STATUSES:
         problems.append(f"the parent run is {parent.status}")
@@ -190,6 +191,12 @@ def child_problems(
         )
     if spec.placement == "runner_only" and definition is None:
         problems.append("runs started by runs go to workers only as a saved definition")
+    if spec.placement == "runner_only" and definition is not None:
+        starter = parent.definition_id and db.get(AgentDefinition, parent.definition_id)
+        if not starter or definition.id not in starter.may_start:
+            problems.append(
+                f"agent {definition.name!r} isn't on the may_start list of the run's own agent definition"
+            )
     allowed = set(exposed_tools(AgentSpec.model_validate(parent.spec)))
     if extra := [t for t in exposed_tools(spec) if t not in allowed]:
         problems.append(f"tools the parent run doesn't have: {', '.join(extra)}")
@@ -256,7 +263,7 @@ def enqueue_run(
     # Checked here too so cron doesn't start runs that would fail at hub open.
     provider_key, problems = start_problems(db, user_id, spec)
     if parent is not None:
-        problems += child_problems(parent, spec, definition)
+        problems += child_problems(db, parent, spec, definition)
     if problems or (provider_key is None and uses_server(spec)):
         raise SpecInvalid(problems)
     # Serialise a subscription's and a definition's enqueues until this run is committed,

@@ -24,6 +24,7 @@ export interface AgentSpec {
   timeout_sec: number
   // A key id of yours, or null for your default key for the model's provider.
   provider_key?: number | null
+  placement?: 'server_only' | 'runner_only' | 'server_first' | 'runner_first'
 }
 
 export interface AgentRun {
@@ -64,6 +65,8 @@ export interface AgentDefinition {
   name: string
   description: string
   spec: AgentSpec
+  // The worker-only definitions its runs may start.
+  may_start: number[]
   created_at: string | null
   updated_at: string | null
   last_run?: AgentRun | null
@@ -446,11 +449,12 @@ export const useAgents = () => {
   )
   const getDefinition = useCallback((id: number) => call<AgentDefinition>('agent_fetch', { definition_id: id }), [call])
   const saveDefinition = useCallback(
-    (body: { name: string; description: string; spec: AgentSpec; id?: number }) =>
+    (body: { name: string; description: string; spec: AgentSpec; mayStart?: number[]; id?: number }) =>
       call<AgentDefinition & { warnings?: string[] }>('agent_upsert', {
         name: body.name,
         description: body.description,
         spec: body.spec,
+        may_start: body.mayStart,
         ...(body.id !== undefined ? { definition_id: body.id } : {}),
       }),
     [call],
