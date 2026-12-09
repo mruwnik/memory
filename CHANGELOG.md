@@ -33,7 +33,7 @@ a new, empty `## Unreleased` above it.
 - Email accounts no longer send email unless their owner turns sending on. Upgrading turns sending off on every existing account; turn it back on with the new "Sending off" toggle on each account's row in Sources → Email. Until then notifications, password resets and the `email_send` tool have no mailbox to send from.
 - `deadlines_list_upcoming` with `include_past` reaches back only `days` days, as far as it looks ahead, and deadline `attachment_ids` list only items the caller can read.
 - Deadlines carry `editable` (creator or admin). The Deadlines page offers Edit, Delete and Detach only on those, and says when a listing hits its 500-deadline limit.
-- A task whose worker process dies while running it (out of memory, a crash, the hard time limit) is dropped after its third start instead of being redelivered forever, which crash-looped the worker serving every ingest queue. Each drop logs an ERROR with the task's name and id.
+- A task whose worker process dies while running it (out of memory, a crash, the hard time limit, or a worker stopped mid-task) is dropped after four such starts instead of being redelivered forever, which crash-looped the worker serving every ingest queue. Tasks tracked as jobs keep their own limit of three, which fails the job and notifies; this covers the rest. Each drop logs an ERROR with the task's name and id.
 
 ### Required env vars
 None

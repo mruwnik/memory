@@ -3,6 +3,7 @@ import logging
 from collections.abc import Callable
 from typing import Any, Protocol, TypeVar, overload
 
+import redis
 from celery import Celery, Task
 from celery.app import trace
 from celery.exceptions import Reject
@@ -353,34 +354,44 @@ class TaskFn(Protocol[R_co]):
 
 
 # acks_late + reject_on_worker_lost redeliver a message whose task kills its worker
-# (OOM, segfault, hard time limit). Without a cap such a message crash-loops the
-# worker that serves every ingest queue.
-MAX_DELIVERIES = 3
+# (OOM, segfault, hard time limit) or is cut off by a cold shutdown. Without a cap
+# such a message crash-loops the worker that serves every ingest queue. One more than
+# jobs.MAX_TASK_STARTS, so a tracked task's own guard, which fails its job and notifies,
+# goes first; this catches untracked tasks, and tracked ones whose job tracking failed.
+MAX_DELIVERIES = 4
 DELIVERIES_KEY = "celery-deliveries:{}"
-DELIVERIES_TTL_SECONDS = 7 * 24 * 3600
+# Redelivery follows a lost worker within minutes, so a day only spans unrelated restarts.
+DELIVERIES_TTL_SECONDS = 24 * 3600
 
 
 def record_delivery(task_id: str) -> int:
     """Counts a start of `task_id`; how many starts its message has had."""
     key = DELIVERIES_KEY.format(task_id)
-    redis = get_redis()
-    count = int(redis.incr(key))
-    redis.expire(key, DELIVERIES_TTL_SECONDS)
-    return count
+    pipe = get_redis().pipeline()
+    pipe.incr(key)
+    pipe.expire(key, DELIVERIES_TTL_SECONDS)
+    count, _ = pipe.execute()
+    return int(count)
 
 
 class DeliveryLimitedTask(Task):
     """Drops a message once its task has started MAX_DELIVERIES times without the
     worker surviving it. A finished run (success, failure or retry) clears the count
-    in task_postrun, so only starts the worker died in add up."""
+    in task_postrun, so only starts the worker died in add up. A dropped task's
+    result stays PENDING. Without Redis the count is skipped and the task runs."""
 
     def before_start(self, task_id: str, args: Any, kwargs: Any) -> None:
         if self.request.is_eager:
             return
-        if record_delivery(task_id) <= MAX_DELIVERIES:
+        try:
+            starts = record_delivery(task_id)
+        except redis.RedisError:
+            logger.exception("Could not count the starts of task %s; running it", task_id)
+            return
+        if starts <= MAX_DELIVERIES:
             return
         logger.error(
-            "Dropping task %s (%s): its worker died in each of its last %d starts",
+            "Dropping task %s (%s): its worker died or was stopped in each of its last %d starts",
             task_id, self.name, MAX_DELIVERIES,
         )
         raise Reject("worker died in every start", requeue=False)
@@ -701,7 +712,10 @@ def drop_causing_run(task: Any = None, **_):
 def forget_deliveries(task_id: str | None = None, task: Any = None, **_):
     if task_id is None or task is None or task.request.is_eager:
         return
-    get_redis().delete(DELIVERIES_KEY.format(task_id))
+    try:
+        get_redis().delete(DELIVERIES_KEY.format(task_id))
+    except redis.RedisError:
+        logger.exception("Could not clear the start count of task %s", task_id)
 
 
 @after_setup_logger.connect
