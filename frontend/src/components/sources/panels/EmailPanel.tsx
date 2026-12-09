@@ -106,7 +106,7 @@ export const EmailPanel = () => {
               ]}
               onToggleActive={() => handleToggleActive(account)}
               additionalActions={
-                <Button size="sm" aria-pressed={account.send_enabled} title="Allow email to be sent from this account: notifications, password resets and the email_send tool"
+                <Button size="sm" title="Allow email to be sent from this account: notifications, password resets and the email_send tool"
                   onClick={() => handleToggleSend(account)}>
                   {account.send_enabled ? 'Sending on' : 'Sending off'}
                 </Button>

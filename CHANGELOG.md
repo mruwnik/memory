@@ -36,7 +36,7 @@ a new, empty `## Unreleased` above it.
 None
 
 ### Manual steps
-None
+- If `PASSWORD_RESET_FROM_EMAIL` is set, turn sending back on for that account (Sources → Email, the "Sending off" toggle on its row). Until then password reset is unavailable, and nothing says why. Do the same for any account that should send notification email or mail from the `email_send` tool.
 
 ### Other changes for operators
 - Existing MCP clients keep their full access (their users' scopes) through the upgrade; only clients registered afterwards get the default scopes. An admin sets that default on the Server settings page (MCP clients card), or an operator sets `MCP_CLIENT_DEFAULT_SCOPES` (comma-separated scopes, e.g. `read,write`), which locks it there. To narrow a client that's already connected, its user or an admin edits it on the MCP clients page.
