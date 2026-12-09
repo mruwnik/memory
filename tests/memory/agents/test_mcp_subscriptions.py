@@ -29,7 +29,7 @@ SPEC = {"system_prompt": "x", "model": "anthropic/m", "reasoning": "high"}
 FILTER = {"filter": {"tags_any": ["ai"]}}
 CRON = {"cron": "0 9 * * *"}
 NOTIFY = {"notify": {"channel": "email", "target": "a@example.com", "message": "hi", "subject": "Daily ping"}}
-ALL_SCOPES = ["agents", "agents:work", "schedule", "schedule:write", "read"]
+ALL_SCOPES = ["agents", "agents:work", "schedule", "schedule:write", "read", "email:write", "slack:write"]
 
 
 @pytest.fixture(autouse=True)
@@ -491,6 +491,17 @@ async def test_enabled_subscriptions_are_capped_per_user(
         (["agents:work"], {"handler": {"queue": "q"}, "source": FILTER}, "needs the 'read' scope"),
         (["agents:work", "read"], {"handler": {"agent": "echo"}, "source": FILTER}, "needs the 'agents' scope"),
         (["agents:work", "read"], {"handler": NOTIFY, "source": CRON}, "needs the 'schedule:write' scope"),
+        (["schedule:write"], {"handler": NOTIFY, "source": CRON}, "needs the 'email:write' scope"),
+        (
+            ["schedule:write", "email:write"],
+            {"handler": {"notify": {"channel": "slack", "target": "C1", "message": "hi"}}, "source": CRON},
+            "needs the 'slack:write' scope",
+        ),
+        (
+            ["schedule:write", "slack:write"],
+            {"handler": {"notify": {"channel": "discord", "target": "1", "message": "hi"}}, "source": CRON},
+            "needs the 'discord:write' scope",
+        ),
         (["schedule:write"], {"handler": {"queue": "q"}, "source": FILTER}, "needs the 'agents:work' scope"),
         (["schedule:write"], {"handler": {"agent": "echo"}, "source": CRON | {"input": "x"}}, "needs the 'agents' scope"),
         (["agents"], {"handler": {"agent": "echo"}, "source": CRON | {"input": "x"}}, "needs the 'schedule:write' scope"),

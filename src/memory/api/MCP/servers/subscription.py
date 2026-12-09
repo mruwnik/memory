@@ -67,17 +67,18 @@ from memory.common.db.connection import DBSession, busy_after_lock_timeout, make
 from memory.common.db.models import (
     AgentDefinition,
     AgentRun,
-    Subscription,
-    Delivery,
     APIKey,
+    Delivery,
     Event,
     SourceItem,
+    Subscription,
     User,
 )
 from memory.common.db.models.agents import iso
 from memory.common.db.models.events import NOT_COLLECTED, RAW, TICK, TIMER
 from memory.common.pydantic_errors import plain
 from memory.common.scopes import (
+    CHANNEL_WRITE_SCOPES,
     SCOPE_ADMIN,
     SCOPE_AGENTS,
     SCOPE_AGENTS_WORK,
@@ -220,7 +221,7 @@ def notify_handler(db: DBSession, fields: dict[str, Any]) -> dict[str, Any]:
         notify = Notify.model_validate(fields | {"target": resolve_and_validate_target(db, user, channel, target)})
     except ValidationError as e:
         raise ValueError(f"invalid notify handler: {plain(e)}") from e
-    return {"notify": notify.model_dump(exclude_none=True)}
+    return {"notify": notify.model_dump(exclude_none=True, exclude_defaults=True)}
 
 
 async def checked_handler(
@@ -239,6 +240,9 @@ async def checked_handler(
         need(scopes, "a notify handler", SCOPE_SCHEDULE_WRITE)
         if not isinstance(value, dict):
             raise ValueError("a notify handler is {channel, target, message, subject}")
+        # It sends as the user to a target of the caller's choosing, as the channel's send tool does.
+        if (channel := value.get("channel")) in CHANNEL_WRITE_SCOPES:
+            need(scopes, f"a {channel} notify handler", CHANNEL_WRITE_SCOPES[channel])
         return notify_handler(db, value), None, None
     need(scopes, "an agent handler", SCOPE_AGENTS)
     if isinstance(value, str):

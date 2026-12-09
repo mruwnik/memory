@@ -43,6 +43,7 @@ from memory.common.discord_data import (
     discord_channel_for_target,
 )
 from memory.common.notify_delivery import NotificationParams, deliver_notification
+from memory.common.scopes import CHANNEL_WRITE_SCOPES, SCOPE_NOTIFY, has_scope
 
 logger = logging.getLogger(__name__)
 
@@ -178,6 +179,8 @@ class Notify(BaseModel):
     subject: str | None = None
     discord_bot_id: int | None = None
     from_address: str | None = None
+    # Set only by meta_notify_user, whose target is the owner's own: it needs notify, not the channel's write scope.
+    to_owner: bool = False
 
     def params(self, user_id: int) -> NotificationParams:
         extra = {
@@ -251,11 +254,19 @@ def bound_key(db: DBSession, target: Target) -> APIKey | None:
 
 
 def check_notify_target(db: DBSession, owner: User, key: APIKey | None, notify: Notify) -> None:
-    """Only Discord targets depend on a key's scopes: admins may DM anyone, others
-    whom their bots have seen."""
-    if key is None or notify.channel != "discord":
+    """A key that set this up must still hold the scope sending needs: notify for a
+    message to its owner, else the channel's write scope, as the channel's send tool.
+    Discord targets also depend on its scopes: admins may DM anyone, others whom
+    their bots have seen."""
+    if key is None:
         return
-    caller = UserProxy.from_user(owner, scopes=credential_scopes(owner, key))
+    scopes = credential_scopes(owner, key)
+    needed = SCOPE_NOTIFY if notify.to_owner else CHANNEL_WRITE_SCOPES[notify.channel]
+    if not has_scope(scopes, needed):
+        raise PrincipalRevoked(f"the API key that set this up lacks the {needed} scope")
+    if notify.channel != "discord":
+        return
+    caller = UserProxy.from_user(owner, scopes=scopes)
     channel = discord_channel_for_target(db, notify.target)
     if channel is None and not notify.target.isdigit():
         raise ValueError("its Discord target is not a channel or user id")

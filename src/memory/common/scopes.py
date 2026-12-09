@@ -120,6 +120,9 @@ EXTERNAL_WRITE_SCOPES = frozenset(
     }
 )
 
+# The scope that lets a caller send as the user on each notify channel.
+CHANNEL_WRITE_SCOPES = {"email": SCOPE_EMAIL_WRITE, "slack": SCOPE_SLACK_WRITE, "discord": SCOPE_DISCORD_WRITE}
+
 # ---------------------------------------------------------------------------
 # Metadata for UI display — grouped by category.
 # ---------------------------------------------------------------------------

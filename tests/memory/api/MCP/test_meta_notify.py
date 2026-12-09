@@ -102,7 +102,7 @@ async def test_notify_user_reads_a_naive_time_in_the_users_timezone(
     )
     assert timer.handler == {"notify": {
         "channel": "discord", "target": "123456789", "message": "**Hi**\n\nbody", "subject": "Hi",
-        "discord_bot_id": 7,
+        "discord_bot_id": 7, "to_owner": True,
     }}
 
 

@@ -339,6 +339,7 @@ async def notify_user(
                     "subject": subject,
                     "discord_bot_id": extra_data.get("discord_bot_id"),
                     "from_address": extra_data.get("from_address"),
+                    "to_owner": True,
                 }
             )
             token = get_access_token()

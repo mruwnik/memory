@@ -343,6 +343,36 @@ def test_a_revoked_key_fails_the_tick_and_trips_the_subscription_once(db_session
     assert told == [f"Subscription paused: {subscription.name}"]
 
 
+@pytest.mark.parametrize("channel, target", [("email", "a@example.com"), ("slack", "C1"), ("discord", "1")])
+def test_a_key_without_the_channels_write_scope_sends_nothing(db_session, regular_user, sent, channel, target):
+    regular_user.scopes = ["*"]
+    key = APIKey.create(user_id=regular_user.id, name="k", scopes=["schedule", "schedule:write"])
+    db_session.add(key)
+    db_session.commit()
+    handler = {"notify": {"channel": channel, "target": target, "message": "hi"}}
+    event = timer(db_session, regular_user, datetime.now(UTC), handler=handler, api_key_id=key.id, via_api_key=True)
+
+    clock.send_time_notify(event.id)
+
+    db_session.refresh(event)
+    assert (sent, event.result["status"]) == ([], "failed")
+    assert f"{channel}:write" in event.result["error"]
+
+
+def test_a_key_with_notify_sends_its_owner_a_reminder(db_session, regular_user, sent):
+    regular_user.scopes = ["notify"]
+    key = APIKey.create(user_id=regular_user.id, name="k", scopes=["notify"])
+    db_session.add(key)
+    db_session.commit()
+    handler = {"notify": {"channel": "email", "target": "me@example.com", "message": "hi", "to_owner": True}}
+    event = timer(db_session, regular_user, datetime.now(UTC), handler=handler, api_key_id=key.id, via_api_key=True)
+
+    clock.send_time_notify(event.id)
+
+    db_session.refresh(event)
+    assert (len(sent), event.result["status"]) == (1, "sent")
+
+
 def test_a_failed_timer_tells_its_owner(db_session, regular_user, monkeypatch, told):
     monkeypatch.setattr(clock, "deliver_notification", lambda p: False)
     event = timer(db_session, regular_user, datetime.now(UTC) - timedelta(seconds=1))
@@ -366,7 +396,8 @@ def test_a_late_reminder_says_when_it_was_due(db_session, regular_user, sent):
 
 
 def test_a_discord_target_that_is_no_id_fails_cleanly(db_session, regular_user, sent):
-    key = APIKey.create(user_id=regular_user.id, name="k", scopes=["schedule"])
+    regular_user.scopes = ["schedule", "discord:write"]
+    key = APIKey.create(user_id=regular_user.id, name="k", scopes=["schedule", "discord:write"])
     db_session.add(key)
     db_session.commit()
     handler = {"notify": {"channel": "discord", "target": "general", "message": "hi"}}
