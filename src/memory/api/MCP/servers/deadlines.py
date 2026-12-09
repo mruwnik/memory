@@ -151,13 +151,15 @@ async def list_upcoming(
 @visible_when(require_scopes(SCOPE_ORGANIZER), has_items(Deadline))
 async def fetch(deadline_id: int) -> dict[str, Any]:
     """
-    Get a single deadline by ID, including its attached SourceItem IDs.
+    Get a single deadline by ID, including its attached SourceItems.
 
     Args:
         deadline_id: The deadline ID.
 
-    Returns: the deadline payload plus untrusted, the tag of the blocks holding text
-    people wrote (title, description, tags). Raises when it is missing or not readable.
+    Returns: the deadline payload plus attachments ({id, modality, title} for each
+    attached item you can read) and untrusted, the tag of the blocks holding text
+    people wrote (title, description, tags, attachment titles). Raises when it is
+    missing or not readable.
     """
     user = require_user()
     with make_session() as session:
@@ -174,8 +176,27 @@ async def fetch(deadline_id: int) -> dict[str, Any]:
             if not user_can_access(user, deadline, project_roles):
                 raise LookupError(f"Deadline {deadline_id} not found")
 
+        # A shared deadline can carry items this viewer can't read.
+        attachments = fetch_accessible_source_items(
+            session,
+            [a.id for a in deadline.attachments],
+            build_mcp_user_access_filter(session, user),
+        )
         tag = new_tag()
-        return {"untrusted": preamble(tag)} | wrapped_deadline(tag, deadline)
+        return (
+            {"untrusted": preamble(tag)}
+            | wrapped_deadline(tag, deadline)
+            | {
+                "attachments": [
+                    wrap_fields(
+                        tag,
+                        {"id": a.id, "modality": a.modality, "title": a.title},
+                        {"title"},
+                    )
+                    for a in attachments
+                ]
+            }
+        )
 
 
 @deadlines_mcp.tool()

@@ -221,6 +221,35 @@ async def test_fetch_returns_deadline(
 
 
 @pytest.mark.asyncio
+async def test_fetch_lists_only_attachments_the_viewer_can_read(
+    db_session, regular_user, user_session, regular_user_other_creator_item
+):
+    readable = SourceItem(
+        modality="doc",
+        sha256=create_content_hash("readable-attachment"),
+        content="readable",
+        filename="brief.pdf",
+        sensitivity="public",
+    )
+    db_session.add(readable)
+    db_session.commit()
+
+    with mcp_auth_context(user_session.token):
+        created = await get_fn(create)(title="t", date="2026-09-01")
+    deadline = db_session.get(Deadline, created["id"])
+    deadline.attachments = [readable, regular_user_other_creator_item]
+    db_session.commit()
+
+    with mcp_auth_context(user_session.token):
+        result = await get_fn(fetch)(deadline_id=created["id"])
+
+    assert in_block(result, result["attachments"][0]["title"])
+    assert unwrapped(result)["attachments"] == [
+        {"id": readable.id, "modality": "doc", "title": "brief.pdf"}
+    ]
+
+
+@pytest.mark.asyncio
 async def test_fetch_missing_raises(db_session, admin_session):
     with mcp_auth_context(admin_session.token), pytest.raises(LookupError, match="not found"):
         await get_fn(fetch)(deadline_id=99999)
