@@ -13,6 +13,7 @@ from memory.common.discord_data import discord_target_is_channel, get_user_bots
 from memory.common.email_sender import (
     PASSWORD_RESET_HEADER,
     get_account_by_address,
+    password_reset_sender,
     get_user_email_accounts,
     prepare_send_config,
     send_email,
@@ -184,8 +185,12 @@ def send_via_email(params: NotificationParams) -> bool:
     from_address = params.data.get("from_address")
 
     with make_session() as session:
-        # Only mailboxes the user enabled sending from, as for email_send.
-        if from_address:
+        # Only mailboxes the user enabled sending from, as for email_send. Reset mail
+        # is the exception: it goes out from the system reset sender, switch or not.
+        reset_sender = params.data.get("password_reset") and password_reset_sender(session)
+        if reset_sender and reset_sender.user_id == params.user_id and reset_sender.email_address == from_address:
+            account = reset_sender
+        elif from_address:
             account = get_account_by_address(session, params.user_id, from_address)
         else:
             account = next(

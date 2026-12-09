@@ -44,26 +44,25 @@ def reset_requests(no_celery_dispatch):
     return [c for c in no_celery_dispatch.call_args_list if c.args[0] == SEND_NOTIFICATION]
 
 
-def test_available_when_a_send_enabled_sender_exists(client, mail_configured):
+@pytest.mark.parametrize("send_enabled", [True, False])
+def test_available_whatever_the_senders_own_send_switch(client, db_session, mail_configured, send_enabled):
+    mail_configured.send_enabled = send_enabled
+    db_session.commit()
+
     assert client.get("/auth/password-reset").json() == {"available": True}
 
 
 @pytest.mark.parametrize(
-    "setting, send_enabled, secret",
+    "setting, secret",
     [
-        ("", True, "s" * 32),
-        ("other@example.com", True, "s" * 32),
-        (SENDER, False, "s" * 32),
-        (SENDER, True, None),
+        ("", "s" * 32),
+        ("other@example.com", "s" * 32),
+        (SENDER, None),
     ],
 )
-def test_unavailable_without_a_usable_sender(
-    client, db_session, mail_configured, monkeypatch, setting, send_enabled, secret
-):
+def test_unavailable_without_a_usable_sender(client, mail_configured, monkeypatch, setting, secret):
     monkeypatch.setattr(settings, "PASSWORD_RESET_FROM_EMAIL", setting)
     monkeypatch.setattr(settings, "TRANSFER_TOKEN_SECRET", secret)
-    mail_configured.send_enabled = send_enabled
-    db_session.commit()
 
     assert client.get("/auth/password-reset").json() == {"available": False}
     response = client.post("/auth/password-reset/request", json={"email": "forgetful@example.com"})

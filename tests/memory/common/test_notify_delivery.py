@@ -3,7 +3,7 @@ from unittest.mock import Mock
 
 import pytest
 
-from memory.common import notify_delivery
+from memory.common import notify_delivery, settings
 from memory.common.db.models.discord import DiscordBot, DiscordChannel, DiscordServer
 from memory.common.db.models.slack import SlackApp, SlackChannel, SlackUserCredentials, SlackWorkspace
 from memory.workers.tasks import notifications
@@ -205,6 +205,36 @@ def test_email_notifications_go_only_through_a_send_enabled_mailbox(
     )
 
     assert (delivered, outbox) == (send_enabled, sent)
+
+
+@pytest.mark.parametrize(
+    "reset_sender, password_reset, sent",
+    [
+        ("me@example.com", True, ["you@example.com"]),
+        ("me@example.com", False, []),
+        ("", True, []),
+        ("other@example.com", True, []),
+    ],
+)
+def test_reset_mail_goes_out_from_the_reset_sender_even_with_its_sending_off(
+    monkeypatch, db_session, regular_user, add_sending_email, reset_sender, password_reset, sent
+):
+    account = add_sending_email(regular_user, "me@example.com")
+    account.send_enabled = False
+    db_session.commit()
+    monkeypatch.setattr(settings, "PASSWORD_RESET_FROM_EMAIL", reset_sender)
+    outbox = []
+    monkeypatch.setattr(notify_delivery, "prepare_send_config", lambda session, account: account.id)
+    monkeypatch.setattr(
+        notify_delivery, "send_email", lambda config, to, **kw: outbox.extend(to) or Mock(success=True)
+    )
+    data = {"from_address": "me@example.com", "password_reset": password_reset}
+
+    notify_delivery.send_via_email(
+        make_notification_params("email", "you@example.com", user_id=regular_user.id, data=data)
+    )
+
+    assert outbox == sent
 
 
 @pytest.mark.parametrize(

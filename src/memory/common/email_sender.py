@@ -15,7 +15,7 @@ from typing import Any
 from googleapiclient.discovery import build
 from googleapiclient.errors import HttpError
 
-from memory.common import mail_connect
+from memory.common import mail_connect, settings
 from memory.common.db.connection import DBSession
 from memory.common.db.models import EmailAccount, GoogleAccount
 
@@ -512,6 +512,19 @@ def get_user_email_accounts(
     if send_enabled_only:
         query = query.filter(EmailAccount.send_enabled.is_(True))
     return query.all()
+
+
+def password_reset_sender(session: DBSession) -> EmailAccount | None:
+    """The account PASSWORD_RESET_FROM_EMAIL names. It is a system sender: reset mail
+    goes out from it whatever its own send switch says, which governs only email_send
+    and notifications."""
+    if not settings.PASSWORD_RESET_FROM_EMAIL:
+        return None
+    return (
+        session.query(EmailAccount)
+        .filter(EmailAccount.email_address == settings.PASSWORD_RESET_FROM_EMAIL)
+        .first()
+    )
 
 
 def get_account_by_address(

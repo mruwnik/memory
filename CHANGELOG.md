@@ -30,7 +30,7 @@ a new, empty `## Unreleased` above it.
 - On the MCP clients page, only an admin sees who else signs in through a shared client; other users see only themselves listed.
 - Changing an MCP client's scopes and deleting a client are recorded in the audit log (`mcp_client.update`, `mcp_client.delete`), alongside the `settings.update` record a change to the default client scopes already makes.
 - Any registration whose redirect is the web UI's callback counts as a web UI client, since the server can't tell the real frontend's registration from a copy of it. An admin can therefore delete such a client, except the one they are signed in through; no one can narrow one.
-- Email accounts no longer send email unless their owner turns sending on. Upgrading turns sending off on every existing account; turn it back on with the new "Sending off" toggle on each account's row in Sources → Email. Until then notifications, password resets and the `email_send` tool have no mailbox to send from.
+- Email accounts no longer send email unless their owner turns sending on. Upgrading turns sending off on every existing account; turn it back on with the new "Sending off" toggle on each account's row in Sources → Email. Until then notifications and the `email_send` tool have no mailbox to send from. Password reset mail is not affected: the `PASSWORD_RESET_FROM_EMAIL` account is a system sender and sends reset links whatever its own toggle says.
 - `deadlines_list_upcoming` with `include_past` reaches back only `days` days, as far as it looks ahead, and deadline `attachment_ids` list only items the caller can read.
 - Deadlines carry `editable` (creator or admin). The Deadlines page offers Edit, Delete and Detach only on those, and says when a listing hits its 500-deadline limit.
 - A task whose worker process dies while running it (out of memory, a crash, the hard time limit, or a worker stopped mid-task) is dropped after four such starts instead of being redelivered forever, which crash-looped the worker serving every ingest queue. Tasks tracked as jobs keep their own limit of three, which fails the job and notifies; this covers the rest. Each drop logs an ERROR with the task's name and id.
@@ -45,7 +45,6 @@ a new, empty `## Unreleased` above it.
 None
 
 ### Manual steps
-- If `PASSWORD_RESET_FROM_EMAIL` is set, turn sending back on for that account (Sources → Email, the "Sending off" toggle on its row). Until then password reset is unavailable, and nothing says why. Do the same for any account that should send notification email or mail from the `email_send` tool.
 - Grant `notify` to users and MCP clients that send themselves notifications (agents calling `meta_notify_user` included), `github:write` to those that create GitHub repos or milestones or set milestone due dates through `projects_upsert`, and `agents:servers` to those that manage agents' outside MCP servers. Holders of `*` need nothing.
 - Grant `email:write`, `slack:write` or `discord:write` to API keys and MCP clients whose cron or timer notify subscriptions send on that channel; the ones an API key set up fail at their next send until it holds the scope.
 - Grant `calendar:write` to users and MCP clients that should create calendar events; only `*` has it after the upgrade.

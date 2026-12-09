@@ -452,7 +452,7 @@ Configuration lives in `.env` (or environment variables on the host). LLM featur
 | --------------------------------- | -------------------- | -------------------------------------------------------------- |
 | `SERVER_URL`                      | `http://localhost:8000` | Public origin; used for OAuth redirects, CORS, cookies      |
 | `ENABLE_MODULES`, `DISABLE_MODULES` | unset (all modules off) | Comma-separated modules to turn on or off, locking them on the settings page: `multi_user`, `teams` (see Modules) |
-| `PASSWORD_RESET_FROM_EMAIL`       | unset (reset off)    | Address of an admin-owned, send-enabled email account that mails "Forgot password?" links; its owner can read every link |
+| `PASSWORD_RESET_FROM_EMAIL`       | unset (reset off)    | Address of an admin-owned email account that mails "Forgot password?" links, whether or not sending is on for it; its owner can read every link |
 | `DB_HOST`, `DB_PORT`              | `postgres` / `5432`  | PostgreSQL — set to `localhost` / `15432` for host-side dev   |
 | `REDIS_HOST`, `REDIS_PORT`        | `redis` / `6379`     | Celery broker + cache                                          |
 | `QDRANT_HOST`, `QDRANT_PORT`      | `qdrant` / `6333`    | Vector store (workers also accept `QDRANT_URL` for the full URL)|

@@ -18,7 +18,7 @@ from memory.common.crypto import same_secret
 from memory.common.db.connection import get_session
 from memory.common.db.models import EmailAccount, HumanUser
 from memory.common.db.models.users import hash_password
-from memory.common.email_sender import PASSWORD_RESET_SUBJECT
+from memory.common.email_sender import PASSWORD_RESET_SUBJECT, password_reset_sender
 from memory.common.rate_limit import check_rate_limit_spec, rate_limit_key
 
 logger = logging.getLogger(__name__)
@@ -52,14 +52,7 @@ def sender_account(db: Session) -> EmailAccount | None:
     """The account reset mail goes out from, or None when reset is unavailable."""
     if not settings.PASSWORD_RESET_FROM_EMAIL or not settings.TRANSFER_TOKEN_SECRET:
         return None
-    account = (
-        db.query(EmailAccount)
-        .filter(
-            EmailAccount.email_address == settings.PASSWORD_RESET_FROM_EMAIL,
-            EmailAccount.send_enabled.is_(True),
-        )
-        .first()
-    )
+    account = password_reset_sender(db)
     if account is None:
         return None
     # Its owner controls the SMTP server and Sent folder, so sees every reset link.
