@@ -1,8 +1,8 @@
 """Email accounts no longer send by default, and every existing account stops
 sending until its owner turns Send back on.
 
-Revision ID: 20270115_email_send_off
-Revises: 20270114_oauth_client_state
+Revision ID: 20270117_email_send_off
+Revises: 20270116_session_oauth_client
 Create Date: 2026-12-09
 """
 
@@ -12,8 +12,8 @@ import sqlalchemy as sa
 from alembic import op
 
 
-revision: str = "20270115_email_send_off"
-down_revision: Union[str, None] = "20270114_oauth_client_state"
+revision: str = "20270117_email_send_off"
+down_revision: Union[str, None] = "20270116_session_oauth_client"
 branch_labels: Union[str, Sequence[str], None] = None
 depends_on: Union[str, Sequence[str], None] = None
 

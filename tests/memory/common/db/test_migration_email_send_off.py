@@ -10,7 +10,7 @@ from sqlalchemy import text
 
 def load_migration():
     path = (
-        Path(__file__).parents[4] / "db/migrations/versions/20270115_email_send_off.py"
+        Path(__file__).parents[4] / "db/migrations/versions/20270117_email_send_off.py"
     )
     spec = importlib.util.spec_from_file_location("email_send_off_migration", path)
     assert spec is not None and spec.loader is not None
