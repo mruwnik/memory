@@ -3,8 +3,9 @@ import logging
 from collections.abc import Callable
 from typing import Any, Protocol, TypeVar, overload
 
-from celery import Celery
+from celery import Celery, Task
 from celery.app import trace
+from celery.exceptions import Reject
 from celery.result import EagerResult
 from celery.schedules import crontab
 from kombu.utils.url import safequote
@@ -351,6 +352,40 @@ class TaskFn(Protocol[R_co]):
     def run(self, *args: Any, **kwargs: Any) -> R_co: ...
 
 
+# acks_late + reject_on_worker_lost redeliver a message whose task kills its worker
+# (OOM, segfault, hard time limit). Without a cap such a message crash-loops the
+# worker that serves every ingest queue.
+MAX_DELIVERIES = 3
+DELIVERIES_KEY = "celery-deliveries:{}"
+DELIVERIES_TTL_SECONDS = 7 * 24 * 3600
+
+
+def record_delivery(task_id: str) -> int:
+    """Counts a start of `task_id`; how many starts its message has had."""
+    key = DELIVERIES_KEY.format(task_id)
+    redis = get_redis()
+    count = int(redis.incr(key))
+    redis.expire(key, DELIVERIES_TTL_SECONDS)
+    return count
+
+
+class DeliveryLimitedTask(Task):
+    """Drops a message once its task has started MAX_DELIVERIES times without the
+    worker surviving it. A finished run (success, failure or retry) clears the count
+    in task_postrun, so only starts the worker died in add up."""
+
+    def before_start(self, task_id: str, args: Any, kwargs: Any) -> None:
+        if self.request.is_eager:
+            return
+        if record_delivery(task_id) <= MAX_DELIVERIES:
+            return
+        logger.error(
+            "Dropping task %s (%s): its worker died in each of its last %d starts",
+            task_id, self.name, MAX_DELIVERIES,
+        )
+        raise Reject("worker died in every start", requeue=False)
+
+
 class MemoryCelery(Celery):
     """Celery whose ``task`` decorator is typed, as Celery ships no type hints."""
 
@@ -364,6 +399,7 @@ class MemoryCelery(Celery):
 
 app = MemoryCelery(
     settings.APP_NAME,
+    task_cls=DeliveryLimitedTask,
     broker=get_broker_url(),
     backend=settings.CELERY_RESULT_BACKEND,
 )
@@ -659,6 +695,13 @@ def take_causing_run(task: Any = None, **_):
 def drop_causing_run(task: Any = None, **_):
     if task is not None and (token := getattr(task.request, CAUSING_RUN_TOKEN, None)):
         CAUSING_RUN.reset(token)
+
+
+@task_postrun.connect
+def forget_deliveries(task_id: str | None = None, task: Any = None, **_):
+    if task_id is None or task is None or task.request.is_eager:
+        return
+    get_redis().delete(DELIVERIES_KEY.format(task_id))
 
 
 @after_setup_logger.connect
