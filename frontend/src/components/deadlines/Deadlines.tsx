@@ -1,13 +1,13 @@
 import { useCallback, useEffect, useState } from 'react'
 import { useAuth } from '@/hooks/useAuth'
-import { useDeadlines, type Deadline, type DeadlineAttachment, type DeadlineForm } from '@/hooks/useDeadlines'
+import { DEADLINE_LIMIT, useDeadlines, type Deadline, type DeadlineAttachment, type DeadlineForm } from '@/hooks/useDeadlines'
 import { useNewestRequest } from '@/hooks/useNewestRequest'
 import type { TaskPriority } from '@/hooks/useTasks'
 import { PRIORITY_TONES } from '@/constants/priority'
 import { getUserTimezone } from '@/utils/timezones'
 import {
   Badge, Button, Checkbox, ConfirmButton, EmptyState, ExpandToggle, Field, FieldRow, FormActions, Input, List, LoadingState,
-  Modal, MultiSelect, Page, Row, Select, SubList, Textarea, ToggleGroup, Toolbar, requiredLabel, useActionNotice,
+  Modal, MultiSelect, Notice, Page, Row, Select, SubList, Textarea, ToggleGroup, Toolbar, requiredLabel, useActionNotice,
 } from '@/components/shared/ui'
 
 type Range = '14' | '90' | '365'
@@ -197,6 +197,9 @@ const Deadlines = () => {
         <Checkbox label="Include past" checked={includePast} onChange={e => setIncludePast(e.target.checked)} />
       </Toolbar>
       {notice}
+      {deadlines?.length === DEADLINE_LIMIT && (
+        <Notice tone="warning">Only the first {DEADLINE_LIMIT} are shown. Pick a shorter range{includePast && ' or leave out past ones'} to see the rest.</Notice>
+      )}
       {deadlines?.length === 0
         ? <EmptyState message={`No deadlines in the ${rangeLabel}`} />
         : (
@@ -211,13 +214,13 @@ const Deadlines = () => {
                   {d.tags.map(t => <Badge key={t}>{t}</Badge>)}
                 </>}
                 meta={[longDate(d.date)]}
-                actions={canWrite && <>
+                actions={canWrite && d.editable && <>
                   <Button size="sm" onClick={() => setEditing(d)}>Edit</Button>
                   <ConfirmButton confirm={`Delete "${d.title}"? Attached items are kept.`} onConfirm={() => remove(d)} />
                 </>}
               >
                 {d.description && <p className="text-slate-600 whitespace-pre-wrap">{d.description}</p>}
-                {d.attachment_ids.length > 0 && <Attachments deadline={d} canWrite={canWrite} onDetached={load} />}
+                {d.attachment_ids.length > 0 && <Attachments deadline={d} canWrite={canWrite && d.editable} onDetached={load} />}
               </Row>
             ))}
           </List>

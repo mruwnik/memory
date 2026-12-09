@@ -446,8 +446,7 @@ async def test_regular_user_can_see_own_deadline(
         )
         result = unwrapped(await get_fn(list_upcoming)(days=14))["deadlines"]
 
-    titles = [d["title"] for d in result]
-    assert "mine" in titles
+    assert [(d["title"], d["editable"]) for d in result] == [("mine", True)]
 
 
 @pytest.mark.asyncio
@@ -641,10 +640,13 @@ async def test_list_upcoming_visible_via_team_project_access(
         )
 
     with mcp_auth_context(user_session.token):
-        result = unwrapped(await get_fn(list_upcoming)(days=14))["deadlines"]
+        as_member = unwrapped(await get_fn(list_upcoming)(days=14))["deadlines"]
+    with mcp_auth_context(admin_session.token):
+        as_admin = unwrapped(await get_fn(list_upcoming)(days=14))["deadlines"]
 
-    titles = [d["title"] for d in result]
-    assert "team-visible" in titles
+    # Members see a project's deadlines, but only the creator or an admin may change them.
+    assert [(d["title"], d["editable"]) for d in as_member] == [("team-visible", False)]
+    assert [(d["title"], d["editable"]) for d in as_admin] == [("team-visible", True)]
 
 
 @pytest.mark.asyncio

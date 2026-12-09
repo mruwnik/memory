@@ -13,7 +13,8 @@ export interface Deadline {
   sensitivity: string
   creator_id: number | null
   tags: string[]
-  attachment_ids: number[]
+  attachment_ids: number[]  // only items the caller can read
+  editable: boolean
 }
 
 export interface DeadlineAttachment { id: number; modality: string; title: string | null }
@@ -26,13 +27,16 @@ export interface DeadlineForm {
   tags: string[]
 }
 
+/** The most deadlines one listing returns. */
+export const DEADLINE_LIMIT = 500
+
 const sameTags = (a: string[], b: string[]) => a.length === b.length && a.every((t, i) => t === b[i])
 
 export const useDeadlines = () => {
   const { mcpCall } = useMCP()
 
   const listDeadlines = useCallback(async ({ days, includePast }: { days: number; includePast: boolean }): Promise<Deadline[]> => {
-    const result = await mcpCall<{ deadlines: Deadline[] }[]>('deadlines_list_upcoming', { days, include_past: includePast, limit: 500 })
+    const result = await mcpCall<{ deadlines: Deadline[] }[]>('deadlines_list_upcoming', { days, include_past: includePast, limit: DEADLINE_LIMIT })
     return result[0]?.deadlines ?? []
   }, [mcpCall])
 

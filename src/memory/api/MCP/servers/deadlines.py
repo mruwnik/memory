@@ -72,10 +72,11 @@ def readable_attachments(session, user, deadlines: Sequence[Deadline]) -> set[in
     return {a.id for a in fetch_accessible_source_items(session, ids, access_filter)}
 
 
-def wrapped_deadline(tag: str, deadline: Deadline, readable: set[int]) -> dict[str, Any]:
+def wrapped_deadline(tag: str, user, deadline: Deadline, readable: set[int]) -> dict[str, Any]:
     payload = {
         **deadline.as_payload(),
         "attachment_ids": [a.id for a in deadline.attachments if a.id in readable],
+        "editable": user_can_edit(user, deadline),
     }
     return wrap_fields(tag, payload, DEADLINE_TEXT_FIELDS)
 
@@ -114,7 +115,8 @@ async def list_upcoming(
         limit: Maximum results (default 50, max 500).
         offset: Number of results to skip for pagination (default 0, max 10000).
 
-    Returns: {untrusted, deadlines}: deadlines ordered by date ascending. untrusted
+    Returns: {untrusted, deadlines}: deadlines ordered by date ascending, each with
+    editable (whether you may change it: its creator or an admin). untrusted
     names the tag of the blocks holding text people wrote (title, description, tags).
     """
     days = min(max(days, 1), 365)
@@ -154,7 +156,7 @@ async def list_upcoming(
         tag = new_tag()
         return {
             "untrusted": preamble(tag),
-            "deadlines": [wrapped_deadline(tag, d, readable) for d in deadlines],
+            "deadlines": [wrapped_deadline(tag, user, d, readable) for d in deadlines],
         }
 
 
@@ -167,7 +169,7 @@ async def fetch(deadline_id: int) -> dict[str, Any]:
     Args:
         deadline_id: The deadline ID.
 
-    Returns: the deadline payload plus attachments ({id, modality, title} for each
+    Returns: the deadline payload with editable, plus attachments ({id, modality, title} for each
     attached item you can read) and untrusted, the tag of the blocks holding text
     people wrote (title, description, tags, attachment titles). Raises when it is
     missing or not readable.
@@ -192,7 +194,7 @@ async def fetch(deadline_id: int) -> dict[str, Any]:
         tag = new_tag()
         return (
             {"untrusted": preamble(tag)}
-            | wrapped_deadline(tag, deadline, readable)
+            | wrapped_deadline(tag, user, deadline, readable)
             | {
                 "attachments": [
                     wrap_fields(

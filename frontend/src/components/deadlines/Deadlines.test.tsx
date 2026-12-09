@@ -1,7 +1,7 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
 import { renderWithRouter, screen, waitFor, within } from '@/test/utils'
 import userEvent from '@testing-library/user-event'
-import type { Deadline } from '@/hooks/useDeadlines'
+import { DEADLINE_LIMIT, type Deadline } from '@/hooks/useDeadlines'
 import { resetUserTimezone, setUserTimezone } from '@/utils/timezones'
 import Deadlines from './Deadlines'
 
@@ -14,13 +14,14 @@ const detachItem = vi.fn()
 const hasScope = vi.fn()
 
 vi.mock('@/hooks/useDeadlines', () => ({
+  DEADLINE_LIMIT: 500,
   useDeadlines: () => ({ listDeadlines, getAttachments, createDeadline, updateDeadline, deleteDeadline, detachItem }),
 }))
 vi.mock('@/hooks/useAuth', () => ({ useAuth: () => ({ hasScope }) }))
 
 const makeDeadline = (o: Partial<Deadline> = {}): Deadline => ({
   id: 1, title: 'Grant', date: '2099-01-15', description: null, priority: null, owner_id: null,
-  project_id: null, sensitivity: 'basic', creator_id: 1, tags: [], attachment_ids: [], ...o,
+  project_id: null, sensitivity: 'basic', creator_id: 1, tags: [], attachment_ids: [], editable: true, ...o,
 })
 
 beforeEach(() => {
@@ -93,6 +94,25 @@ describe('Deadlines page', () => {
 
     await waitFor(() => expect(screen.getByRole('button', { name: range })).toHaveAttribute('aria-pressed', 'true'))
     expect((screen.getByRole('checkbox', { name: 'Include past' }) as HTMLInputElement).checked).toBe(past)
+  })
+
+  it("hides changes to a deadline the viewer can't edit", async () => {
+    listDeadlines.mockResolvedValue([makeDeadline({ editable: false, attachment_ids: [3] })])
+    getAttachments.mockResolvedValue([{ id: 3, modality: 'doc', title: 'brief.pdf' }])
+    renderWithRouter(<Deadlines />)
+    await userEvent.setup().click(await screen.findByRole('button', { name: /1 attached item/ }))
+    await screen.findByText('brief.pdf')
+
+    expect(screen.queryByRole('button', { name: 'Edit' })).not.toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: 'Delete' })).not.toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: 'Detach' })).not.toBeInTheDocument()
+  })
+
+  it('says when the list is cut off at the limit', async () => {
+    listDeadlines.mockResolvedValue(Array.from({ length: DEADLINE_LIMIT }, (_, i) => makeDeadline({ id: i })))
+    renderWithRouter(<Deadlines />)
+
+    expect(await screen.findByText(/Only the first 500/)).toBeInTheDocument()
   })
 
   it('creates a deadline from the form', async () => {

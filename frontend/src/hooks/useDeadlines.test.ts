@@ -13,7 +13,7 @@ beforeEach(() => {
 
 const deadline: Deadline = {
   id: 7, title: 'Grant', date: '2027-01-15', description: 'Draft due', priority: 'high',
-  owner_id: null, project_id: null, sensitivity: 'basic', creator_id: 1, tags: ['work'], attachment_ids: [3],
+  owner_id: null, project_id: null, sensitivity: 'basic', creator_id: 1, tags: ['work'], attachment_ids: [3], editable: true,
 }
 const form = { title: 'Grant', date: '2027-01-15', priority: 'high' as const, description: 'Draft due', tags: ['work'] }
 
