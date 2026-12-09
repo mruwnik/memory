@@ -175,7 +175,8 @@ def child_problems(
     workers, which cost nothing; a placement that moves between them would leave the
     parent's budget. Only an owner's saved definition goes to workers, so a run never
     writes the prompt a worker executes, and only one on the may_start list of the
-    parent's own definition: a worker runs it with the worker's tools, not the parent's."""
+    definition of the parent and of each run above it: a worker runs it with the
+    worker's tools, and outside input reaching any of those runs could pick it."""
     problems = []
     if parent.status in TERMINAL_STATUSES:
         problems.append(f"the parent run is {parent.status}")
@@ -191,16 +192,28 @@ def child_problems(
         )
     if spec.placement == "runner_only" and definition is None:
         problems.append("runs started by runs go to workers only as a saved definition")
-    if spec.placement == "runner_only" and definition is not None:
-        starter = parent.definition_id and db.get(AgentDefinition, parent.definition_id)
-        if not starter or definition.id not in starter.may_start:
-            problems.append(
-                f"agent {definition.name!r} isn't on the may_start list of the run's own agent definition"
-            )
+    if spec.placement == "runner_only" and definition is not None and not listed_by_ancestors(
+        db, parent, definition.id
+    ):
+        problems.append(
+            f"agent {definition.name!r} isn't on the may_start list of the agent definition "
+            "of the run and of every run above it"
+        )
     allowed = set(exposed_tools(AgentSpec.model_validate(parent.spec)))
     if extra := [t for t in exposed_tools(spec) if t not in allowed]:
         problems.append(f"tools the parent run doesn't have: {', '.join(extra)}")
     return problems
+
+
+def listed_by_ancestors(db: DBSession, run: AgentRun, definition_id: int) -> bool:
+    """Whether `run` and every run above it have a saved definition listing `definition_id`."""
+    while True:
+        starter = run.definition_id and db.get(AgentDefinition, run.definition_id)
+        if not starter or definition_id not in starter.may_start:
+            return False
+        if run.parent_run_id is None:
+            return True
+        run = db.get_one(AgentRun, run.parent_run_id)
 
 
 def root_of(db: DBSession, run: AgentRun) -> AgentRun:

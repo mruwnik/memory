@@ -423,8 +423,9 @@ async def upsert(
     keep. An omitted description or may_start is kept.
 
     `may_start` lists your definitions (by id or name; stored as ids) that this agent's
-    runs may start as runner_only children with agent_run. A worker runs such a child
-    with its own tools, not this agent's, so none is allowed unless listed here.
+    runs, and the runs they start, may start as runner_only children with agent_run. A
+    worker runs such a child with its own tools, not this agent's, so a run starts one
+    only if its own definition and that of every run above it list it.
     Changing it takes a credential holding all your account's scopes.
 
     `spec` fields: system_prompt, model ("anthropic/claude-sonnet-5-5"), max_output_tokens
@@ -720,7 +721,8 @@ async def run(
     its budget, which it holds until it finishes; a child spec's own max_cost_usd is
     capped at what the run has left, and taking all of it ends the run budget_exceeded.
     A runner_only child, which must be one of your saved definitions on the may_start
-    list of the run's own definition (see agent_upsert), waits for one of
+    list (see agent_upsert) of the run's own definition and of every run above it,
+    waits for one of
     your workers to claim it as any worker run does, costs the run nothing, and keeps
     going when the run ends; cancelling the run cancels it. A server_only child still
     running when the run ends is cancelled, so wait for the ones whose results you need.

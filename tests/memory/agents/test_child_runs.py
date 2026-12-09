@@ -270,6 +270,32 @@ async def test_a_run_cannot_start_a_worker_only_definition_its_own_does_not_list
     assert db_session.query(AgentRun).count() == 1
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "root_may_start,refused",
+    [(lambda shell: [], True), (lambda shell: [shell.id], False)],
+    ids=["root doesn't list it", "root lists it"],
+)
+async def test_every_ancestor_must_list_a_worker_only_child(
+    db_session, admin_user, admin_keys, no_celery_dispatch, root_may_start, refused
+):
+    shell = AgentDefinition(user_id=admin_user.id, name="shell", spec=CHILD | {"placement": "runner_only"})
+    db_session.add(shell)
+    db_session.commit()
+    relay = AgentDefinition(user_id=admin_user.id, name="relay", spec=CHILD, may_start=[shell.id])
+    triage = AgentDefinition(user_id=admin_user.id, name="triage", spec=CHILD, may_start=root_may_start(shell))
+    db_session.add_all([relay, triage])
+    db_session.commit()
+    root = add_run(db_session, admin_user, definition_id=triage.id)
+    middle = add_run(db_session, admin_user, definition_id=relay.id, parent_run_id=root.id, depth=1)
+
+    text, is_error = await call_as_run(
+        mint_session(admin_user.id, 600, None), middle.id, "agent_run", {"input": "go", "agent": "shell"}
+    )
+
+    assert (is_error, "may_start" in text) == (refused, refused)
+
+
 @pytest.mark.parametrize(
     "children,expected",
     [

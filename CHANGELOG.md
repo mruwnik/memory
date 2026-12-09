@@ -23,13 +23,13 @@ a new, empty `## Unreleased` above it.
 ## Unreleased
 
 ### Changes
-- An agent definition lists the worker-only (`runner_only`) definitions its runs may start (`may_start` on `agent_upsert`, by id or name, and "May start on workers" in the agent editor). A run starts a worker-only child only if the child is on its own definition's list, since a worker runs the child with its own tools rather than the parent's; runs of inline specs and prebuilt agents can't start one. Only a credential holding all your account's scopes can change the list.
+- An agent definition lists the worker-only (`runner_only`) definitions its runs may start (`may_start` on `agent_upsert`, by id or name, and "May start on workers" in the agent editor). A run starts a worker-only child only if the child is on the list of its own definition and of the definition of every run above it, since a worker runs the child with its own tools rather than the parent's; a chain with a run of an inline spec or a prebuilt agent anywhere in it can't start one. Only a credential holding all your account's scopes can change the list.
 
 ### Required env vars
 None
 
 ### Manual steps
-- Every list starts empty, so agents whose runs start worker-only children (server agents handing work to Claude Code workers) stop doing so until their owner adds those children to the agent's "May start on workers" (or `agent_upsert(..., may_start=[...])`).
+- Every list starts empty, so agents whose runs start worker-only children (server agents handing work to Claude Code workers) stop doing so until their owner adds those children to the agent's "May start on workers" (or `agent_upsert(..., may_start=[...])`); in a chain of agents, every agent in it must list the worker-only child.
 
 ### Other changes for operators
 None
