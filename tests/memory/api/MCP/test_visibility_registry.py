@@ -179,6 +179,7 @@ TOOL_SCOPES = {
     "meta_notify_user": ("notify",),
     "notes_note_files": ("notes",),
     "notes_upsert": ("notes:write",),
+    "organizer_create_event": ("organizer:write",),  # TODO(710b34c9): calendar write scope
     "organizer_create_task": ("organizer:write",),
     "organizer_fetch": ("organizer",),
     "organizer_list_tasks": ("organizer",),

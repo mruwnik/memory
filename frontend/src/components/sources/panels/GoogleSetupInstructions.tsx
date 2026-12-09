@@ -38,7 +38,7 @@ export const GoogleSetupInstructions = () => {
           <strong>Configure data access.</strong> Under{' '}
           <NewTabLink href="https://console.cloud.google.com/auth/scopes">Data Access</NewTabLink> → Add or remove scopes,
           add userinfo.email and userinfo.profile, plus the read scopes for the services you need:
-          gmail.readonly, calendar.readonly, and drive.readonly. Add gmail.send only if you want Memory to send email.
+          gmail.readonly, calendar.readonly, and drive.readonly. Add gmail.send only if you want Memory to send email, and calendar.events only if you want it to create calendar events.
           Search by these scope names, then update and save. You will choose the integrations again when connecting in Memory.
         </li>
         <li>

@@ -381,7 +381,9 @@ cachetools==8.0.5 \
 caldav==3.7.0 \
     --hash=sha256:41d052f535e3f3e733b84cc455b2f62145aa70097eb7e345697fbe451b5e3db7 \
     --hash=sha256:e121600e858e62c3631b9460167a099685f78f4ffda98b1a96e460c7b252fb45
-    # via -r requirements/requirements-workers.txt
+    # via
+    #   -r requirements/requirements-api.txt
+    #   -r requirements/requirements-workers.txt
 calendaring-config==0.5.0 \
     --hash=sha256:c5e1f6ffaf428a59b0e1373d951eb8e7fd9f49924912e65548cc2803e73a8646 \
     --hash=sha256:ed68ae96a5d9790cdf0ea6a933ddafd617523759a8a3fd273c63a4f3c3dcc41c

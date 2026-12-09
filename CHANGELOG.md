@@ -39,6 +39,7 @@ a new, empty `## Unreleased` above it.
 - A `subscription_upsert` notify handler sends as you to a target the caller picks, so it now needs the channel's write scope (`email:write`, `slack:write` or `discord:write`) as well as `schedule:write`, like `email_send`, `slack_send` and `discord_send_message`. Notify subscriptions and timers set up through an API key stop sending, failing with the scope they lack, once that key no longer holds it. That includes ones set up before this release with `schedule:write` alone, and reminders a key scheduled with `meta_notify_user` before this release. Reminders `meta_notify_user` schedules from now on need only `notify`.
 - Slack apps with token rotation keep working: their 12-hour user tokens are refreshed every half hour shortly before they expire, instead of collection and sending stopping until the workspace is reconnected. A refresh token Slack rejects is dropped, leaving the "reconnect the workspace" message.
 - Every MCP tool now tells clients whether it only reads, whether it may overwrite or remove, whether repeating it changes nothing more, and whether it reaches past memory (MCP tool annotations), so clients can ask before the calls that matter. `github_pr_diff` and `slack_get_channel_history` are marked as reading from outside memory.
+- New MCP tool `organizer_create_event` creates an event in one of the caller's own Google or CalDAV calendars. Attendees are listed but not sent invitations, and the local copy appears with the next calendar task. Google accounts need the new "Calendar (write)" access (`calendar.events`).
 
 ### Required env vars
 None
@@ -47,9 +48,11 @@ None
 - If `PASSWORD_RESET_FROM_EMAIL` is set, turn sending back on for that account (Sources → Email, the "Sending off" toggle on its row). Until then password reset is unavailable, and nothing says why. Do the same for any account that should send notification email or mail from the `email_send` tool.
 - Grant `notify` to users and MCP clients that send themselves notifications (agents calling `meta_notify_user` included), `github:write` to those that create GitHub repos or milestones or set milestone due dates through `projects_upsert`, and `agents:servers` to those that manage agents' outside MCP servers. Holders of `*` need nothing.
 - Grant `email:write`, `slack:write` or `discord:write` to API keys and MCP clients whose cron or timer notify subscriptions send on that channel; the ones an API key set up fail at their next send until it holds the scope.
+- To create events in a Google calendar, add the `https://www.googleapis.com/auth/calendar.events` scope to the Google OAuth consent screen's data access. Each user then re-authorizes their Google account with Calendar (write) on the Sources page.
 
 ### Other changes for operators
 - Existing MCP clients keep their full access (their users' scopes) through the upgrade; only clients registered afterwards get the default scopes. An admin sets that default on the Server settings page (MCP clients card), or an operator sets `MCP_CLIENT_DEFAULT_SCOPES` (comma-separated scopes, e.g. `read,write`), which locks it there. To narrow a client that's already connected, its user or an admin edits it on the MCP clients page.
+- The api image now includes `caldav`, which the api uses to create CalDAV events.
 
 ### Migrations
 - `20270115_oauth_client_scopes`: adds `oauth_client.granted_scopes`, set to `*` (full access) for every existing client.

@@ -9,9 +9,12 @@ from datetime import datetime, timezone
 from typing import Any, Literal
 
 from fastmcp import FastMCP
+from mcp.types import ToolAnnotations
 from sqlalchemy.exc import IntegrityError
 
 from memory.agents.subscription_input import new_tag, preamble, wrap_fields
+from memory.api.calendar_create import NewEvent
+from memory.api.calendar_create import create_event as create_calendar_event
 from memory.api.MCP.access import (
     get_mcp_current_user,
     get_project_roles_by_user_id,
@@ -437,3 +440,60 @@ async def update_task(
             celery_app.send_task(REINGEST_ITEM, args=[task.id, task.type])
         session.refresh(task)
         return task_to_dict(task)
+
+
+def parse_event_time(value: str, field: str) -> datetime:
+    try:
+        return datetime.fromisoformat(value)
+    except ValueError as e:
+        raise ValueError(f"Invalid {field}: expected ISO 8601, got {value!r}") from e
+
+
+@organizer_mcp.tool(annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=False, openWorldHint=True))
+# TODO(710b34c9): gate on the dedicated calendar write scope once it lands
+@visible_when(require_scopes(SCOPE_ORGANIZER_WRITE))
+async def create_event(
+    title: str,
+    start: str,
+    end: str | None = None,
+    all_day: bool = False,
+    location: str | None = None,
+    description: str | None = None,
+    attendees: list[str] | None = None,
+    account: str | None = None,
+    calendar: str | None = None,
+) -> dict[str, Any]:
+    """
+    Create an event in one of the user's own Google or CalDAV calendars.
+    Attendees are listed on the event but are not sent an invitation.
+    The event appears in organizer_upcoming a few seconds later.
+
+    Args:
+        title: The event title.
+        start: ISO 8601 start, e.g. "2027-03-01T15:00" (read in the user's timezone
+            unless it carries an offset) or "2027-03-01" for an all-day event.
+        end: ISO 8601 end. Defaults to an hour after start; for an all-day event,
+            the last day (inclusive), defaulting to the start day.
+        all_day: Whether the event takes whole days rather than a time span.
+        location: Where it happens.
+        description: Notes for the event.
+        attendees: Email addresses to list on the event.
+        account: The calendar account's name or id, when the user has several.
+        calendar: The calendar's name or id. Required when more than one writable
+            calendar is available: the error lists the choices.
+
+    Returns: {account, calendar, event_id}.
+    """
+    user = get_mcp_current_user()
+    if user is None or user.id is None:
+        raise ValueError("Authentication required")
+    event = NewEvent(
+        title=title,
+        start=parse_event_time(start, "start"),
+        end=parse_event_time(end, "end") if end else None,
+        all_day=all_day,
+        location=location,
+        description=description,
+        attendees=attendees or [],
+    )
+    return await asyncio.to_thread(create_calendar_event, user.id, event, account, calendar)

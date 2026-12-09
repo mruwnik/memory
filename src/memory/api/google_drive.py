@@ -328,6 +328,11 @@ AVAILABLE_GOOGLE_SCOPES = {
         "label": "Calendar (read)",
         "description": "Read your calendar events",
     },
+    "calendar_write": {
+        "scope": "https://www.googleapis.com/auth/calendar.events",
+        "label": "Calendar (write)",
+        "description": "Create events in your calendars",
+    },
     "gmail_read": {
         "scope": "https://www.googleapis.com/auth/gmail.readonly",
         "label": "Gmail (read)",
