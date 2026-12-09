@@ -614,7 +614,7 @@ def startable_ids(
     """`entries` as definition ids. Only a full credential may change them: like
     putting an agent on workers, listing one lets runs reach a worker's tools."""
     ids = list(dict.fromkeys(definition_ref(db, user_id, e).id for e in entries))
-    if ids != current and narrowed_credential():
+    if set(ids) != set(current) and narrowed_credential():
         raise ValueError("only a credential holding all your account's scopes can change may_start")
     return ids
 

@@ -251,6 +251,25 @@ async def test_a_run_hands_a_worker_only_definition_to_workers(
     no_celery_dispatch.assert_not_called()
 
 
+@pytest.mark.asyncio
+async def test_a_run_cannot_start_a_worker_only_definition_its_own_does_not_list(
+    db_session, admin_user, admin_keys, no_celery_dispatch
+):
+    db_session.add(AgentDefinition(user_id=admin_user.id, name="shell", spec=CHILD | {"placement": "runner_only"}))
+    starter = AgentDefinition(user_id=admin_user.id, name="starter", spec=CHILD)
+    db_session.add(starter)
+    db_session.commit()
+    parent = add_run(db_session, admin_user, definition_id=starter.id)
+
+    text, is_error = await call_as_run(
+        mint_session(admin_user.id, 600, None), parent.id, "agent_run", {"input": "go", "agent": "shell"}
+    )
+
+    assert is_error
+    assert "may_start" in text
+    assert db_session.query(AgentRun).count() == 1
+
+
 @pytest.mark.parametrize(
     "children,expected",
     [
