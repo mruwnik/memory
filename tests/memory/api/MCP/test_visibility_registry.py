@@ -11,6 +11,7 @@ from memory.api.MCP.base import mcp
 from memory.api.MCP.visibility import get_call_checker, get_required_scopes, get_visibility_checker
 from memory.api.MCP.visibility_middleware import VisibilityMiddleware
 from memory.common.db.models import DiscordBot, EmailAccount, SlackApp, SlackUserCredentials, SlackWorkspace
+from memory.common.scopes import EXTERNAL_WRITE_SCOPES
 
 
 @pytest.mark.asyncio
@@ -213,12 +214,16 @@ EXTERNAL_WRITE_TOOLS = {
 
 
 def test_external_writes_each_need_a_scope_that_allows_nothing_else():
-    external_scopes = set(EXTERNAL_WRITE_TOOLS.values())
     on_external_scopes = {
-        name: scopes for name, scopes in TOOL_SCOPES.items() if external_scopes & set(scopes)
+        name: scopes for name, scopes in TOOL_SCOPES.items() if EXTERNAL_WRITE_SCOPES & set(scopes)
     }
 
     assert on_external_scopes == {name: (scope,) for name, scope in EXTERNAL_WRITE_TOOLS.items()}
+
+
+def test_every_external_write_scope_is_classified():
+    # github:write is checked inside projects_upsert, for the arguments that reach GitHub.
+    assert set(EXTERNAL_WRITE_TOOLS.values()) | {"github:write"} == EXTERNAL_WRITE_SCOPES
 
 
 # Scopes that only grant reading memory itself.

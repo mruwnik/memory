@@ -108,6 +108,18 @@ SCOPE_AGENTS = "agents"  # define and run your own agents
 SCOPE_AGENTS_WORK = "agents:work"  # claim and answer your own runs placed on workers
 SCOPE_AGENTS_SERVERS = "agents:servers"  # connect agents to outside MCP servers
 
+# Scopes that let a caller change something outside memory, each allowing nothing else.
+EXTERNAL_WRITE_SCOPES = frozenset(
+    {
+        SCOPE_EMAIL_WRITE,
+        SCOPE_SLACK_WRITE,
+        SCOPE_DISCORD_WRITE,
+        SCOPE_GITHUB_WRITE,
+        SCOPE_NOTIFY,
+        SCOPE_AGENTS_SERVERS,
+    }
+)
+
 # ---------------------------------------------------------------------------
 # Metadata for UI display — grouped by category.
 # ---------------------------------------------------------------------------
