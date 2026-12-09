@@ -20,7 +20,7 @@ Changes on master collect under `## Unreleased` at the top, in the same
 sections. Cutting a release renames it to `## vX.Y.Z (YYYY-MM-DD)` and starts
 a new, empty `## Unreleased` above it.
 
-## Unreleased
+## v0.7.2 (2026-12-09)
 
 ### Changes
 - The default scopes for newly connected MCP clients moved from Server settings to the top of the MCP clients page, as "Default for new clients" (admins only).
