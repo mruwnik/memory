@@ -20,7 +20,7 @@ Changes on master collect under `## Unreleased` at the top, in the same
 sections. Cutting a release renames it to `## vX.Y.Z (YYYY-MM-DD)` and starts
 a new, empty `## Unreleased` above it.
 
-## Unreleased
+## v0.7.1 (2026-12-09)
 
 ### Changes
 - An agent definition lists the worker-only (`runner_only`) definitions its runs may start (`may_start` on `agent_upsert`, by id or name, and "May start on workers" in the agent editor). A run starts a worker-only child only if the child is on the list of its own definition and of the definition of every run above it, since a worker runs the child with its own tools rather than the parent's; a chain with a run of an inline spec or a prebuilt agent anywhere in it can't start one. Only a credential holding all your account's scopes can change the list.
