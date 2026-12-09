@@ -791,12 +791,17 @@ async def test_verify_token_api_key_is_reusable_and_records_use(db_session):
 async def test_load_access_token_caps_a_client_session_to_the_client_grant(
     db_session, with_state, granted, expected
 ):
+    """Regression: an OAuth-issued session must never widen to its user's scopes.
+
+    A refreshed session has no OAuthState, and rotation removes the refresh token
+    issued with it, so the session itself has to name its client."""
     user = create_test_user(db_session, scopes=["organizer", "people"])
     create_oauth_client(db_session).granted_scopes = granted
     db_session.commit()
-    # A refreshed session has no OAuthState: its refresh token names the client.
     issue = code_exchange_token if with_state else refresh_exchange_token
     token = issue(db_session, user)
+    db_session.query(OAuthRefreshToken).delete()
+    db_session.commit()
 
     result = await SimpleOAuthProvider().load_access_token(token)
 
