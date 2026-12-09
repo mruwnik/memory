@@ -22,7 +22,7 @@ from memory.common.access_control import (
     filter_projects_query,
     user_can_administer_project,
 )
-from memory.common.scopes import SCOPE_PROJECTS, SCOPE_PROJECTS_WRITE
+from memory.common.scopes import SCOPE_GITHUB_WRITE, SCOPE_PROJECTS, SCOPE_PROJECTS_WRITE, has_scope
 from memory.common.db.connection import make_session, released
 from memory.common.db.models import Project, Team
 from memory.common.db.models.sources import GithubAccount
@@ -350,7 +350,8 @@ async def upsert(
                   omit it rather than sending null to leave it unchanged.
         due_on: Project due date in ISO 8601 format (e.g., "2024-12-31T23:59:59Z").
                 On a milestone-backed project the new date is written to the GitHub
-                milestone first.
+                milestone first, which needs the github:write scope, as do
+                create_repo and create_milestone.
         clear_due_on: If true, removes the due date (sets to NULL)
         doc_url: URL to the project's documentation (e.g., Google Doc, Notion page, wiki).
                  An explicit null clears it, like owner_id.
@@ -427,6 +428,8 @@ def save_project(
         user = get_mcp_current_user(session)
         if not user:
             raise PermissionError("Not authenticated")
+        if create_repo or create_milestone:
+            require_github_write(user)
 
         # If milestone provided without repo, require explicit project_id
         if project_id is None and milestone is not None and repo is None:
@@ -734,7 +737,7 @@ def update_project(
                 repo_data, milestone_data = fetch_github_state(client, owner, name, number)
                 # Pushed while nothing is written, so a refusal saves nothing
                 if number is not None and milestone_data is not None:
-                    push_due_on(account, owner, name, number, milestone_data["due_on"], due_on_dt, clear_due_on)
+                    push_due_on(user, account, owner, name, number, milestone_data["due_on"], due_on_dt, clear_due_on)
             apply_github_state(project, repo_data, milestone_data)
         except (RepoArchivedError, RepoMissingError):
             # Persist an archived repo's deactivation explicitly so periodic
@@ -755,6 +758,7 @@ def update_project(
     # their writes must roll back with a refused push, so it can't be released.
     if just_attached and project.repo is not None and project.number is not None:
         push_due_on(
+            user,
             project.repo.account, project.repo.owner, project.repo.name, project.number,
             project.due_on, due_on_dt, clear_due_on,
         )
@@ -899,7 +903,13 @@ async def delete(
         return {"success": True, "deleted_id": project_id}
 
 
+def require_github_write(user: Any) -> None:
+    if not has_scope(user.scopes, SCOPE_GITHUB_WRITE):
+        raise PermissionError(f"Changing a repo or milestone on GitHub needs the {SCOPE_GITHUB_WRITE} scope")
+
+
 def push_due_on(
+    user: Any,
     account: GithubAccount | None,
     owner: str,
     name: str,
@@ -911,9 +921,11 @@ def push_due_on(
     """Send GitHub the milestone's new due date, if this upsert changes it."""
     if clear_due_on:
         if current is not None:
+            require_github_write(user)
             sync_milestone_due_date(account, owner, name, number, None)
         return
     if due_on is not None and not same_day(current, due_on):
+        require_github_write(user)
         sync_milestone_due_date(account, owner, name, number, due_on)
 
 

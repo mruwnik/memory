@@ -71,6 +71,7 @@ SCOPE_NOTES_WRITE = "notes:write"
 SCOPE_REPORTS = "reports"
 SCOPE_REPORTS_WRITE = "reports:write"
 SCOPE_INGEST = "ingest"
+SCOPE_NOTIFY = "notify"
 
 # Integrations
 SCOPE_GITHUB = "github"
@@ -171,6 +172,12 @@ VALID_SCOPES: list[ScopeInfo] = [
         "value": SCOPE_INGEST,
         "label": "Ingest",
         "description": "Add files, pages, and images to the knowledge base",
+        "category": "core",
+    },
+    {
+        "value": SCOPE_NOTIFY,
+        "label": "Notify me",
+        "description": "Send you messages by Discord, Slack or email",
         "category": "core",
     },
     # Integrations

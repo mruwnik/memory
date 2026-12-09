@@ -142,7 +142,7 @@ TOOL_SCOPES = {
     "meta_get_search_defaults": ("read",),
     "meta_get_tags": ("read",),
     "meta_get_user": ("read",),
-    "meta_notify_user": ("write",),
+    "meta_notify_user": ("notify",),
     "notes_note_files": ("notes",),
     "notes_upsert": ("notes:write",),
     "organizer_create_task": ("organizer:write",),
@@ -195,6 +195,25 @@ async def test_every_mounted_tool_requires_exactly_its_pinned_scopes():
     assert {name: get_required_scopes(name) for name in mounted_tools} == {
         name: (scopes,) for name, scopes in TOOL_SCOPES.items()
     }
+
+
+# Tools that change something outside memory, each with the one scope that allows it.
+EXTERNAL_WRITE_TOOLS = {
+    "discord_send_message": "discord:write",
+    "email_send": "email:write",
+    "meta_notify_user": "notify",
+    "slack_add_reaction": "slack:write",
+    "slack_send": "slack:write",
+}
+
+
+def test_external_writes_each_need_a_scope_that_allows_nothing_else():
+    external_scopes = set(EXTERNAL_WRITE_TOOLS.values())
+    on_external_scopes = {
+        name: scopes for name, scopes in TOOL_SCOPES.items() if external_scopes & set(scopes)
+    }
+
+    assert on_external_scopes == {name: (scope,) for name, scope in EXTERNAL_WRITE_TOOLS.items()}
 
 
 # Scopes that only grant reading memory itself.

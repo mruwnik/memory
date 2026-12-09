@@ -38,7 +38,7 @@ from memory.common.dates import now_utc, parse_wall_clock_utc
 from memory.common.celery_app import SEND_NOTIFICATION
 from memory.common.celery_app import app as celery_app
 from memory.common.db.connection import DBSession, make_session
-from memory.common.scopes import SCOPE_READ, SCOPE_WRITE
+from memory.common.scopes import SCOPE_NOTIFY, SCOPE_READ
 from memory.common.notify import (
     CHANNEL_PRIORITY,
     channel_problems,
@@ -258,7 +258,7 @@ async def get_user() -> dict:
 
 
 @meta_mcp.tool()
-@visible_when(require_scopes(SCOPE_WRITE))
+@visible_when(require_scopes(SCOPE_NOTIFY))
 async def notify_user(
     subject: str,
     message: str,

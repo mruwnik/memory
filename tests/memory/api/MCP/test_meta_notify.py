@@ -112,7 +112,7 @@ async def test_a_run_cannot_set_a_timer(mock_channel, db_session, regular_user, 
     mock_channel.return_value = ("discord", "123456789", {"discord_bot_id": 7})
     # The token memory_tools gives a run's tool calls.
     run_token = AccessToken(
-        token=user_session.token, client_id="agent-run", scopes=["write"], claims={RUN_CLAIM: "run-1"}
+        token=user_session.token, client_id="agent-run", scopes=["notify"], claims={RUN_CLAIM: "run-1"}
     )
     context = auth_context_var.set(AuthenticatedUser(run_token))
     try:

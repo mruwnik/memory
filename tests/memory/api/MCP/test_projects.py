@@ -1596,6 +1596,100 @@ def github_milestone_project(db_session):
     return project
 
 
+def milestone_github_client() -> MagicMock:
+    client = MagicMock()
+    client.update_milestone.return_value = {"number": 5}
+    client.get_repo.return_value = {"archived": False}
+    fixed_time = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    client.fetch_milestone.return_value = {
+        "github_id": 111, "number": 5, "title": "v1.0 Release", "description": None,
+        "state": "open", "due_on": None, "github_created_at": fixed_time,
+        "github_updated_at": fixed_time, "closed_at": None,
+    }
+    return client
+
+
+def lead_of_milestone_project(db_session, project) -> str:
+    """The project's session token, its user made lead of the project's team."""
+    token = project._test_session_id
+    user = db_session.get(UserSession, hash_token(token)).user
+    lead = Person(identifier=f"lead-{uuid.uuid4().hex[:8]}", display_name="Lead")
+    db_session.add(lead)
+    db_session.flush()
+    user.person = lead
+    team_id = db_session.execute(
+        project_teams.select().where(project_teams.c.project_id == project.id)
+    ).one().team_id
+    db_session.execute(team_members.insert().values(team_id=team_id, person_id=lead.id, role="lead"))
+    db_session.commit()
+    return token
+
+
+@contextmanager
+def milestone_upsert_as(db_session, token: str, scopes: list[str], client: MagicMock):
+    with (
+        patch(
+            "memory.api.MCP.access.get_access_token",
+            return_value=AccessToken(token=token, client_id="test-client", scopes=scopes),
+        ),
+        patch("memory.api.MCP.servers.projects.make_session", lambda: contextlib.nullcontext(db_session)),
+        patch("memory.common.project.client.GithubClient", return_value=client),
+    ):
+        yield
+
+
+@pytest.mark.asyncio
+async def test_a_milestone_due_date_reaches_github_with_github_write(db_session, github_milestone_project):
+    token = lead_of_milestone_project(db_session, github_milestone_project)
+    client = milestone_github_client()
+
+    with milestone_upsert_as(db_session, token, ["projects:write", "github:write"], client):
+        await get_fn(upsert)(project_id=github_milestone_project.id, due_on="2026-06-15T12:00:00+00:00")
+
+    assert client.update_milestone.called
+
+
+@pytest.mark.asyncio
+async def test_a_milestone_due_date_change_is_refused_without_github_write(db_session, github_milestone_project):
+    token = lead_of_milestone_project(db_session, github_milestone_project)
+    client = milestone_github_client()
+
+    with milestone_upsert_as(db_session, token, ["projects:write"], client):
+        error = await refusal(
+            get_fn(upsert)(project_id=github_milestone_project.id, due_on="2026-06-15T12:00:00+00:00")
+        )
+
+    db_session.expire_all()
+    assert ("github:write" in error, client.update_milestone.called) == (True, False)
+    assert github_milestone_project.due_on is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {"repo": "neworg/newrepo", "create_repo": True},
+        {"repo": "neworg/newrepo", "milestone": "v2.0", "create_milestone": True},
+    ],
+)
+async def test_creating_on_github_needs_github_write(
+    db_session, github_user_session, teams_and_projects, github_account, kwargs
+):
+    token = AccessToken(token=github_user_session.token, client_id="test-client", scopes=["projects:write"])
+
+    with (
+        patch("memory.api.MCP.access.get_access_token", return_value=token),
+        patch("memory.api.MCP.servers.projects.get_github_client") as tool_client,
+        patch("memory.common.project.client.get_github_client") as helper_client,
+    ):
+        error = await refusal(
+            get_fn(upsert)(team_ids=[teams_and_projects["team_alpha"].id], **kwargs)
+        )
+
+    assert "github:write" in error
+    assert (tool_client.called, helper_client.called) == (False, False)
+
+
 @pytest.mark.asyncio
 # GitHub keeps a milestone's date in Pacific time, where midnight UTC is the day before.
 @pytest.mark.parametrize("due_date", ["2026-06-15T12:00:00+00:00", "2026-06-15T00:00:00+00:00"])
