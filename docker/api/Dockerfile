@@ -61,8 +61,8 @@ ENV PYTHONPATH="/app"
 # External MCP servers must never reach the stack's own container networks.
 ENV MCP_BLOCK_CONTAINER_NETWORKS=1
 
-# Code and static assets stay root-owned: kb writes only where it must.
-RUN useradd -m kb
+# Code and static assets stay root-owned: kb reads them and writes only where it must.
+RUN chmod -R a+rX /app && useradd -m kb
 RUN mkdir -p /var/cache/fontconfig /home/kb/.cache/fontconfig && \
     chown -R kb:kb /var/cache/fontconfig /home/kb/.cache/fontconfig /app/memory_files
 

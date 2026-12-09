@@ -22,8 +22,8 @@ RUN pip install --no-cache-dir --no-index --no-build-isolation -e ".[api,workers
 RUN apt-get purge -y gcc python3-dev && apt-get autoremove -y
 
 RUN mkdir -p /app/memory_files
-# Code stays root-owned: kb writes only its files.
-RUN useradd -m -u 1000 kb && chown -R kb:kb /app/memory_files
+# Code stays root-owned: kb reads it and writes only its files.
+RUN chmod -R a+rX /app && useradd -m -u 1000 kb && chown -R kb:kb /app/memory_files
 
 USER kb
 

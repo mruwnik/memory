@@ -20,6 +20,26 @@ Changes on master collect under `## Unreleased` at the top, in the same
 sections. Cutting a release renames it to `## vX.Y.Z (YYYY-MM-DD)` and starts
 a new, empty `## Unreleased` above it.
 
+## v0.6.1 (2026-12-09)
+
+### Changes
+- The api and agents-worker images make their code readable to the user they run as. On an instance whose checkout is written root-only, as `tools/update.sh` does, v0.6.0's api and agents-worker failed to start with `PermissionError` on files under `/app/src`.
+
+### Required env vars
+None
+
+### Manual steps
+- An instance whose update to v0.6.0 left the api or agents-worker failing this way recovers by running the update again, to v0.6.1.
+
+### Other changes for operators
+- The qdrant image makes `step-storage.sh` executable regardless of the checkout's file modes.
+
+### Migrations
+None
+
+### Post-deploy commands
+None
+
 ## v0.6.0 (2026-12-09)
 
 ### Changes
