@@ -482,7 +482,9 @@ async def create_event(
         calendar: The calendar's name or id. Required when more than one writable
             calendar is available: the error lists the choices.
 
-    Returns: {account, calendar, event_id}.
+    Returns: {untrusted, id, account, calendar}: the provider's event id, and the
+    account and calendar it went into. untrusted names the tag of the block
+    holding the calendar's name, which its owner wrote.
     """
     user = get_mcp_current_user()
     if user is None or user.id is None:
@@ -496,4 +498,6 @@ async def create_event(
         description=description,
         attendees=attendees or [],
     )
-    return await asyncio.to_thread(create_calendar_event, user.id, event, account, calendar)
+    created = await asyncio.to_thread(create_calendar_event, user.id, event, account, calendar)
+    tag = new_tag()
+    return {"untrusted": preamble(tag)} | wrap_fields(tag, created, {"calendar"})

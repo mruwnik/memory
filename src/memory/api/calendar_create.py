@@ -6,6 +6,7 @@ EventData a sync would read for it, so the next sync updates that row rather tha
 adding a second one.
 """
 
+import time
 import uuid
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
@@ -23,11 +24,13 @@ from memory.common.dates import as_utc
 from memory.common.db.models import User
 from memory.common.db.models.sources import CalendarAccount
 from memory.parsers.google_drive import refresh_credentials
+from memory.common.safe_http import NetworkPolicy
 from memory.workers.caldav_session import CALDAV_TIMEOUT_SEC, pin_session
 from memory.workers.tasks.calendar import (
     EventData,
     _parse_google_event,
     _serialize_event_data,
+    caldav_error_text,
     parse_vevent,
 )
 
@@ -39,6 +42,8 @@ GOOGLE_WRITE_SCOPES = frozenset({
 })
 GOOGLE_WRITABLE_ROLES = frozenset({"owner", "writer"})
 DEFAULT_DURATION = timedelta(hours=1)
+# One create (discovery, listing, the PUT) holds an api thread at most this long
+CALDAV_CREATE_SECONDS = 60
 RECONNECT_GOOGLE = (
     "The Google account {name!r} can't create events. Reconnect it with "
     "Calendar (write) access, then try again."
@@ -115,13 +120,13 @@ def source(session: Any, account: CalendarAccount) -> Source:
     return Source(account.id, account.name, "google", synced, credentials, can_write)
 
 
-def caldav_principal(url: str, username: str, password: str) -> Any:
+def caldav_principal(url: str, username: str, password: str, policy: NetworkPolicy | None = None) -> Any:
     client = DAVClient(
         url=url, username=username, password=password, timeout=int(CALDAV_TIMEOUT_SEC),
         # Discovery would make requests outside the pinned session.
         enable_rfc6764=False,
     )
-    return pin_session(client).principal()
+    return pin_session(client, policy, deadline=time.monotonic() + CALDAV_CREATE_SECONDS).principal()
 
 
 def google_targets(source: Source, service: Any) -> list[Target]:
@@ -141,16 +146,21 @@ def google_targets(source: Source, service: Any) -> list[Target]:
 
 def caldav_targets(source: Source, principal: Any) -> list[Target]:
     return [
-        Target(source, str(cal.id), cal.name or str(cal.id), cal)
+        Target(source, str(cal.id), cal.name or "Unknown", cal)
         for cal in principal.calendars()
         if not source.synced or str(cal.id) in source.synced
     ]
 
 
+def choose_from(targets: list[Target], calendar: str | None) -> list[Target]:
+    if calendar is None:
+        return targets
+    wanted = calendar.strip().lower()
+    return [t for t in targets if wanted in (t.calendar_id.lower(), t.calendar_name.lower())]
+
+
 def choose(targets: list[Target], calendar: str | None) -> Target:
-    if calendar is not None:
-        wanted = calendar.strip().lower()
-        targets = [t for t in targets if wanted in (t.calendar_id.lower(), t.calendar_name.lower())]
+    targets = choose_from(targets, calendar)
     if len(targets) == 1:
         return targets[0]
     choices = "; ".join(f"{t.calendar_name} (account {t.source.name}, id {t.calendar_id})" for t in targets)
@@ -189,9 +199,10 @@ def insert_google(target: Target, service: Any, event: NewEvent, zone: str) -> E
         # sendUpdates="none": attendees are listed, not emailed
         created = service.events().insert(calendarId=target.calendar_id, body=body, sendUpdates="none").execute()
     except HttpError as e:
-        if e.resp.status == 403:
+        # Google also answers 403 for rate limits and quota, which a reconnect won't fix
+        if e.resp.status == 403 and b"insufficient" in (e.content or b"").lower():
             raise ValueError(RECONNECT_GOOGLE.format(name=target.source.name)) from e
-        raise
+        raise ValueError(f"Google Calendar refused the event (HTTP {e.resp.status})") from e
     return _parse_google_event(created, target.calendar_name, target.calendar_id)
 
 
@@ -214,7 +225,11 @@ def insert_caldav(target: Target, event: NewEvent, zone: str) -> EventData:
     ical.add("prodid", "-//memory//calendar create//EN")
     ical.add("version", "2.0")
     ical.add_component(vevent)
-    target.handle.add_event(ical.to_ical().decode(), no_overwrite=True)
+    try:
+        target.handle.add_event(ical.to_ical().decode(), no_overwrite=True)
+    except Exception as e:
+        # Never the server's own text: it may name internal hosts
+        raise ValueError(caldav_error_text(e)) from e
     return parse_vevent(vevent, target.calendar_id, target.calendar_name, str(vevent["uid"]), zone)
 
 
@@ -225,17 +240,21 @@ def create_event(user_id: int, event: NewEvent, account: str | None, calendar: s
     Makes network calls: run it off the event loop.
     """
     sources, zone = owned_sources(user_id, account)
-    if all(s.calendar_type == "google" and not s.google_can_write for s in sources):
-        raise ValueError(RECONNECT_GOOGLE.format(name=sources[0].name))
-
     targets: list[Target] = []
     services: dict[int, Any] = {}
     for src in sources:
         if src.calendar_type == "caldav" and src.caldav:
-            targets += caldav_targets(src, caldav_principal(*src.caldav))
+            try:
+                targets += caldav_targets(src, caldav_principal(*src.caldav))
+            except Exception as e:
+                raise ValueError(f"{src.name}: {caldav_error_text(e)}") from e
         elif src.calendar_type == "google" and src.google_can_write:
             services[src.account_id] = build("calendar", "v3", credentials=src.google_credentials, cache_discovery=False)
             targets += google_targets(src, services[src.account_id])
+    # A calendar that might be on a Google account without write access
+    unwritable = [s for s in sources if s.calendar_type == "google" and not s.google_can_write]
+    if unwritable and not choose_from(targets, calendar):
+        raise ValueError(RECONNECT_GOOGLE.format(name=unwritable[0].name))
     target = choose(targets, calendar)
 
     if target.source.calendar_type == "google":
@@ -244,4 +263,4 @@ def create_event(user_id: int, event: NewEvent, account: str | None, calendar: s
         stored = insert_caldav(target, event, zone)
     stored = cast(EventData, {**stored, "calendar_ids": [target.calendar_id]})
     celery_app.send_task(SYNC_CALENDAR_EVENT, args=[target.source.account_id, _serialize_event_data(stored)])
-    return {"account": target.source.name, "calendar": target.calendar_name, "event_id": stored.get("external_id")}
+    return {"id": stored.get("external_id"), "account": target.source.name, "calendar": target.calendar_name}

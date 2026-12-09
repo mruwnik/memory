@@ -1,6 +1,11 @@
 """Tests for creating events in a user's own calendars."""
 
+import ipaddress
+import threading
+from collections.abc import Iterator
 from datetime import datetime, timedelta, timezone
+from functools import partial
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
@@ -12,7 +17,10 @@ from memory.api import calendar_create
 from memory.api.calendar_create import NewEvent, create_event
 from memory.api.MCP.servers import organizer
 from memory.common.celery_app import SYNC_CALENDAR_EVENT
+from memory.common.db.models import CalendarEvent
 from memory.common.db.models.sources import CalendarAccount, GoogleAccount
+from memory.common.safe_http import NetworkPolicy
+from memory.workers.tasks import calendar as calendar_tasks
 from memory.workers.tasks.calendar import _parse_google_event, _serialize_event_data, caldav_object_events
 from tests.conftest import mcp_auth_context
 
@@ -96,7 +104,7 @@ def test_google_event_is_created_without_invitations_and_stored_as_sync_would(
     assert task.args == (SYNC_CALENDAR_EVENT,)
     assert task.kwargs["args"][0] == account.id
     assert task.kwargs["args"][1] == _serialize_event_data(expected)
-    assert result == {"account": "Work", "calendar": "Main", "event_id": "g-1"}
+    assert result == {"id": "g-1", "account": "Work", "calendar": "Main"}
 
 
 @pytest.mark.parametrize("scopes", [[READ_SCOPE], [READ_SCOPE, "https://www.googleapis.com/auth/calendar.events.readonly"]])
@@ -108,15 +116,46 @@ def test_google_without_write_access_asks_to_reconnect(db_session, regular_user,
     sent.assert_not_called()
 
 
-def test_google_refusal_at_insert_asks_to_reconnect(db_session, regular_user, sent, no_refresh):
+@pytest.mark.parametrize("status, message, expected", [
+    (403, "Insufficient Permission", "Reconnect"),
+    (403, "Rate Limit Exceeded", r"refused the event \(HTTP 403\)"),
+    (500, "Backend Error at 10.0.0.7", r"refused the event \(HTTP 500\)$"),
+])
+def test_google_refusal_at_insert(db_session, regular_user, sent, no_refresh, status, message, expected):
     google_account(db_session, regular_user, [READ_SCOPE, WRITE_SCOPE])
     service = google_service([{"id": "c", "summary": "Main", "accessRole": "owner"}])
     service.events.return_value.insert.return_value.execute.side_effect = HttpError(
-        SimpleNamespace(status=403, reason="Forbidden"), b'{"error": {"message": "Insufficient Permission"}}'
+        SimpleNamespace(status=status, reason="x"), f'{{"error": {{"message": "{message}"}}}}'.encode()
     )
 
-    with patch.object(calendar_create, "build", return_value=service), pytest.raises(ValueError, match="Reconnect"):
+    with patch.object(calendar_create, "build", return_value=service), pytest.raises(ValueError, match=expected):
         create_event(regular_user.id, MEETING, account=None, calendar=None)
+    sent.assert_not_called()
+
+
+def test_google_account_without_write_is_named_beside_a_caldav_one(db_session, regular_user, sent, no_refresh):
+    google_account(db_session, regular_user, [READ_SCOPE])
+    caldav_account(db_session, regular_user)
+
+    with (
+        patch.object(calendar_create, "caldav_principal", return_value=caldav_principal(caldav_calendar("home", "Home"))),
+        pytest.raises(ValueError, match="Reconnect"),
+    ):
+        create_event(regular_user.id, MEETING, account=None, calendar="Team")
+
+
+def test_caldav_refusal_never_echoes_the_server(db_session, regular_user, sent):
+    caldav_account(db_session, regular_user)
+    home = caldav_calendar("home", "Home")
+    home.add_event.side_effect = Exception("PUT to http://10.0.0.7:5432/ refused")
+
+    with (
+        patch.object(calendar_create, "caldav_principal", return_value=caldav_principal(home)),
+        pytest.raises(ValueError) as refused,
+    ):
+        create_event(regular_user.id, MEETING, account=None, calendar=None)
+    assert "10.0.0.7" not in str(refused.value)
+    sent.assert_not_called()
 
 
 def test_caldav_event_invites_nobody_and_is_stored_as_sync_would(db_session, regular_user, sent):
@@ -218,7 +257,7 @@ def test_named_account_is_used(db_session, regular_user, sent):
 async def test_tool_passes_the_callers_event_through(db_session, regular_user, user_session):
     with (
         mcp_auth_context(user_session.token),
-        patch.object(organizer, "create_calendar_event", return_value={"event_id": "x"}) as create,
+        patch.object(organizer, "create_calendar_event", return_value={"id": "x", "account": "A", "calendar": "C"}) as create,
     ):
         await organizer.create_event.fn(title="Trip", start="2027-03-01", end="2027-03-03", all_day=True, calendar="Home")
 
@@ -231,3 +270,80 @@ async def test_tool_passes_the_callers_event_through(db_session, regular_user, u
 async def test_tool_refuses_a_start_it_cannot_read(db_session, user_session):
     with mcp_auth_context(user_session.token), pytest.raises(ValueError, match="Invalid start"):
         await organizer.create_event.fn(title="x", start="next tuesday")
+
+
+class LoopbackAllowed(NetworkPolicy):
+    def blocked(self, address, stack):
+        return address != ipaddress.ip_address("127.0.0.1") and super().blocked(address, stack)
+
+
+def dav_response(href: str, prop: str) -> str:
+    return (
+        f"<d:response><d:href>{href}</d:href><d:propstat><d:prop>{prop}</d:prop>"
+        "<d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>"
+    )
+
+
+DAV_ANSWERS = {
+    "/": dav_response("/", "<d:current-user-principal><d:href>/p/</d:href></d:current-user-principal>"),
+    "/p/": dav_response("/p/", "<c:calendar-home-set><d:href>/cal/</d:href></c:calendar-home-set>"),
+    "/cal/": dav_response("/cal/", "<d:resourcetype><d:collection/></d:resourcetype>") + dav_response(
+        "/cal/home/", "<d:resourcetype><d:collection/><c:calendar/></d:resourcetype><d:displayname>Home</d:displayname>"
+    ),
+}
+
+
+@pytest.fixture
+def dav_server() -> Iterator[tuple[str, list[tuple[str, str, bytes]]]]:
+    """A CalDAV server with one calendar, Home, recording each PUT."""
+    puts: list[tuple[str, str, bytes]] = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, format, *args):
+            pass
+
+        def handle_any(self):
+            body = self.rfile.read(int(self.headers.get("content-length") or 0))
+            status, out = 404, b""
+            if self.command == "PUT":
+                puts.append((self.path, self.headers.get("if-none-match"), body))
+                status = 201
+            elif self.command == "PROPFIND" and self.path in DAV_ANSWERS:
+                status = 207
+                out = (
+                    '<?xml version="1.0"?><d:multistatus xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav">'
+                    f"{DAV_ANSWERS[self.path]}</d:multistatus>"
+                ).encode()
+            self.send_response(status)
+            self.send_header("Content-Type", "application/xml")
+            self.send_header("Content-Length", str(len(out)))
+            self.end_headers()
+            self.wfile.write(out)
+
+        do_PROPFIND = do_REPORT = do_PUT = do_GET = handle_any
+
+    httpd = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+    yield f"http://127.0.0.1:{httpd.server_address[1]}/", puts
+    httpd.shutdown()
+    httpd.server_close()
+
+
+def test_caldav_create_over_the_wire_then_sync_keeps_one_row(db_session, regular_user, sent, dav_server):
+    url, puts = dav_server
+    account = caldav_account(db_session, regular_user)
+    principal = partial(calendar_create.caldav_principal, policy=LoopbackAllowed())
+
+    with patch.object(calendar_create, "caldav_principal", side_effect=lambda *creds: principal(url, *creds[1:])):
+        create_event(regular_user.id, MEETING, account=None, calendar=None)
+
+    (path, if_none_match, body), = puts
+    assert path.startswith("/cal/home/") and if_none_match == "*"
+    created = sent.call_args.kwargs["args"][1]
+    stored = SimpleNamespace(icalendar_instance=icalendar.Calendar.from_ical(body))
+    synced, = caldav_object_events(stored, "Home", "home", START - timedelta(days=1), START + timedelta(days=1))
+    with patch.object(calendar_tasks, "process_content_item", side_effect=lambda item, session: session.add(item) or session.commit()):
+        calendar_tasks.sync_calendar_event(account.id, created)
+        calendar_tasks.sync_calendar_event(account.id, _serialize_event_data({**synced, "calendar_ids": ["home"]}))
+
+    assert db_session.query(CalendarEvent).filter_by(calendar_account_id=account.id).count() == 1
