@@ -24,6 +24,12 @@ a new, empty `## Unreleased` above it.
 
 ### Changes
 - A Deadlines page under Productivity lists upcoming (and optionally past) deadlines, creates, edits and deletes them, and shows and detaches their attached items. `deadlines_fetch` now returns the titles of attached items the caller can read.
+- MCP clients (OAuth connectors such as Claude or an IDE) are each limited to the scopes granted to them, on top of their user's: tool lists, tool calls, the REST API and issued tokens all follow it, refreshed tokens included. A new **MCP clients** page lists the clients you have signed in through (admins see every client and who uses it), changes a client's scopes to any you hold, and deletes a client with all its tokens. Clients registered after this release start with the instance default, read-only (`read`) unless an admin changes it; the web UI's own client always keeps full access. A client limited below its user can't start agent runs (`agent_run`), create or change subscriptions, schedule notifications or claim worker runs, since that work would run later with the user's full scopes, so granting it `agents` or `agents:work` alone doesn't make those tools work; it can still list, pause and delete subscriptions, cancel timers, and dry-run subscriptions against its own access.
+- Each login session and OAuth access token records the MCP client it was issued to, so a client's limit is read with the token itself and can't lapse while the token rotates.
+- A credential narrower than its account (an MCP client limited below its user, or a narrow API key) sees only agent runs that ran with no more scopes than it holds, in `agent_wait`, `agent_list_runs`, `agent_list_all`, `agent_cancel` and `agent_star`; queue and raw deliveries are hidden from it. A limited MCP client can create agent definitions and external MCP servers but can't change, re-authorize, disconnect or delete existing ones, which subscriptions, timers and other agents may use.
+- On the MCP clients page, only an admin sees who else signs in through a shared client; other users see only themselves listed.
+- Changing an MCP client's scopes and deleting a client are recorded in the audit log (`mcp_client.update`, `mcp_client.delete`), alongside the `settings.update` record a change to the default client scopes already makes.
+- Any registration whose redirect is the web UI's callback counts as a web UI client, since the server can't tell the real frontend's registration from a copy of it. An admin can therefore delete such a client, except the one they are signed in through; no one can narrow one.
 
 ### Required env vars
 None
@@ -32,10 +38,11 @@ None
 None
 
 ### Other changes for operators
-None
+- Existing MCP clients keep their full access (their users' scopes) through the upgrade; only clients registered afterwards get the default scopes. An admin sets that default on the Server settings page (MCP clients card), or an operator sets `MCP_CLIENT_DEFAULT_SCOPES` (comma-separated scopes, e.g. `read,write`), which locks it there. To narrow a client that's already connected, its user or an admin edits it on the MCP clients page.
 
 ### Migrations
-None
+- `20270115_oauth_client_scopes`: adds `oauth_client.granted_scopes`, set to `*` (full access) for every existing client.
+- `20270116_session_oauth_client`: adds `user_sessions.oauth_client_id` (indexed, cascading on client delete), filled for existing sessions from their authorization or paired refresh token.
 
 ### Post-deploy commands
 None

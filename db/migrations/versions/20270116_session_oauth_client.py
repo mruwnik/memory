@@ -5,8 +5,8 @@ their own, so the client was found through the refresh token issued with them,
 which rotation removes. Existing sessions are backfilled from their authorization,
 else from their paired refresh token.
 
-Revision ID: 20270107_session_oauth_client
-Revises: 20270106_oauth_client_scopes
+Revision ID: 20270116_session_oauth_client
+Revises: 20270115_oauth_client_scopes
 Create Date: 2026-12-09
 """
 
@@ -16,8 +16,8 @@ import sqlalchemy as sa
 from alembic import op
 
 
-revision: str = "20270107_session_oauth_client"
-down_revision: Union[str, None] = "20270106_oauth_client_scopes"
+revision: str = "20270116_session_oauth_client"
+down_revision: Union[str, None] = "20270115_oauth_client_scopes"
 branch_labels: Union[str, Sequence[str], None] = None
 depends_on: Union[str, Sequence[str], None] = None
 

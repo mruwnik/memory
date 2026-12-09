@@ -3,8 +3,8 @@
 Clients registered before this keep their users' full scopes (``*``), so nothing in
 use loses access; new registrations get the mcp_client_default_scopes setting.
 
-Revision ID: 20270106_oauth_client_scopes
-Revises: 20270105_refresh_session_idx
+Revision ID: 20270115_oauth_client_scopes
+Revises: 20270114_oauth_client_state
 Create Date: 2026-12-08
 """
 
@@ -15,8 +15,8 @@ from alembic import op
 from sqlalchemy.dialects import postgresql
 
 
-revision: str = "20270106_oauth_client_scopes"
-down_revision: Union[str, None] = "20270105_refresh_session_idx"
+revision: str = "20270115_oauth_client_scopes"
+down_revision: Union[str, None] = "20270114_oauth_client_state"
 branch_labels: Union[str, Sequence[str], None] = None
 depends_on: Union[str, Sequence[str], None] = None
 

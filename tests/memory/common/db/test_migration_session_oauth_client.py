@@ -9,7 +9,7 @@ from sqlalchemy import text
 from memory.api.MCP.oauth_provider import create_refresh_token_record
 from memory.common.db.models import HumanUser, OAuthClientInformation, OAuthState, UserSession
 
-MIGRATION = Path(__file__).parents[4] / "db/migrations/versions/20270107_session_oauth_client.py"
+MIGRATION = Path(__file__).parents[4] / "db/migrations/versions/20270116_session_oauth_client.py"
 
 
 def migration():
