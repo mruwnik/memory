@@ -12,6 +12,7 @@ from sqlalchemy.orm import Session
 
 from memory.api.auth import get_interactive_user, is_web_ui_client
 from memory.api.users import ScopeResponse, scopes_beyond
+from memory.common.audit import record_audit
 from memory.common.access_control import credential_scopes, has_admin_scope, narrow_scopes
 from memory.common.db.connection import get_session
 from memory.common.db.models import (
@@ -172,9 +173,16 @@ def update_client_scopes(
         raise HTTPException(
             status_code=403, detail=f"Cannot grant scopes you do not possess: {', '.join(disallowed)}"
         )
+    old = list(client.granted_scopes)
     client.granted_scopes = sorted(set(data.scopes))
     db.commit()
     logger.info("OAuth client %s scopes set to %s by user %s", client_id, client.granted_scopes, user.id)
+    record_audit(
+        "mcp_client.update",
+        actor_id=user.id,
+        target=client_id,
+        attributes={"old": old, "new": client.granted_scopes},
+    )
     return views(db, [client], client_user_ids(db))[0]
 
 
@@ -197,7 +205,9 @@ def delete_client(
     )
     db.execute(delete(OAuthRefreshToken).where(OAuthRefreshToken.client_id == client_id))
     db.execute(delete(OAuthState).where(OAuthState.client_id == client_id))
+    deleted = {"name": client.client_name, "granted_scopes": list(client.granted_scopes)}
     db.delete(client)
     db.commit()
     logger.info("OAuth client %s deleted by user %s", client_id, user.id)
+    record_audit("mcp_client.delete", actor_id=user.id, target=client_id, attributes=deleted)
     return {"deleted": client_id}

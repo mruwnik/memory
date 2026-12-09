@@ -5,7 +5,13 @@ from typing import Any, Literal, get_args
 from memory.common.db.connection import make_session
 from memory.common.db.models import AuditEvent, User
 
-AuditAction = Literal["mcp.call", "settings.update", "settings.restart"]
+AuditAction = Literal[
+    "mcp.call",
+    "settings.update",
+    "settings.restart",
+    "mcp_client.update",
+    "mcp_client.delete",
+]
 # Nothing writes the snapshot action; it stays so its rows in audit_events still read back.
 AUDIT_ACTIONS: frozenset[str] = frozenset(get_args(AuditAction)) | {
     "team.external_membership_snapshot"

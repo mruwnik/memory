@@ -7,6 +7,7 @@ from fastapi.testclient import TestClient
 from memory.api import auth, mcp_clients
 from memory.common import settings
 from memory.common.db.models import (
+    AuditEvent,
     HumanUser,
     OAuthClientInformation,
     OAuthRefreshToken,
@@ -190,6 +191,21 @@ def test_deleting_a_client_revokes_its_tokens(api, db_session, alice):
     # The client's two sessions went; the caller's web UI session made for the request stayed.
     assert db_session.query(UserSession).count() == sessions - 2 + 1
     assert auth.lookup_principal(refreshed.access_token, db_session) is None
+
+
+# The audit row commits in its own session, which the shared test connection would roll back.
+@pytest.mark.transactional_db
+def test_changing_and_deleting_a_client_are_audited(api, db_session, alice):
+    client_id = connector(db_session, alice, ["read"])
+
+    api.patch(f"/api/mcp-clients/{client_id}", json={"scopes": ["notes", "read"]}, headers=headers(db_session, alice))
+    api.delete(f"/api/mcp-clients/{client_id}", headers=headers(db_session, alice))
+
+    events = db_session.query(AuditEvent).order_by(AuditEvent.id).all()
+    assert [(e.action, e.actor_id, e.target, e.attributes) for e in events] == [
+        ("mcp_client.update", alice.id, client_id, {"old": ["read"], "new": ["notes", "read"]}),
+        ("mcp_client.delete", alice.id, client_id, {"name": "Connector", "granted_scopes": ["notes", "read"]}),
+    ]
 
 
 @pytest.mark.parametrize(
