@@ -5,7 +5,7 @@ import { useAuth } from '@/hooks/useAuth'
 import { useOAuth } from '@/hooks/useOAuth'
 import { getNeedsAccount } from '@/hooks/useSetup'
 import { ModulesContext, type Module } from '@/hooks/useModule'
-import { Loading, LoginPrompt, AuthError, ForgotPassword, ResetPassword, Dashboard, Search, Sources, Calendar, Tasks, NotesPage, Jobs, CeleryOverview, ReportsPage } from '@/components'
+import { Loading, LoginPrompt, AuthError, ForgotPassword, ResetPassword, Dashboard, Search, Sources, Calendar, Tasks, Deadlines, NotesPage, Jobs, CeleryOverview, ReportsPage } from '@/components'
 import { AgentsPage, AgentEditor, AgentRuns, RunView, AdHocRun, ServersPage, ServerDetail, KeysPage, SubscriptionsPage } from '@/components/agents'
 import WebhookLog from '@/components/sources/WebhookLog'
 import { PollList, PollCreate, PollEdit, PollRespond, PollResults } from '@/components/polls'
@@ -124,6 +124,7 @@ const AuthWrapper = () => {
     { path: '/ssh-keys', element: <SSHKeysPage /> },
     { path: '/calendar', element: <Calendar /> },
     { path: '/tasks', element: <Tasks /> },
+    { path: '/deadlines', element: <Deadlines />, scope: 'organizer' },
     { path: '/metrics', element: <Suspense fallback={<LoadingState />}><Metrics /></Suspense> },
     { path: '/notes', element: <NotesPage /> },
     { path: '/reports', element: <ReportsPage /> },

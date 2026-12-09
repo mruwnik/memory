@@ -24,6 +24,7 @@ export const NAV_SECTIONS: NavSection[] = [
     items: [
       { to: '/calendar', title: 'Calendar', description: 'View upcoming events from your calendars' },
       { to: '/tasks', title: 'Tasks', description: 'Manage your todos and tasks' },
+      { to: '/deadlines', title: 'Deadlines', description: 'Dates to be ready for, with the items attached to them', scope: 'organizer' },
       { to: '/polls', title: 'Polls', description: 'Schedule meetings with availability polls' },
     ],
   },

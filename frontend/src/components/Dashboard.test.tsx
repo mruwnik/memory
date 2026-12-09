@@ -22,6 +22,7 @@ describe('Dashboard', () => {
     ['Reports', '/reports'],
     ['Calendar', '/calendar'],
     ['Tasks', '/tasks'],
+    ['Deadlines', '/deadlines'],
   ])('links the %s card to %s', (label, href) => {
     renderDashboard(() => true)
     const heading = screen.getByText(label)

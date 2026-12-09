@@ -20,6 +20,26 @@ Changes on master collect under `## Unreleased` at the top, in the same
 sections. Cutting a release renames it to `## vX.Y.Z (YYYY-MM-DD)` and starts
 a new, empty `## Unreleased` above it.
 
+## Unreleased
+
+### Changes
+- A Deadlines page under Productivity lists upcoming (and optionally past) deadlines, creates, edits and deletes them, and shows and detaches their attached items. `deadlines_fetch` now returns the titles of attached items the caller can read.
+
+### Required env vars
+None
+
+### Manual steps
+None
+
+### Other changes for operators
+None
+
+### Migrations
+None
+
+### Post-deploy commands
+None
+
 ## v0.6.1 (2026-12-09)
 
 ### Changes

@@ -54,6 +54,7 @@ vi.mock('@/components', () => ({
   Sources: () => <div>SOURCES</div>,
   Calendar: () => <div>CALENDAR</div>,
   Tasks: () => <div>TASKS</div>,
+  Deadlines: () => <div>DEADLINES</div>,
   NotesPage: () => <div>NOTES</div>,
   Jobs: () => <div>JOBS</div>,
   CeleryOverview: () => <div>CELERY</div>,
