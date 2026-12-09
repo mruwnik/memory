@@ -10,7 +10,7 @@ import pytest
 from caldav.davclient import DAVClient
 
 from memory.common.safe_http import BlockedDestination, NetworkPolicy
-from memory.workers.caldav_session import CalDAVDeadlineExceeded, pin_session
+from memory.common.caldav_session import CalDAVDeadlineExceeded, pin_session
 from memory.workers.tasks.calendar import CalDAVSyncError, fetch_caldav_events
 
 # A body given as an iterator is sent part by part as it yields them

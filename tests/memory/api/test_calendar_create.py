@@ -21,7 +21,8 @@ from memory.common.db.models import CalendarEvent
 from memory.common.db.models.sources import CalendarAccount, GoogleAccount
 from memory.common.safe_http import NetworkPolicy
 from memory.workers.tasks import calendar as calendar_tasks
-from memory.workers.tasks.calendar import _parse_google_event, _serialize_event_data, caldav_object_events
+from memory.common.calendar_parse import _parse_google_event, _serialize_event_data
+from memory.workers.tasks.calendar import caldav_object_events
 from tests.conftest import mcp_auth_context
 
 WRITE_SCOPE = "https://www.googleapis.com/auth/calendar.events"

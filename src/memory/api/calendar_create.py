@@ -25,14 +25,8 @@ from memory.common.db.models import User
 from memory.common.db.models.sources import CalendarAccount
 from memory.parsers.google_drive import refresh_credentials
 from memory.common.safe_http import NetworkPolicy
-from memory.workers.caldav_session import CALDAV_TIMEOUT_SEC, pin_session
-from memory.workers.tasks.calendar import (
-    EventData,
-    _parse_google_event,
-    _serialize_event_data,
-    caldav_error_text,
-    parse_vevent,
-)
+from memory.common.caldav_session import CALDAV_TIMEOUT_SEC, caldav_error_text, pin_session
+from memory.common.calendar_parse import EventData, _parse_google_event, _serialize_event_data, parse_vevent
 
 # calendar.events reads and writes events; calendar is full access. The read-only
 # variants (calendar.readonly, calendar.events.readonly) can't create.

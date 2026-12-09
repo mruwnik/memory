@@ -14,6 +14,7 @@ from typing import Any, cast
 
 import httpx
 from caldav.davclient import DAVClient
+from caldav.lib import error as caldav_error
 from niquests.auth import HTTPDigestAuth
 
 from memory.common.safe_http import NetworkPolicy, public_sync_http_client
@@ -109,3 +110,14 @@ def pin_session(
     client.session.close()
     cast(Any, client).session = PinnedDAVSession(policy, deadline)
     return client
+
+
+def caldav_error_text(exc: Exception) -> str:
+    """A failed CalDAV exchange, for the account's owner: never the server's response or a URL it named."""
+    if isinstance(exc, CalDAVDeadlineExceeded):
+        return "The CalDAV server took too long to answer"
+    if isinstance(exc, caldav_error.AuthorizationError):
+        return "The CalDAV server refused the username or password"
+    if isinstance(exc, httpx.TransportError):
+        return "Could not reach the CalDAV server"
+    return "The CalDAV server's response could not be used"
