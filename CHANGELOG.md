@@ -20,7 +20,7 @@ Changes on master collect under `## Unreleased` at the top, in the same
 sections. Cutting a release renames it to `## vX.Y.Z (YYYY-MM-DD)` and starts
 a new, empty `## Unreleased` above it.
 
-## Unreleased
+## v0.6.0 (2026-12-09)
 
 ### Changes
 - Deleting a photo (`DELETE /photos/{id}`) or a report (`reports_delete`) while the vector store is unreachable now fails with "vector store unavailable, try again" (503 / tool error) and keeps the item, instead of deleting it and leaving its vectors in search.
