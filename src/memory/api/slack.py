@@ -17,7 +17,7 @@ import re
 import secrets
 import threading
 import time
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 from typing import Annotated, Any, Literal, cast
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
@@ -70,6 +70,7 @@ from memory.common.db.models.slack import (
     SlackChannel,
     SlackUserCredentials,
     SlackWorkspace,
+    token_expiry,
 )
 from memory.common.db.models.source_items import SlackMessage
 from memory.common.encryption import decrypt_value
@@ -593,13 +594,6 @@ def _persist_oauth_credentials(
     )[0]
     workspace.name = team_name
 
-    token_expires_at = None
-    expires_in = authed_user.get("expires_in")
-    if expires_in and expires_in > 300:
-        token_expires_at = datetime.now(timezone.utc).replace(
-            microsecond=0
-        ) + timedelta(seconds=expires_in - 300)
-
     def find_creds() -> SlackUserCredentials | None:
         return (
             db.query(SlackUserCredentials)
@@ -620,7 +614,7 @@ def _persist_oauth_credentials(
     creds.access_token = authed_user["access_token"]
     creds.refresh_token = authed_user.get("refresh_token")
     creds.scopes = authed_user.get("scope", "").replace(",", " ").split()
-    creds.token_expires_at = token_expires_at
+    creds.token_expires_at = token_expiry(authed_user.get("expires_in"))
     creds.slack_user_id = authed_user.get("id")
     creds.bot_user_id = bot_user_id
 

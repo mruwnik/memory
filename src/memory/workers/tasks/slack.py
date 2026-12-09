@@ -19,6 +19,7 @@ import os
 import pathlib
 import re
 import time
+from collections import Counter
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -39,7 +40,9 @@ from memory.common.celery_app import (
     ADD_SLACK_MESSAGE,
     MARK_SLACK_MESSAGE_DELETED,
     REFRESH_EDITED_SLACK_TEXT,
+    REFRESH_SLACK_TOKENS,
     REWIND_SLACK_CURSORS,
+    SLACK_TOKEN_REFRESH_INTERVAL,
     SYNC_ALL_SLACK_WORKSPACES,
     SYNC_SLACK_CHANNEL,
     SYNC_SLACK_WORKSPACE,
@@ -55,8 +58,10 @@ from memory.common.db.models.slack import (
     SlackChannel,
     SlackUserCredentials,
     SlackWorkspace,
+    token_expiry,
 )
 from memory.common.rate_limit import cross_token_reads_allowed
+from memory.common.safe_http import public_sync_http_client
 from memory.common.slack import (
     MAX_RATE_LIMIT_RETRIES,
     SlackAPIError,
@@ -1772,3 +1777,85 @@ def refresh_edited_slack_text(dry_run: bool = False) -> dict[str, Any]:
                 process_content_item(message, session, backfill=True)
     logger.info(f"Refreshed {refreshed} edited Slack messages, skipped {skipped} workspaces (dry run: {dry_run})")
     return {"dry_run": dry_run, "refreshed": refreshed, "workspaces_skipped": skipped}
+
+
+# Refreshing early leaves the current token working, so the lead only has to outlast
+# a missed beat or two.
+TOKEN_REFRESH_LEAD = 2 * SLACK_TOKEN_REFRESH_INTERVAL
+# Slack's answers that mean the refresh token will never work again.
+DEAD_REFRESH_ERRORS = frozenset({"invalid_refresh_token", "token_revoked"})
+
+
+def refreshed_user_token(data: dict) -> dict | None:
+    """The user token in an oauth.v2.access refresh reply: under authed_user, or at the
+    top level when the refreshed token is a user token."""
+    authed_user = data.get("authed_user")
+    if isinstance(authed_user, dict) and authed_user.get("access_token"):
+        return authed_user
+    if data.get("access_token") and data.get("token_type", "user") == "user":
+        return data
+    return None
+
+
+def refresh_credential(credential_id: int) -> str:
+    """Rotates one credential's token pair; the outcome, for counting."""
+    with make_session() as session:
+        creds = session.get(SlackUserCredentials, credential_id)
+        refresh_token = creds and creds.refresh_token
+        if creds is None or not refresh_token:
+            return "skipped"
+        slack_app = creds.slack_app
+        url, form = slack_app.token_url, {
+            "client_id": slack_app.client_id,
+            "client_secret": slack_app.client_secret or "",
+            "grant_type": "refresh_token",
+            "refresh_token": refresh_token,
+        }
+
+    try:
+        with public_sync_http_client(timeout=30.0) as client:
+            data = client.post(url, data=form).json()
+    except (httpx.HTTPError, ValueError):
+        logger.warning("Slack credential %s: token refresh request failed", credential_id, exc_info=True)
+        return "failed"
+    if not isinstance(data, dict):
+        data = {}
+
+    with make_session() as session:
+        creds = session.get(SlackUserCredentials, credential_id, with_for_update=True)
+        # A reconnect stored a new pair while the request was out; it stands.
+        if creds is None or creds.refresh_token != refresh_token:
+            return "replaced"
+        token = refreshed_user_token(data) if data.get("ok") else None
+        if token is None:
+            error = data.get("error")
+            if error in DEAD_REFRESH_ERRORS:
+                creds.refresh_token = None
+                session.commit()
+                logger.warning("Slack credential %s: refresh token rejected (%s); reconnect needed", credential_id, error)
+                return "dead"
+            logger.warning("Slack credential %s: token refresh failed (%s)", credential_id, error)
+            return "failed"
+        creds.access_token = token["access_token"]
+        creds.refresh_token = token.get("refresh_token") or refresh_token
+        creds.token_expires_at = token_expiry(token.get("expires_in"))
+        session.commit()
+    return "refreshed"
+
+
+@app.task(name=REFRESH_SLACK_TOKENS)
+def refresh_slack_tokens() -> dict[str, int]:
+    """Rotates every Slack user token that expires within TOKEN_REFRESH_LEAD, or has
+    expired, and has a refresh token. Slack apps with token rotation issue 12-hour tokens."""
+    with distributed_lock("slack-token-refresh", ttl_seconds=int(SLACK_TOKEN_REFRESH_INTERVAL.total_seconds())) as lock:
+        if lock is None:
+            return {"locked": 1}
+        with make_session() as session:
+            due = [
+                credential_id
+                for (credential_id,) in session.query(SlackUserCredentials.id).filter(
+                    SlackUserCredentials.refresh_token_encrypted.isnot(None),
+                    SlackUserCredentials.token_expires_at < datetime.now(timezone.utc) + TOKEN_REFRESH_LEAD,
+                )
+            ]
+        return dict(Counter(refresh_credential(credential_id) for credential_id in due))

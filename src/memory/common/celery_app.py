@@ -1,6 +1,7 @@
 import json
 import logging
 from collections.abc import Callable
+from datetime import timedelta
 from typing import Any, Protocol, TypeVar, overload
 
 import redis
@@ -83,6 +84,7 @@ UPDATE_SLACK_REACTIONS = f"{SLACK_ROOT}.update_slack_reactions"
 UPDATE_SLACK_CHANNEL = f"{SLACK_ROOT}.update_slack_channel"
 REWIND_SLACK_CURSORS = f"{SLACK_ROOT}.rewind_slack_cursors"
 REFRESH_EDITED_SLACK_TEXT = f"{SLACK_ROOT}.refresh_edited_slack_text"
+REFRESH_SLACK_TOKENS = f"{SLACK_ROOT}.refresh_slack_tokens"
 
 SYNC_NOTE = f"{NOTES_ROOT}.sync_note"
 WRITE_NOTE_FILE = f"{NOTES_ROOT}.write_note_file_when_free"
@@ -326,6 +328,8 @@ def get_broker_url() -> str:
 
 
 TASK_TIME_LIMIT = 3600
+# Rotating Slack user tokens last 12 hours and are refreshed within the last hour.
+SLACK_TOKEN_REFRESH_INTERVAL = timedelta(minutes=30)
 
 R = TypeVar("R")
 R_co = TypeVar("R_co", covariant=True)
@@ -567,6 +571,10 @@ def build_beat_schedule() -> dict:
         "sync-slack-workspaces": {
             "task": SYNC_ALL_SLACK_WORKSPACES,
             "schedule": settings.SLACK_SYNC_INTERVAL,
+        },
+        "refresh-slack-tokens": {
+            "task": REFRESH_SLACK_TOKENS,
+            "schedule": SLACK_TOKEN_REFRESH_INTERVAL.total_seconds(),
         },
         "schedule-discord-backfills": {
             "task": SCHEDULE_DISCORD_BACKFILLS,

@@ -12,7 +12,7 @@ Note: Slack user data is stored in Person.contact_info instead of a separate tab
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import TYPE_CHECKING, ClassVar
 
 from sqlalchemy import (
@@ -43,6 +43,15 @@ if TYPE_CHECKING:
 
 DEFAULT_SLACK_AUTHORIZE_URL = "https://slack.com/oauth/v2/authorize"
 DEFAULT_SLACK_TOKEN_URL = "https://slack.com/api/oauth.v2.access"
+# A token counts as expired this long before Slack's expiry, so no call races it.
+TOKEN_EXPIRY_MARGIN = timedelta(minutes=5)
+
+
+def token_expiry(expires_in: object) -> datetime | None:
+    """When a token Slack says lasts `expires_in` seconds stops being used; None when it doesn't expire."""
+    if not isinstance(expires_in, int) or expires_in <= TOKEN_EXPIRY_MARGIN.total_seconds():
+        return None
+    return datetime.now(timezone.utc).replace(microsecond=0) + timedelta(seconds=expires_in) - TOKEN_EXPIRY_MARGIN
 DEFAULT_SLACK_API_BASE_URL = "https://slack.com/api"
 
 
