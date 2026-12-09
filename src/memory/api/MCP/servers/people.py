@@ -22,7 +22,7 @@ from memory.api.MCP.access import (
     require_can_write_at_sensitivity,
     require_project_membership,
 )
-from memory.api.MCP.visibility import READ_ONLY, require_scopes, visible_when
+from memory.api.MCP.visibility import READ_ONLY, require_scopes, visible_when, writes
 from memory.api.search.filters import escape_like
 from memory.common import settings
 from memory.common.scopes import SCOPE_ADMIN, SCOPE_PEOPLE, SCOPE_PEOPLE_WRITE
@@ -305,7 +305,7 @@ def link_discord_from_contact_info(
     return links
 
 
-@people_mcp.tool()
+@people_mcp.tool(annotations=writes(destructive=True, idempotent=False))
 @visible_when(require_scopes(SCOPE_PEOPLE_WRITE))
 async def upsert(
     identifier: str,
@@ -740,7 +740,7 @@ async def list_all(
         }
 
 
-@people_mcp.tool()
+@people_mcp.tool(annotations=writes(destructive=True, idempotent=True))
 @visible_when(require_scopes(SCOPE_PEOPLE_WRITE))
 async def delete(identifier: str) -> dict:
     """
@@ -787,7 +787,7 @@ async def delete(identifier: str) -> dict:
         }
 
 
-@people_mcp.tool()
+@people_mcp.tool(annotations=writes(destructive=True, idempotent=False))
 @visible_when(require_scopes(SCOPE_ADMIN))
 async def merge(
     identifiers: list[str],
@@ -871,7 +871,7 @@ async def merge(
 # ============== Tidbit Tools ==============
 
 
-@people_mcp.tool()
+@people_mcp.tool(annotations=writes(destructive=False, idempotent=False))
 @visible_when(require_scopes(SCOPE_PEOPLE_WRITE))
 async def tidbit_add(
     identifier: str,
@@ -937,7 +937,7 @@ async def tidbit_add(
     }
 
 
-@people_mcp.tool()
+@people_mcp.tool(annotations=writes(destructive=True, idempotent=True))
 @visible_when(require_scopes(SCOPE_PEOPLE_WRITE))
 async def tidbit_update(
     tidbit_id: int,
@@ -1021,7 +1021,7 @@ async def tidbit_update(
         return _tidbit_to_dict(tidbit)
 
 
-@people_mcp.tool()
+@people_mcp.tool(annotations=writes(destructive=True, idempotent=True))
 @visible_when(require_scopes(SCOPE_PEOPLE_WRITE))
 async def tidbit_delete(tidbit_id: int) -> dict:
     """

@@ -12,7 +12,7 @@ from fastmcp import FastMCP
 
 from memory.api import ingest_tokens
 from memory.api.MCP.access import get_mcp_current_user, require_project_membership
-from memory.api.MCP.visibility import require_scopes, visible_when
+from memory.api.MCP.visibility import require_scopes, visible_when, writes
 from memory.api.ingest import land_and_dispatch
 from memory.api.large_bodies import LARGE_BODIES
 from memory.api.request_body import Staged
@@ -95,7 +95,7 @@ def upload_url_response(intent: ingest_tokens.IngestTokenPayload) -> dict:
     }
 
 
-@ingest_mcp.tool()
+@ingest_mcp.tool(annotations=writes(destructive=False, idempotent=False, open_world=True))
 @visible_when(require_scopes(SCOPE_INGEST))
 async def add_content(
     type: str,

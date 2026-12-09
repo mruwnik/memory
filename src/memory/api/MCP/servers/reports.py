@@ -9,7 +9,7 @@ from fastmcp import FastMCP
 from fastmcp.exceptions import ToolError
 
 from memory.api.MCP.access import get_mcp_current_user, get_project_roles_by_user_id
-from memory.api.MCP.visibility import require_scopes, visible_when
+from memory.api.MCP.visibility import require_scopes, visible_when, writes
 from memory.common import paths, settings
 from memory.common.access_control import (
     has_admin_scope,
@@ -32,7 +32,7 @@ logger = logging.getLogger(__name__)
 reports_mcp = FastMCP("memory-reports")
 
 
-@reports_mcp.tool()
+@reports_mcp.tool(annotations=writes(destructive=True, idempotent=False))
 @visible_when(require_scopes(SCOPE_REPORTS_WRITE))
 async def upsert(
     title: str,
@@ -160,7 +160,7 @@ async def upsert(
     }
 
 
-@reports_mcp.tool()
+@reports_mcp.tool(annotations=writes(destructive=True, idempotent=True))
 @visible_when(require_scopes(SCOPE_REPORTS_WRITE))
 async def delete(report_id: int) -> dict:
     """

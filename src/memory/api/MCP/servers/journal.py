@@ -12,7 +12,7 @@ from memory.api.MCP.access import (
     get_mcp_current_user,
     get_project_roles_by_user_id,
 )
-from memory.api.MCP.visibility import READ_ONLY, require_scopes, visible_when
+from memory.api.MCP.visibility import READ_ONLY, require_scopes, visible_when, writes
 from memory.common.access_control import (
     has_admin_scope,
     normalize_sensitivity,
@@ -133,7 +133,7 @@ def get_target_and_project_id(
     return target, project_id
 
 
-@journal_mcp.tool()
+@journal_mcp.tool(annotations=writes(destructive=False, idempotent=False))
 @visible_when(require_scopes(SCOPE_WRITE))
 async def add(
     target_id: int,

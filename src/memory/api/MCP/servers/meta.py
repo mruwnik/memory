@@ -19,7 +19,7 @@ from memory.agents.clock import Notify, add_timer
 from memory.agents.mcp_client import in_run
 from memory.api.auth import lookup_principal, token_api_key
 from memory.api.MCP.access import get_current_user_access_filter, get_mcp_current_user
-from memory.api.MCP.visibility import READ_ONLY, require_scopes, visible_when
+from memory.api.MCP.visibility import READ_ONLY, require_scopes, visible_when, writes
 from memory.api.search.search import searcher_keys
 from memory.api.search.filters import FILTER_REGISTRY
 from memory.api.search.types import MCPSearchFilters
@@ -257,7 +257,7 @@ async def get_user() -> dict:
 # --- Notification tools ---
 
 
-@meta_mcp.tool()
+@meta_mcp.tool(annotations=writes(destructive=False, idempotent=False, open_world=True))
 @visible_when(require_scopes(SCOPE_NOTIFY))
 async def notify_user(
     subject: str,

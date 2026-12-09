@@ -25,7 +25,7 @@ from memory.api.MCP.access import (
     get_project_roles_by_user_id,
     require_can_place,
 )
-from memory.api.MCP.visibility import READ_ONLY, has_items, require_scopes, visible_when
+from memory.api.MCP.visibility import READ_ONLY, has_items, require_scopes, visible_when, writes
 from memory.common.access_control import (
     apply_access_filter_to_query,
     build_access_filter,
@@ -208,7 +208,7 @@ async def fetch(deadline_id: int) -> dict[str, Any]:
         )
 
 
-@deadlines_mcp.tool()
+@deadlines_mcp.tool(annotations=writes(destructive=True, idempotent=False))
 @visible_when(require_scopes(SCOPE_ORGANIZER_WRITE))
 async def upsert(
     deadline_id: int | None = None,
@@ -463,7 +463,7 @@ def _update_deadline(
         return dict(deadline.as_payload())
 
 
-@deadlines_mcp.tool()
+@deadlines_mcp.tool(annotations=writes(destructive=True, idempotent=True))
 @visible_when(require_scopes(SCOPE_ORGANIZER_WRITE), has_items(Deadline))
 async def delete(deadline_id: int) -> dict:
     """
@@ -488,7 +488,7 @@ async def delete(deadline_id: int) -> dict:
         return {"success": True, "deadline_id": deadline_id}
 
 
-@deadlines_mcp.tool()
+@deadlines_mcp.tool(annotations=writes(destructive=False, idempotent=True))
 @visible_when(require_scopes(SCOPE_ORGANIZER_WRITE), has_items(Deadline))
 async def attach(deadline_id: int, source_item_ids: list[int]) -> dict:
     """
@@ -543,7 +543,7 @@ async def attach(deadline_id: int, source_item_ids: list[int]) -> dict:
         }
 
 
-@deadlines_mcp.tool()
+@deadlines_mcp.tool(annotations=writes(destructive=True, idempotent=True))
 @visible_when(require_scopes(SCOPE_ORGANIZER_WRITE), has_items(Deadline))
 async def detach(deadline_id: int, source_item_ids: list[int]) -> dict:
     """

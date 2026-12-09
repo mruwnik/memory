@@ -24,7 +24,7 @@ from memory.api.MCP.access import (
     log_item_access,
     log_search_access,
 )
-from memory.api.MCP.visibility import READ_ONLY, has_items, require_scopes, visible_when
+from memory.api.MCP.visibility import READ_ONLY, has_items, require_scopes, visible_when, writes
 from memory.common.access_control import (
     AccessFilter,
     apply_access_filter_to_query,
@@ -489,7 +489,7 @@ class RawObservation(BaseModel):
     tags: list[str] = []
 
 
-@core_mcp.tool()
+@core_mcp.tool(annotations=writes(destructive=False, idempotent=False))
 @visible_when(require_scopes(SCOPE_OBSERVE_WRITE))
 async def observe(
     observations: list[RawObservation],

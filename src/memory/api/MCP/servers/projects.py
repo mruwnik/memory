@@ -17,7 +17,7 @@ from sqlalchemy.orm import Session as DBSession, selectinload
 from memory.agents.mcp_client import refuse_in_run
 from memory.api.MCP.access import get_mcp_current_user
 from memory.api.search.filters import escape_like
-from memory.api.MCP.visibility import READ_ONLY, require_scopes, visible_when
+from memory.api.MCP.visibility import READ_ONLY, require_scopes, visible_when, writes
 from memory.common.access_control import (
     filter_projects_query,
     user_can_administer_project,
@@ -290,7 +290,7 @@ async def fetch(
         return result
 
 
-@projects_mcp.tool()
+@projects_mcp.tool(annotations=writes(destructive=True, idempotent=False, open_world=True))
 @visible_when(require_scopes(SCOPE_PROJECTS_WRITE))
 async def upsert(
     title: str | None = None,
@@ -826,7 +826,7 @@ def linked_to_project(session: Any, project_id: int) -> dict[str, int]:
     return {name: count for name, count in counts.items() if count}
 
 
-@projects_mcp.tool()
+@projects_mcp.tool(annotations=writes(destructive=True, idempotent=True))
 @visible_when(require_scopes(SCOPE_PROJECTS_WRITE))
 async def delete(
     project_id: int,

@@ -60,7 +60,7 @@ from memory.api.MCP.servers.agent import (
     parse_spec,
 )
 from memory.api.MCP.servers.notification_targets import resolve_and_validate_target
-from memory.api.MCP.visibility import READ_ONLY, require_scopes, visible_when
+from memory.api.MCP.visibility import READ_ONLY, require_scopes, visible_when, writes
 from memory.common import settings
 from memory.common.dates import parse_wall_clock_utc
 from memory.common.db.connection import DBSession, busy_after_lock_timeout, make_session
@@ -405,7 +405,7 @@ def apply_enabled(
         schedule_next(subscription, db.get_one(User, subscription.user_id).timezone)
 
 
-@subscription_mcp.tool()
+@subscription_mcp.tool(annotations=writes(destructive=True, idempotent=False))
 @visible_when(require_scopes(*WRITERS))
 async def upsert(
     name: str | None = None,
@@ -957,7 +957,7 @@ def try_item(
         }
 
 
-@subscription_mcp.tool()
+@subscription_mcp.tool(annotations=writes(destructive=True, idempotent=True))
 @visible_when(require_scopes(*WRITERS))
 async def delete(subscription_id: int | None = None, timer_id: int | None = None) -> dict:
     """Delete one of your subscriptions (with its waiting deliveries and tick

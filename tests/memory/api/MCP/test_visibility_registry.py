@@ -76,6 +76,38 @@ async def test_exactly_the_tools_that_only_read_are_marked_read_only():
     assert marked == READ_ONLY_TOOLS
 
 
+# Read-only tools that reach past memory: GitHub's API, Slack's live history.
+READS_OUTSIDE = {"github_pr_diff", "slack_get_channel_history"}
+
+
+@pytest.mark.asyncio
+async def test_every_tool_says_what_it_may_change():
+    mounted_tools = await mcp.get_tools()
+    annotations = {name: t.annotations for name, t in mounted_tools.items()}
+
+    assert [n for n, a in annotations.items() if a is None or a.readOnlyHint is None] == []
+    assert [
+        n
+        for n, a in annotations.items()
+        if a is not None and not a.readOnlyHint and (a.destructiveHint is None or a.idempotentHint is None)
+    ] == []
+    assert [n for n, a in annotations.items() if a is not None and a.openWorldHint is None] == []
+
+
+@pytest.mark.asyncio
+async def test_tools_that_reach_outside_memory_say_so():
+    mounted_tools = await mcp.get_tools()
+    open_reads = {
+        name
+        for name, t in mounted_tools.items()
+        if t.annotations and t.annotations.readOnlyHint and t.annotations.openWorldHint
+    }
+    open_world = {name for name, t in mounted_tools.items() if t.annotations and t.annotations.openWorldHint}
+
+    assert open_reads == READS_OUTSIDE
+    assert set(EXTERNAL_WRITE_TOOLS) <= open_world
+
+
 # What a credential needs to list and call each tool: a key narrowed to these
 # scopes is the only thing between it and the tool. Any one of a tuple's scopes is enough.
 TOOL_SCOPES = {
@@ -236,6 +268,19 @@ WRITE_TOOLS_ON_READ_SCOPES = {
     *("forecast_compare_forecasts", "forecast_get_forecasts", "forecast_get_market_depth"),
     *("forecast_get_watchlist", "forecast_history", "forecast_resolved"),
 }
+
+
+def is_write_scope(scope: str) -> bool:
+    return scope == "write" or scope.endswith(":write") or scope in EXTERNAL_WRITE_SCOPES
+
+
+def test_no_tool_needing_a_write_scope_is_marked_read_only():
+    # Provider keys are secrets, so even listing them takes write.
+    on_write_scopes = {
+        name for name, scopes in TOOL_SCOPES.items() if all(is_write_scope(s) for s in scopes)
+    }
+
+    assert on_write_scopes & READ_ONLY_TOOLS == {"agent_key_list"}
 
 
 def test_only_read_only_tools_accept_a_read_scope():

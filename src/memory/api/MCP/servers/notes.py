@@ -8,7 +8,7 @@ from pathlib import PurePosixPath
 from fastmcp import FastMCP
 
 from memory.api.MCP.access import get_mcp_current_user
-from memory.api.MCP.visibility import READ_ONLY, require_scopes, visible_when
+from memory.api.MCP.visibility import READ_ONLY, require_scopes, visible_when, writes
 from memory.common import paths, settings
 from memory.common.access_control import (
     UserLike,
@@ -45,7 +45,7 @@ def notes_relative(db_filename: str) -> str:
     return str(PurePosixPath(db_filename).relative_to(paths.to_db_filename(settings.NOTES_STORAGE_DIR)))
 
 
-@notes_mcp.tool()
+@notes_mcp.tool(annotations=writes(destructive=True, idempotent=False))
 @visible_when(require_scopes(SCOPE_NOTES_WRITE))
 async def upsert(
     content: str,

@@ -81,7 +81,7 @@ from memory.agents.subscriptions import (
 from memory.agents.work import HELD_OUT
 from memory.api.auth import client_capped, lookup_principal, token_api_key
 from memory.api.MCP.access import get_mcp_current_user
-from memory.api.MCP.visibility import READ_ONLY, require_scopes, visible_when
+from memory.api.MCP.visibility import READ_ONLY, require_scopes, visible_when, writes
 from memory.common import settings
 from memory.common.access_control import credential_scopes, has_admin_scope, narrow_scopes
 from memory.common.crypto import same_secret
@@ -407,7 +407,7 @@ async def check_spec(spec: AgentSpec) -> None:
         raise ValueError("; ".join(errors))
 
 
-@agent_mcp.tool()
+@agent_mcp.tool(annotations=writes(destructive=True, idempotent=False))
 @visible_when(require_scopes(SCOPE_AGENTS))
 async def upsert(
     name: str, spec: SpecInput, description: str | None = None, definition_id: int | None = None
@@ -478,7 +478,7 @@ async def upsert(
     return saved | {"warnings": await exposure_warnings(parsed) if fed else []}
 
 
-@agent_mcp.tool()
+@agent_mcp.tool(annotations=writes(destructive=True, idempotent=True))
 @visible_when(require_scopes(SCOPE_AGENTS))
 async def delete(definition_id: int) -> dict:
     """Delete an agent definition with its subscriptions, cancelling its
@@ -645,7 +645,7 @@ def require_notify_channel(db: DBSession, user_id: int) -> None:
     )
 
 
-@agent_mcp.tool()
+@agent_mcp.tool(annotations=writes(destructive=True, idempotent=False, open_world=True))
 @visible_when(require_scopes(SCOPE_AGENTS))
 async def run(
     input: str,
@@ -739,7 +739,7 @@ async def run(
         return {"run_id": started.id, "status": started.status}
 
 
-@agent_mcp.tool()
+@agent_mcp.tool(annotations=writes(destructive=False, idempotent=True))
 @visible_when(require_scopes(SCOPE_AGENTS))
 async def wait(
     run_id: str,
@@ -799,7 +799,7 @@ def mark_seen(run: AgentRun) -> None:
         run.seen_at = datetime.now(timezone.utc)
 
 
-@agent_mcp.tool()
+@agent_mcp.tool(annotations=writes(destructive=False, idempotent=True))
 @visible_when(require_scopes(SCOPE_AGENTS))
 async def list_runs(
     definition_id: int | None = None,
@@ -856,7 +856,7 @@ async def list_runs(
         return {"runs": [shown_run(r, narrowed) for r in runs]}
 
 
-@agent_mcp.tool()
+@agent_mcp.tool(annotations=writes(destructive=True, idempotent=True))
 @visible_when(require_scopes(SCOPE_AGENTS))
 async def cancel(run_id: str) -> dict:
     """Cancel a run and the runs it started. Pending runs stop at once; running ones
@@ -874,7 +874,7 @@ def cancel_run(run_id: str, user_id: int, is_admin: bool) -> dict:
         return shown_run(found, narrowed_credential())
 
 
-@agent_mcp.tool()
+@agent_mcp.tool(annotations=writes(destructive=False, idempotent=True))
 @visible_when(require_scopes(SCOPE_AGENTS))
 async def star(run_id: str, starred: bool) -> dict:
     """Star a run to keep it past its retention (its agent's retention_days, else AGENT_RUN_RETENTION_DAYS).
@@ -1113,7 +1113,7 @@ def take_from(
         return None
 
 
-@agent_mcp.tool()
+@agent_mcp.tool(annotations=writes(destructive=False, idempotent=False))
 @visible_when(require_scopes(SCOPE_AGENTS_WORK))
 async def work_claim(
     capabilities: dict | None = None,
@@ -1246,7 +1246,7 @@ def record_outcome(
         return run.serialize()
 
 
-@agent_mcp.tool()
+@agent_mcp.tool(annotations=writes(destructive=False, idempotent=False))
 @visible_when(require_scopes(SCOPE_AGENTS_WORK))
 async def work_submit(
     run_id: str,
@@ -1441,7 +1441,7 @@ async def server_list() -> dict:
     return {"servers": user_servers()}
 
 
-@agent_mcp.tool()
+@agent_mcp.tool(annotations=writes(destructive=True, idempotent=False, open_world=True))
 @visible_when(require_scopes(SCOPE_AGENTS_SERVERS))
 async def server_upsert(
     name: str,
@@ -1527,7 +1527,7 @@ async def server_upsert(
     }
 
 
-@agent_mcp.tool()
+@agent_mcp.tool(annotations=writes(destructive=False, idempotent=False, open_world=True))
 @visible_when(require_scopes(SCOPE_AGENTS_SERVERS))
 async def server_authorize(server_id: int) -> dict:
     """A fresh URL to (re-)authorize one of your OAuth MCP servers in a browser."""
@@ -1539,7 +1539,7 @@ async def server_authorize(server_id: int) -> dict:
         raise ValueError(str(e)) from e
 
 
-@agent_mcp.tool()
+@agent_mcp.tool(annotations=writes(destructive=True, idempotent=True, open_world=True))
 @visible_when(require_scopes(SCOPE_AGENTS_SERVERS))
 async def server_refresh_tools(server_id: int) -> dict:
     """Re-list a server's tools: what was added, removed, changed or dropped (and why)."""
@@ -1553,7 +1553,7 @@ async def server_refresh_tools(server_id: int) -> dict:
     return {"diff": diff, "server": serialized(server_id)}
 
 
-@agent_mcp.tool()
+@agent_mcp.tool(annotations=writes(destructive=True, idempotent=True, open_world=True))
 @visible_when(require_scopes(SCOPE_AGENTS_SERVERS))
 async def server_disconnect(server_id: int) -> dict:
     """Revoke (best effort) and forget a server's tokens; it stays registered."""
@@ -1571,7 +1571,7 @@ async def server_disconnect(server_id: int) -> dict:
     return serialized(server_id)
 
 
-@agent_mcp.tool()
+@agent_mcp.tool(annotations=writes(destructive=True, idempotent=True, open_world=True))
 @visible_when(require_scopes(SCOPE_AGENTS_SERVERS))
 async def server_delete(server_id: int) -> dict:
     """Delete one of your MCP servers. Refused while any of your agents use it."""
@@ -1702,7 +1702,7 @@ async def key_list() -> dict:
     }
 
 
-@agent_mcp.tool()
+@agent_mcp.tool(annotations=writes(destructive=True, idempotent=False, open_world=True))
 @visible_when(require_scopes(SCOPE_WRITE))
 async def key_upsert(
     provider: str | None = None,
@@ -1788,7 +1788,7 @@ async def key_upsert(
         return row.serialize()
 
 
-@agent_mcp.tool()
+@agent_mcp.tool(annotations=writes(destructive=True, idempotent=True))
 @visible_when(require_scopes(SCOPE_WRITE))
 async def key_delete(key_ref: int | str) -> dict:
     """Delete one of your provider keys. Agents that pin it (`pinned_by`) fail

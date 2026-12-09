@@ -55,7 +55,18 @@ logger = logging.getLogger(__name__)
 
 # For tools that only read memory: agents warn about every tool without it, as
 # one that can write or reach outside memory.
-READ_ONLY = ToolAnnotations(readOnlyHint=True)
+READ_ONLY = ToolAnnotations(readOnlyHint=True, openWorldHint=False)
+# For tools that only read, but from a service outside memory.
+READS_OUTSIDE = ToolAnnotations(readOnlyHint=True, openWorldHint=True)
+
+
+def writes(*, destructive: bool, idempotent: bool, open_world: bool = False) -> ToolAnnotations:
+    """Annotations for a tool that changes something: whether it may overwrite or
+    remove (else only adds), whether repeating a call changes nothing more, and
+    whether it reaches past memory."""
+    return ToolAnnotations(
+        readOnlyHint=False, destructiveHint=destructive, idempotentHint=idempotent, openWorldHint=open_world
+    )
 
 # Type alias for checker functions
 VisibilityCheckerFunc = Callable[[dict, DBSession | None], Awaitable[bool]]

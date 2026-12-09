@@ -13,7 +13,7 @@ from memory.api.MCP.access import (
     get_mcp_current_user,
     log_item_access,
 )
-from memory.api.MCP.visibility import READ_ONLY, has_items, require_scopes, visible_when
+from memory.api.MCP.visibility import READS_OUTSIDE, has_items, require_scopes, visible_when
 from memory.common.db.connection import make_session
 from memory.common.db.models import GithubPR
 from memory.common.github import GithubClient
@@ -25,7 +25,7 @@ logger = logging.getLogger(__name__)
 github_mcp = FastMCP("memory-github")
 
 
-@github_mcp.tool(annotations=READ_ONLY)
+@github_mcp.tool(annotations=READS_OUTSIDE)
 @visible_when(require_scopes(SCOPE_READ), has_items(GithubPR))
 async def pr_diff(id: int) -> dict:
     """The full diff of a GitHub PR as it is on GitHub now, unclipped.

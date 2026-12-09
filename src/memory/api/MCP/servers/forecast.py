@@ -39,7 +39,7 @@ from memory.common.markets import (
     get_cached_search,
     set_cached_search,
 )
-from memory.api.MCP.visibility import require_scopes, visible_when
+from memory.api.MCP.visibility import require_scopes, visible_when, writes
 from memory.common.scopes import SCOPE_FORECAST, SCOPE_FORECAST_WRITE, has_scope
 
 # Short name to stay under 20 char limit for full server name
@@ -69,7 +69,7 @@ def _get_user_session_from_token(session) -> "UserSession | None":
 # --- Search Tools ---
 
 
-@forecast_mcp.tool()
+@forecast_mcp.tool(annotations=writes(destructive=False, idempotent=True, open_world=True))
 @visible_when(require_scopes(SCOPE_FORECAST))
 async def get_forecasts(
     term: str,
@@ -104,7 +104,7 @@ async def get_forecasts(
     return results
 
 
-@forecast_mcp.tool()
+@forecast_mcp.tool(annotations=writes(destructive=True, idempotent=True))
 @visible_when(require_scopes(SCOPE_FORECAST_WRITE))
 async def clear_cache() -> dict:
     """Clear all cached forecast data, for every user, not only yours.
@@ -124,7 +124,7 @@ async def clear_cache() -> dict:
 # --- History Tools ---
 
 
-@forecast_mcp.tool()
+@forecast_mcp.tool(annotations=writes(destructive=False, idempotent=True, open_world=True))
 @visible_when(require_scopes(SCOPE_FORECAST))
 async def history(
     market_id: str,
@@ -244,7 +244,7 @@ async def history(
 # --- Depth Tools ---
 
 
-@forecast_mcp.tool()
+@forecast_mcp.tool(annotations=writes(destructive=False, idempotent=True, open_world=True))
 @visible_when(require_scopes(SCOPE_FORECAST))
 async def get_market_depth(
     market_id: str,
@@ -340,7 +340,7 @@ async def get_market_depth(
 # --- Analysis Tools ---
 
 
-@forecast_mcp.tool()
+@forecast_mcp.tool(annotations=writes(destructive=False, idempotent=True, open_world=True))
 @visible_when(require_scopes(SCOPE_FORECAST))
 async def compare_forecasts(
     term: str,
@@ -373,7 +373,7 @@ async def compare_forecasts(
     return await compare_forecasts_data(term, min_volume)
 
 
-@forecast_mcp.tool()
+@forecast_mcp.tool(annotations=writes(destructive=False, idempotent=True, open_world=True))
 @visible_when(require_scopes(SCOPE_FORECAST))
 async def resolved(
     term: str | None = None,
@@ -421,7 +421,7 @@ async def resolved(
 # --- Watchlist Tools ---
 
 
-@forecast_mcp.tool()
+@forecast_mcp.tool(annotations=writes(destructive=False, idempotent=True))
 @visible_when(require_scopes(SCOPE_FORECAST_WRITE))
 async def watch_market(
     market_id: str,
@@ -504,7 +504,7 @@ async def watch_market(
     }
 
 
-@forecast_mcp.tool()
+@forecast_mcp.tool(annotations=writes(destructive=False, idempotent=True, open_world=True))
 @visible_when(require_scopes(SCOPE_FORECAST))
 async def get_watchlist() -> list[dict]:
     """Get all markets you are watching with current prices and changes.
@@ -597,7 +597,7 @@ async def get_watchlist() -> list[dict]:
     return results
 
 
-@forecast_mcp.tool()
+@forecast_mcp.tool(annotations=writes(destructive=True, idempotent=True))
 @visible_when(require_scopes(SCOPE_FORECAST_WRITE))
 async def unwatch_market(
     market_id: str,

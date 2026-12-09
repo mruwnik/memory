@@ -15,7 +15,7 @@ from memory.api.MCP.access import (
     get_mcp_current_user,
     user_id_for_token,
 )
-from memory.api.MCP.visibility import READ_ONLY, require_scopes, user_has, visible_when
+from memory.api.MCP.visibility import READS_OUTSIDE, READ_ONLY, require_scopes, user_has, visible_when, writes
 from memory.common import settings
 from memory.common.access_control import apply_access_filter_to_query
 from memory.common.db.connection import DBSession, make_session
@@ -287,7 +287,7 @@ def fetch_thread(session: DBSession, item_id: int, limit: int) -> dict[str, Any]
 # --- MCP Tools ---
 
 
-@slack_mcp.tool()
+@slack_mcp.tool(annotations=writes(destructive=False, idempotent=False, open_world=True))
 @visible_when(require_scopes(SCOPE_SLACK_WRITE), has_slack_workspaces)
 async def send(
     message: str,
@@ -358,7 +358,7 @@ async def send(
     }
 
 
-@slack_mcp.tool()
+@slack_mcp.tool(annotations=writes(destructive=False, idempotent=True, open_world=True))
 @visible_when(require_scopes(SCOPE_SLACK_WRITE), has_slack_workspaces)
 async def add_reaction(
     channel: str,
@@ -487,7 +487,7 @@ def slack_ts(value: str) -> str:
     return f"{moment.timestamp():.6f}"
 
 
-@slack_mcp.tool(annotations=READ_ONLY)
+@slack_mcp.tool(annotations=READS_OUTSIDE)
 @visible_when(require_scopes(SCOPE_SLACK), has_slack_workspaces)
 async def get_channel_history(
     channel: str,

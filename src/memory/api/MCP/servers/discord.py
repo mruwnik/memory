@@ -17,7 +17,7 @@ from memory.api.MCP.access import (
     get_mcp_current_user,
     user_id_for_token,
 )
-from memory.api.MCP.visibility import READ_ONLY, require_scopes, user_has, visible_when
+from memory.api.MCP.visibility import READ_ONLY, require_scopes, user_has, visible_when, writes
 from memory.common import discord as discord_client
 from memory.common import settings
 from memory.common.access_control import UserProxy, apply_access_filter_to_query, has_admin_scope
@@ -288,7 +288,7 @@ def suggest_people(session: DBSession, caller: UserProxy, query: str, tag: str) 
     }]
 
 
-@discord_mcp.tool()
+@discord_mcp.tool(annotations=writes(destructive=False, idempotent=False, open_world=True))
 @visible_when(require_scopes(SCOPE_DISCORD_WRITE), has_discord_bots)
 async def send_message(
     message: str,

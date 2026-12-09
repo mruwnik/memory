@@ -14,7 +14,7 @@ from sqlalchemy.orm import Session, scoped_session, selectinload
 from memory.agents.mcp_client import refuse_in_run
 from memory.api.MCP.access import get_mcp_current_user
 from memory.api.MCP.audit import audit_call
-from memory.api.MCP.visibility import READ_ONLY, require_scopes, visible_when
+from memory.api.MCP.visibility import READ_ONLY, require_scopes, visible_when, writes
 from memory.common.access_control import (
     UserLike,
     filter_projects_query,
@@ -212,7 +212,7 @@ def upsert_team_record(
     return team, "created"
 
 
-@teams_mcp.tool()
+@teams_mcp.tool(annotations=writes(destructive=True, idempotent=False))
 @visible_when(require_scopes(SCOPE_TEAMS_WRITE))
 @audit_call(level=logging.INFO)
 async def upsert(
@@ -518,7 +518,7 @@ async def list_all(
 # ============== Team Membership ==============
 
 
-@teams_mcp.tool()
+@teams_mcp.tool(annotations=writes(destructive=False, idempotent=True))
 @visible_when(require_scopes(SCOPE_TEAMS_WRITE))
 @audit_call(level=logging.INFO)
 async def team_add_member(
@@ -602,7 +602,7 @@ async def team_add_member(
         }
 
 
-@teams_mcp.tool()
+@teams_mcp.tool(annotations=writes(destructive=True, idempotent=True))
 @visible_when(require_scopes(SCOPE_TEAMS_WRITE))
 @audit_call(level=logging.INFO)
 async def team_remove_member(

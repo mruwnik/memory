@@ -11,7 +11,7 @@ from fastmcp import FastMCP
 
 from memory.agents.subscription_input import new_tag, preamble, untrusted_value, wrap_fields
 from memory.api.MCP.access import get_mcp_current_user
-from memory.api.MCP.visibility import READ_ONLY, require_scopes, visible_when
+from memory.api.MCP.visibility import READ_ONLY, require_scopes, visible_when, writes
 from memory.common.dates import parse_iso_datetime_utc
 from memory.common.db.connection import make_session
 from memory.common.scopes import SCOPE_POLLING, SCOPE_POLLING_WRITE
@@ -86,7 +86,7 @@ def set_daily_window(
     poll.window_timezone, poll.window_start_hour, poll.window_end_hour = zone, start_hour, end_hour
 
 
-@polling_mcp.tool()
+@polling_mcp.tool(annotations=writes(destructive=True, idempotent=False))
 @visible_when(require_scopes(SCOPE_POLLING_WRITE))
 async def upsert_poll(
     poll_id: int | None = None,
@@ -276,7 +276,7 @@ async def list_polls(
         return {"untrusted": preamble(tag), "polls": [wrapped_poll(tag, p) for p in polls]}
 
 
-@polling_mcp.tool()
+@polling_mcp.tool(annotations=writes(destructive=True, idempotent=True))
 @visible_when(require_scopes(SCOPE_POLLING_WRITE))
 async def delete_poll(poll_id: int) -> dict:
     """

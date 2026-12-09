@@ -9,7 +9,7 @@ from typing import Any
 from fastmcp import FastMCP
 
 from memory.api.MCP.access import UserProxy, get_mcp_current_user
-from memory.api.MCP.visibility import require_scopes, user_has, visible_when
+from memory.api.MCP.visibility import require_scopes, user_has, visible_when, writes
 from memory.common import settings
 from memory.common.access_control import get_accessible_source_item_by_filename
 from memory.common.db.connection import make_session
@@ -82,7 +82,7 @@ def _load_attachment(path: str, user: UserProxy | None) -> EmailAttachmentData |
     )
 
 
-@email_mcp.tool()
+@email_mcp.tool(annotations=writes(destructive=False, idempotent=False, open_world=True))
 @visible_when(require_scopes(SCOPE_EMAIL_WRITE), has_send_accounts)
 async def send(
     to: list[str],

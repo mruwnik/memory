@@ -16,7 +16,7 @@ from memory.api.MCP.access import (
     get_mcp_current_user,
     get_project_roles_by_user_id,
 )
-from memory.api.MCP.visibility import READ_ONLY, has_items, require_scopes, visible_when
+from memory.api.MCP.visibility import READ_ONLY, has_items, require_scopes, visible_when, writes
 from memory.common.access_control import (
     build_access_filter,
     has_admin_scope,
@@ -267,7 +267,7 @@ async def fetch(task_id: int, include_journal: bool = False) -> dict:
         return result
 
 
-@organizer_mcp.tool()
+@organizer_mcp.tool(annotations=writes(destructive=False, idempotent=False))
 @visible_when(require_scopes(SCOPE_ORGANIZER_WRITE))
 async def create_task(
     title: str,
@@ -350,7 +350,7 @@ def indexed(task: Task) -> tuple:
     return (task.task_title, task.due_date, task.priority, task.status, list(task.tags or []))
 
 
-@organizer_mcp.tool()
+@organizer_mcp.tool(annotations=writes(destructive=True, idempotent=True))
 @visible_when(require_scopes(SCOPE_ORGANIZER_WRITE), has_items(Task))
 async def update_task(
     task_id: int,
