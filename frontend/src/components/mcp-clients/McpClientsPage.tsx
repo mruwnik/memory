@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState } from 'react'
 import { useMcpClients, type GrantableScope, type McpClient } from '@/hooks/useMcpClients'
 import { useAuth } from '@/hooks/useAuth'
+import { DefaultScopesCard } from './DefaultScopesCard'
 import { Badge, Button, Checkbox, ConfirmButton, EmptyState, Fieldset, FormActions, List, Modal, Page, RefreshButton, Row, Toolbar, useActionNotice } from '@/components/shared/ui'
 
 const FULL_ACCESS = '*'
@@ -49,6 +50,7 @@ export const McpClientsPage = () => {
   return (
     <Page title="MCP clients" loading={clients === null && !error && 'Loading MCP clients...'} error={error} onRetry={load}
       description={`Apps connected to memory over OAuth, such as Claude or an IDE. Each acts with at most the scopes granted here, and never more than ${admin ? 'its user' : 'you'} can.`}>
+      {admin && <DefaultScopesCard />}
       <Toolbar actions={<RefreshButton onClick={load} />} />
       {notice}
       {clients?.length === 0 && <EmptyState message="No MCP clients have connected yet" />}

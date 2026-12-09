@@ -1,11 +1,10 @@
 import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react'
 import { useSettings, type SettingRow, type SettingsState } from '@/hooks/useSettings'
-import { Badge, Button, Card, ConfirmButton, Field, FormActions, Input, List, MultiSelect, Notice, Page, Row, RowError, useActionNotice, useSubmit } from '@/components/shared/ui'
+import { Badge, Button, Card, ConfirmButton, Field, FormActions, Input, List, Notice, Page, Row, RowError, useActionNotice, useSubmit } from '@/components/shared/ui'
 
 const RESTART_COMMAND = 'tools/ops/restart.sh api'
 export const VOYAGE_SETTING_KEY = 'voyage_api_key'
 const MCP_SETTING_KEY = 'disabled_mcp_servers'
-const CLIENT_SCOPES_KEY = 'mcp_client_default_scopes'
 const SEARCH_CEILING_KEYS = ['enable_bm25_search', 'enable_search_scoring', 'enable_hyde_expansion', 'enable_query_analysis', 'enable_reranking']
 export const MODULES_DESCRIPTION = 'Applies once the api restarts. A module that is off hides its pages, MCP tools and scopes; its data stays.'
 
@@ -18,15 +17,15 @@ const voyageVerdict = ({ ok, voyage_status }: { ok: boolean; voyage_status: numb
   return { ok, message: `Voyage rejected the key${voyage_status ? ` (HTTP ${voyage_status})` : ''}.` }
 }
 
-const lockedNote = (row: SettingRow) => `Set by the operator in the environment (${row.env_var})`
+export const lockedNote = (row: SettingRow) => `Set by the operator in the environment (${row.env_var})`
 
-const SourceBadge = ({ row }: { row: SettingRow }) => (
+export const SourceBadge = ({ row }: { row: SettingRow }) => (
   <Badge tone={row.source === 'env' ? 'warning' : row.source === 'ui' ? 'primary' : 'neutral'}>
     {row.source === 'env' ? 'set by the operator' : row.source === 'ui' ? 'set here' : 'default'}
   </Badge>
 )
 
-type Save = (values: Record<string, unknown>, success: string) => Promise<boolean>
+export type Save = (values: Record<string, unknown>, success: string) => Promise<boolean>
 
 interface RowProps {
   row: SettingRow
@@ -204,26 +203,6 @@ const McpServers = ({ row, busy, save }: RowProps) => {
   )
 }
 
-export const ClientDefaultScopes = ({ row, busy, save }: RowProps) => {
-  const current = Array.isArray(row.value) ? row.value as string[] : []
-  const [picked, setPicked] = useState(current)
-  if (row.locked) {
-    return <p className="text-sm text-slate-700">{current.join(', ') || 'none'}. {lockedNote(row)}.</p>
-  }
-  return (
-    <form className="space-y-3" onSubmit={e => { e.preventDefault(); void save({ [row.key]: picked }, 'Default MCP client scopes saved.') }}>
-      {row.error && <Notice tone="warning">{row.error}</Notice>}
-      <Field label="Default scopes">
-        <MultiSelect options={row.choices} value={picked} onChange={setPicked} placeholder="No access" />
-      </Field>
-      <FormActions>
-        {row.source === 'ui' && <Button disabled={busy} onClick={async () => { if (await save({ [row.key]: null }, 'Default MCP client scopes reset.')) setPicked(['read']) }}>Reset</Button>}
-        <Button type="submit" variant="primary" disabled={busy}>Save defaults</Button>
-      </FormActions>
-    </form>
-  )
-}
-
 export const RestartBanner = ({ state, onRestart, busy }: { state: SettingsState; onRestart: () => void; busy: boolean }) => {
   const pending = state.settings.filter(s => s.pending_restart).map(s => s.module ? `module ${s.module}` : s.description)
   return (
@@ -247,7 +226,6 @@ const SettingsPage = ({ onRestarted }: Props) => {
   const rows = state?.settings ?? []
   const voyage = rows.find(s => s.kind === 'secret' && s.key === VOYAGE_SETTING_KEY)
   const mcp = rows.find(s => s.key === MCP_SETTING_KEY)
-  const clientScopes = rows.find(s => s.key === CLIENT_SCOPES_KEY)
   const ceilings = rows.filter(s => SEARCH_CEILING_KEYS.includes(s.key))
   const modules = moduleRows(state)
 
@@ -272,12 +250,6 @@ const SettingsPage = ({ onRestarted }: Props) => {
           {mcp
             ? <McpServers row={mcp} busy={busy} save={save} />
             : <Notice tone="warning">This api does not report the {MCP_SETTING_KEY} setting, so MCP servers can't be managed here.</Notice>}
-        </Card>
-      )}
-      {clientScopes && (
-        <Card region title="MCP clients" actions={<SourceBadge row={clientScopes} />}
-          description="Scopes a newly connected MCP client gets. Its user can then widen it, up to their own scopes, on the MCP clients page. Clients already connected keep theirs; the web UI always has full access.">
-          <ClientDefaultScopes row={clientScopes} busy={busy} save={save} />
         </Card>
       )}
       {ceilings.length > 0 && (

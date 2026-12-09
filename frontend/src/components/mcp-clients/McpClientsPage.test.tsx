@@ -1,13 +1,17 @@
 import { beforeEach, expect, it, vi } from 'vitest'
 import { renderWithUser, screen, waitFor, within } from '@/test/utils'
 import type { McpClient } from '@/hooks/useMcpClients'
+import type { SettingRow } from '@/hooks/useSettings'
 
 const list = vi.fn()
 const scopes = vi.fn()
 const setScopes = vi.fn()
 const remove = vi.fn()
 const hasScope = vi.fn()
+const getSettings = vi.fn()
+const updateSettings = vi.fn()
 vi.mock('@/hooks/useMcpClients', () => ({ useMcpClients: () => ({ list, scopes, setScopes, remove }) }))
+vi.mock('@/hooks/useSettings', () => ({ useSettings: () => ({ getSettings, updateSettings }) }))
 vi.mock('@/hooks/useAuth', () => ({ useAuth: () => ({ hasScope }) }))
 import { McpClientsPage } from './McpClientsPage'
 
@@ -38,6 +42,7 @@ beforeEach(() => {
   scopes.mockResolvedValue(SCOPES)
   setScopes.mockResolvedValue(client())
   remove.mockResolvedValue({})
+  getSettings.mockResolvedValue({ settings: [], restart_pending: false, self_restart: false })
 })
 
 it('lists clients with where they redirect and what they may do', async () => {
@@ -104,4 +109,61 @@ it('deletes a client after confirming', async () => {
 
   await waitFor(() => expect(remove).toHaveBeenCalledWith('c1'))
   expect(await screen.findByText('No MCP clients have connected yet')).toBeInTheDocument()
+})
+
+const defaultScopes = (overrides: Partial<SettingRow> = {}): SettingRow => ({
+  key: 'mcp_client_default_scopes',
+  kind: 'list',
+  applies: 'live',
+  description: 'Default client scopes',
+  env_var: 'MCP_CLIENT_DEFAULT_SCOPES',
+  source: 'default',
+  locked: false,
+  set: false,
+  value: ['read'],
+  key_hint: null,
+  choices: ['notes', 'read', 'write'],
+  pending_restart: false,
+  error: null,
+  module: null,
+  mcp_servers: [],
+  ...overrides,
+})
+
+const settingsWith = (row: SettingRow) => ({ settings: [row], restart_pending: false, self_restart: false })
+
+it('lets an admin save the default scopes for new clients', async () => {
+  hasScope.mockReturnValue(true)
+  list.mockResolvedValue([])
+  getSettings.mockResolvedValue(settingsWith(defaultScopes()))
+  updateSettings.mockResolvedValue(settingsWith(defaultScopes({ value: ['read', 'notes'], source: 'ui' })))
+  const { user } = renderWithUser(<McpClientsPage />)
+
+  const card = await screen.findByRole('region', { name: 'Default for new clients' })
+  await user.type(within(card).getByRole('combobox', { name: 'Default scopes' }), 'notes')
+  await user.click(screen.getByRole('option', { name: 'notes' }))
+  await user.click(within(card).getByRole('button', { name: 'Save defaults' }))
+
+  await waitFor(() => expect(updateSettings).toHaveBeenCalledWith({ mcp_client_default_scopes: ['read', 'notes'] }))
+})
+
+it('shows operator-set default scopes without controls', async () => {
+  hasScope.mockReturnValue(true)
+  list.mockResolvedValue([])
+  getSettings.mockResolvedValue(settingsWith(defaultScopes({ value: ['read', 'write'], source: 'env', locked: true })))
+  renderWithUser(<McpClientsPage />)
+
+  const card = await screen.findByRole('region', { name: 'Default for new clients' })
+  expect(within(card).getByText('set by the operator')).toBeInTheDocument()
+  expect(within(card).getByText(/read, write\. Set by the operator in the environment \(MCP_CLIENT_DEFAULT_SCOPES\)/)).toBeInTheDocument()
+  expect(within(card).queryByRole('button')).toBeNull()
+})
+
+it('neither shows nor loads the default scopes for a non-admin', async () => {
+  list.mockResolvedValue([])
+  renderWithUser(<McpClientsPage />)
+
+  expect(await screen.findByText('No MCP clients have connected yet')).toBeInTheDocument()
+  expect(screen.queryByRole('region', { name: 'Default for new clients' })).toBeNull()
+  expect(getSettings).not.toHaveBeenCalled()
 })
