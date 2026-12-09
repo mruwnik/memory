@@ -108,7 +108,7 @@ class EmailAccountCreate(BaseModel):
     folders: list[str] = []
     tags: list[str] = []
     check_interval: int = Field(default=60, ge=1, description="Minutes between syncs")
-    send_enabled: bool = True
+    send_enabled: bool = False
     # Access control
     project_id: int | None = None
     # StorableSensitivityLiteral includes the "hidden" tombstone, which excludes

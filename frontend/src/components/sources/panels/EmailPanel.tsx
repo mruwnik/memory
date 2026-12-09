@@ -66,6 +66,11 @@ export const EmailPanel = () => {
     loadAccounts()
   })
 
+  const handleToggleSend = (account: EmailAccount) => run(async () => {
+    await updateEmailAccount(account.id, { send_enabled: !account.send_enabled })
+    loadAccounts()
+  })
+
   const handleSync = (id: number) => run(async () => {
     await syncEmailAccount(id)
     loadAccounts()
@@ -100,6 +105,12 @@ export const EmailPanel = () => {
                 `LLM: ${llmKeyLabel(account.llm_key)}`,
               ]}
               onToggleActive={() => handleToggleActive(account)}
+              additionalActions={
+                <Button size="sm" aria-pressed={account.send_enabled} title="Allow email to be sent from this account: notifications, password resets and the email_send tool"
+                  onClick={() => handleToggleSend(account)}>
+                  {account.send_enabled ? 'Sending on' : 'Sending off'}
+                </Button>
+              }
               onEdit={() => setEditingAccount(account)}
               onDelete={() => handleDelete(account.id)}
               onSync={() => handleSync(account.id)}
@@ -209,7 +220,7 @@ const EmailForm = ({ account, googleAccounts, projects, onSubmit, onCancel }: Em
     folders: account?.folders || [],
     tags: account?.tags || [],
     check_interval: account?.check_interval ?? 60,
-    send_enabled: account?.send_enabled ?? true,
+    send_enabled: account?.send_enabled ?? false,
     project_id: account?.project_id || undefined as number | undefined,
     sensitivity: account?.sensitivity || 'basic' as 'public' | 'basic' | 'internal' | 'confidential' | 'hidden',
     llm_key: undefined as LLMKeyChoice | undefined,

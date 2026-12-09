@@ -353,7 +353,7 @@ def test_create_account_sets_defaults(client, user, db_session):
     data = response.json()
     assert data["imap_port"] == 993  # Default
     assert data["use_ssl"] is True  # Default
-    assert data["send_enabled"] is True  # Default
+    assert data["send_enabled"] is False  # Default
     assert data["active"] is True  # Default
     assert data["folders"] == []  # Default empty
     assert data["tags"] == []  # Default empty

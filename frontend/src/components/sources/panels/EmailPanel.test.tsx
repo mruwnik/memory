@@ -152,6 +152,7 @@ describe('EmailPanel create flow', () => {
       username: 'meuser',
       password: 'secret',
       use_ssl: true,
+      send_enabled: false,
     })
   })
 
@@ -213,6 +214,21 @@ describe('EmailPanel mutate flows', () => {
       )
       expect(patch).toBeTruthy()
       expect(JSON.parse((patch![1] as RequestInit).body as string)).toEqual({ active: false })
+    })
+  })
+
+  it.each([
+    [true, 'Sending on', false],
+    [false, 'Sending off', true],
+  ])('flips sending from the row (send_enabled %s)', async (sendEnabled, label, sent) => {
+    const fetchMock = mockFetchRoutes(baseRoutes([{ ...imapAccount, send_enabled: sendEnabled }]))
+    const { user } = renderWithRouter(<EmailPanel />)
+    await user.click(await screen.findByRole('button', { name: label }))
+    await waitFor(() => {
+      const patch = fetchMock.mock.calls.find(
+        ([url, init]) => String(url).includes('/email-accounts/1') && (init as RequestInit)?.method === 'PATCH',
+      )
+      expect(JSON.parse((patch![1] as RequestInit).body as string)).toEqual({ send_enabled: sent })
     })
   })
 

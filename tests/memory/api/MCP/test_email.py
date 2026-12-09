@@ -118,6 +118,7 @@ def email_accounts(db_session, test_user):
             account_type="gmail",
             google_account_id=None,  # Would be linked in real scenario
             active=True,
+            send_enabled=True,
         ),
         EmailAccount(
             user_id=test_user.id,
@@ -130,6 +131,7 @@ def email_accounts(db_session, test_user):
             username="testuser@work.com",
             password="workpass",
             active=True,
+            send_enabled=True,
         ),
         EmailAccount(
             user_id=test_user.id,
