@@ -464,7 +464,7 @@ async def create_event(
 ) -> dict[str, Any]:
     """
     Create an event in one of the user's own Google or CalDAV calendars.
-    Attendees are listed on the event but are not sent an invitation.
+    Attendees are listed on the event; no invitation is sent (a few CalDAV servers may send one anyway).
     The event appears in organizer_upcoming a few seconds later.
 
     Args:

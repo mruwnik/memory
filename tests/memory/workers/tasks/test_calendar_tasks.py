@@ -20,9 +20,9 @@ from memory.workers.tasks import calendar
 from memory.workers.tasks.calendar import (
     FetchedEvents,
     _create_event_hash,
-    _parse_google_event,
+    parse_google_event,
     _create_calendar_event,
-    _serialize_event_data,
+    serialize_event_data,
     EventData,
 )
 
@@ -217,7 +217,7 @@ def test_every_invitee_account_stores_a_shared_event(db_session, mock_event_data
     ]
     db_session.add_all(accounts)
     db_session.commit()
-    serialized = _serialize_event_data(mock_event_data)
+    serialized = serialize_event_data(mock_event_data)
 
     with patch("memory.common.content_processing.push_chunks_to_qdrant"):
         outcomes = [
@@ -238,7 +238,7 @@ def test_every_invitee_account_stores_a_shared_event(db_session, mock_event_data
 
 def test_serialize_event_data(mock_event_data):
     """Test event data serialization for Celery."""
-    serialized = _serialize_event_data(mock_event_data)
+    serialized = serialize_event_data(mock_event_data)
 
     # Datetimes should be converted to ISO strings
     assert isinstance(serialized["start_time"], str)
@@ -253,7 +253,7 @@ def test_serialize_event_data_none_end_time():
         start_time=datetime(2024, 1, 15, 10, 0, 0, tzinfo=timezone.utc),
         end_time=None,
     )
-    serialized = _serialize_event_data(event)
+    serialized = serialize_event_data(event)
     assert serialized["end_time"] is None
 
 
@@ -273,7 +273,7 @@ def test_parse_google_event_regular():
         "hangoutLink": "https://meet.google.com/abc-123",
     }
 
-    result = _parse_google_event(google_event, "Work Calendar")
+    result = parse_google_event(google_event, "Work Calendar")
 
     assert result["title"] == "Team Sync"
     assert result.get("external_id") == "google-event-123"
@@ -295,7 +295,7 @@ def test_parse_google_event_all_day():
         "end": {"date": "2024-12-26"},
     }
 
-    result = _parse_google_event(google_event, "Holidays")
+    result = parse_google_event(google_event, "Holidays")
 
     assert result["title"] == "Company Holiday"
     assert result.get("all_day") is True
@@ -317,7 +317,7 @@ def test_parse_google_event_with_conference_data():
         },
     }
 
-    result = _parse_google_event(google_event, "Work")
+    result = parse_google_event(google_event, "Work")
 
     assert result.get("meeting_link") == "https://zoom.us/j/123456"
 
@@ -331,7 +331,7 @@ def test_parse_google_event_no_description():
         "end": {"dateTime": "2024-01-15T15:00:00Z"},
     }
 
-    result = _parse_google_event(google_event, "Work")
+    result = parse_google_event(google_event, "Work")
 
     assert result.get("description") == ""
     assert result.get("attendees") == []
@@ -348,7 +348,7 @@ def test_parse_google_event_with_recurrence():
         "recurrence": ["RRULE:FREQ=DAILY;BYDAY=MO,TU,WE,TH,FR"],
     }
 
-    result = _parse_google_event(google_event, "Work")
+    result = parse_google_event(google_event, "Work")
 
     assert result.get("recurrence_rule") == "FREQ=DAILY;BYDAY=MO,TU,WE,TH,FR"
 
@@ -371,7 +371,7 @@ def test_parse_google_event_picks_the_rrule_line(recurrence, expected):
         "recurrence": recurrence,
     }
 
-    assert _parse_google_event(google_event, "Work").get("recurrence_rule") == expected
+    assert parse_google_event(google_event, "Work").get("recurrence_rule") == expected
 
 
 # =============================================================================
@@ -419,7 +419,7 @@ def test_create_calendar_event_no_attendees(caldav_account, mock_all_day_event):
 
 def test_sync_calendar_event_new(mock_event_data, caldav_account, db_session, qdrant):
     """Test syncing a new calendar event."""
-    serialized = _serialize_event_data(mock_event_data)
+    serialized = serialize_event_data(mock_event_data)
 
     result = calendar.sync_calendar_event(caldav_account.id, serialized)
 
@@ -469,7 +469,7 @@ def test_sync_calendar_event_records_whether_rule_expands(
 ):
     mock_event_data["recurrence_rule"] = rule
 
-    calendar.sync_calendar_event(caldav_account.id, _serialize_event_data(mock_event_data))
+    calendar.sync_calendar_event(caldav_account.id, serialize_event_data(mock_event_data))
 
     event = db_session.query(CalendarEvent).filter_by(external_id="event-123").one()
     assert event.recurrence_expandable is expandable
@@ -492,14 +492,14 @@ def test_sync_calendar_event_rechecks_rule_on_update(
     stored_rule, stored_expandable, new_rule, expandable,
 ):
     mock_event_data["recurrence_rule"] = stored_rule
-    calendar.sync_calendar_event(caldav_account.id, _serialize_event_data(mock_event_data))
+    calendar.sync_calendar_event(caldav_account.id, serialize_event_data(mock_event_data))
     db_session.query(CalendarEvent).filter_by(external_id="event-123").update(
         {"recurrence_expandable": stored_expandable}
     )
     db_session.commit()
 
     mock_event_data["recurrence_rule"] = new_rule
-    calendar.sync_calendar_event(caldav_account.id, _serialize_event_data(mock_event_data))
+    calendar.sync_calendar_event(caldav_account.id, serialize_event_data(mock_event_data))
 
     event = db_session.query(CalendarEvent).filter_by(external_id="event-123").one()
     db_session.refresh(event)
@@ -508,7 +508,7 @@ def test_sync_calendar_event_rechecks_rule_on_update(
 
 def test_sync_calendar_event_account_not_found(mock_event_data, db_session):
     """Test syncing with non-existent account."""
-    serialized = _serialize_event_data(mock_event_data)
+    serialized = serialize_event_data(mock_event_data)
 
     result = calendar.sync_calendar_event(99999, serialized)
 
@@ -521,13 +521,13 @@ def test_sync_calendar_event_update_existing(
 ):
     """Test updating an existing calendar event."""
     # First sync
-    serialized = _serialize_event_data(mock_event_data)
+    serialized = serialize_event_data(mock_event_data)
     calendar.sync_calendar_event(caldav_account.id, serialized)
 
     # Update the event
     mock_event_data["title"] = "Updated Team Meeting"
     mock_event_data["location"] = "Conference Room B"
-    serialized = _serialize_event_data(mock_event_data)
+    serialized = serialize_event_data(mock_event_data)
 
     result = calendar.sync_calendar_event(caldav_account.id, serialized)
 
@@ -562,14 +562,14 @@ def test_sync_calendar_event_update_existing(
 def test_sync_calendar_event_reembeds_stale_events(
     mock_event_data, caldav_account, db_session, qdrant, prior_status, changes, reembedded
 ):
-    calendar.sync_calendar_event(caldav_account.id, _serialize_event_data(mock_event_data))
+    calendar.sync_calendar_event(caldav_account.id, serialize_event_data(mock_event_data))
     event = db_session.query(CalendarEvent).filter_by(external_id="event-123").one()
     old_chunk_ids = {c.id for c in event.chunks}
     event.embed_status = prior_status
     db_session.commit()
 
     calendar.sync_calendar_event(
-        caldav_account.id, _serialize_event_data(cast(EventData, {**mock_event_data, **changes}))
+        caldav_account.id, serialize_event_data(cast(EventData, {**mock_event_data, **changes}))
     )
 
     db_session.expire_all()
@@ -586,10 +586,10 @@ def test_sync_calendar_event_reembeds_stale_events(
 def test_sync_calendar_event_drops_attendees_and_link_removed_upstream(
     mock_event_data, caldav_account, db_session, qdrant
 ):
-    calendar.sync_calendar_event(caldav_account.id, _serialize_event_data(mock_event_data))
+    calendar.sync_calendar_event(caldav_account.id, serialize_event_data(mock_event_data))
     removed = cast(EventData, {**mock_event_data, "attendees": [], "meeting_link": None})
 
-    calendar.sync_calendar_event(caldav_account.id, _serialize_event_data(removed))
+    calendar.sync_calendar_event(caldav_account.id, serialize_event_data(removed))
 
     db_session.expire_all()
     event = db_session.query(CalendarEvent).filter_by(external_id="event-123").one()
@@ -605,12 +605,12 @@ def test_sync_calendar_event_long_unchanged_event_is_not_resummarized(
         "memory.common.summarizer.summarize",
         side_effect=lambda *a, **k: (f"summary {next(summaries)}", []),
     ) as summarize:
-        calendar.sync_calendar_event(caldav_account.id, _serialize_event_data(long_event))
+        calendar.sync_calendar_event(caldav_account.id, serialize_event_data(long_event))
         event = db_session.query(CalendarEvent).filter_by(external_id="event-123").one()
         old_chunk_ids = {c.id for c in event.chunks}
         summarize.reset_mock()
 
-        calendar.sync_calendar_event(caldav_account.id, _serialize_event_data(long_event))
+        calendar.sync_calendar_event(caldav_account.id, serialize_event_data(long_event))
 
     db_session.expire_all()
     event = db_session.query(CalendarEvent).filter_by(external_id="event-123").one()
@@ -630,7 +630,7 @@ def test_sync_calendar_event_without_external_id(caldav_account, db_session, qdr
         external_id=None,  # No external ID
         calendar_name="Work",
     )
-    serialized = _serialize_event_data(event_data)
+    serialized = serialize_event_data(event_data)
 
     result = calendar.sync_calendar_event(caldav_account.id, serialized)
     assert result["status"] == "processed"
@@ -833,7 +833,7 @@ def test_update_event_adds_new_person_associations(
     """Test that updating an event with new attendees adds person associations."""
     # Create event with alice and bob
     mock_event_data["attendees"] = ["alice@example.com", "bob@example.com"]
-    serialized = _serialize_event_data(mock_event_data)
+    serialized = serialize_event_data(mock_event_data)
     calendar.sync_calendar_event(caldav_account.id, serialized)
 
     db_session.expire_all()
@@ -846,7 +846,7 @@ def test_update_event_adds_new_person_associations(
         "bob@example.com",
         "charlie@example.com",
     ]
-    serialized = _serialize_event_data(mock_event_data)
+    serialized = serialize_event_data(mock_event_data)
     result = calendar.sync_calendar_event(caldav_account.id, serialized)
 
     assert result["status"] == "processed"
@@ -861,7 +861,7 @@ def test_update_event_removes_old_person_associations(
     """Test that updating an event with fewer attendees removes person associations."""
     # Create event with alice and bob
     mock_event_data["attendees"] = ["alice@example.com", "bob@example.com"]
-    serialized = _serialize_event_data(mock_event_data)
+    serialized = serialize_event_data(mock_event_data)
     calendar.sync_calendar_event(caldav_account.id, serialized)
 
     db_session.expire_all()
@@ -870,7 +870,7 @@ def test_update_event_removes_old_person_associations(
 
     # Update: remove bob
     mock_event_data["attendees"] = ["alice@example.com"]
-    serialized = _serialize_event_data(mock_event_data)
+    serialized = serialize_event_data(mock_event_data)
     result = calendar.sync_calendar_event(caldav_account.id, serialized)
 
     assert result["status"] == "processed"
@@ -885,7 +885,7 @@ def test_update_event_replaces_all_person_associations(
     """Test that updating attendees fully replaces the set."""
     # Create event with alice
     mock_event_data["attendees"] = ["alice@example.com"]
-    serialized = _serialize_event_data(mock_event_data)
+    serialized = serialize_event_data(mock_event_data)
     calendar.sync_calendar_event(caldav_account.id, serialized)
 
     db_session.expire_all()
@@ -894,7 +894,7 @@ def test_update_event_replaces_all_person_associations(
 
     # Update: completely different attendee list
     mock_event_data["attendees"] = ["bob@example.com", "charlie@example.com"]
-    serialized = _serialize_event_data(mock_event_data)
+    serialized = serialize_event_data(mock_event_data)
     result = calendar.sync_calendar_event(caldav_account.id, serialized)
 
     assert result["status"] == "processed"
@@ -909,7 +909,7 @@ def test_update_event_clears_all_person_associations(
     """Test that updating with no attendees clears all associations."""
     # Create event with attendees
     mock_event_data["attendees"] = ["alice@example.com", "bob@example.com"]
-    serialized = _serialize_event_data(mock_event_data)
+    serialized = serialize_event_data(mock_event_data)
     calendar.sync_calendar_event(caldav_account.id, serialized)
 
     db_session.expire_all()
@@ -918,7 +918,7 @@ def test_update_event_clears_all_person_associations(
 
     # Update: no attendees
     mock_event_data["attendees"] = []
-    serialized = _serialize_event_data(mock_event_data)
+    serialized = serialize_event_data(mock_event_data)
     result = calendar.sync_calendar_event(caldav_account.id, serialized)
 
     # The attendee list is part of the embedded text, so dropping it re-embeds
@@ -1361,7 +1361,7 @@ def google_copy(calendar_id: str, detail: dict) -> EventData:
         "end": {"dateTime": (start + timedelta(hours=1)).isoformat()},
         **detail,
     }
-    return _parse_google_event(event, calendar_id, calendar_id)
+    return parse_google_event(event, calendar_id, calendar_id)
 
 
 # What a free/busy-only or private copy of a meeting carries
@@ -1427,13 +1427,13 @@ def test_a_removed_and_readded_account_takes_its_events_back(mock_event_data, db
     db_session.commit()
     removed = owned_caldav_account(db_session, user)
     event = cast(EventData, {**mock_event_data, "calendar_ids": ["primary"]})
-    calendar.sync_calendar_event(removed.id, _serialize_event_data(event))
+    calendar.sync_calendar_event(removed.id, serialize_event_data(event))
     db_session.delete(removed)
     db_session.commit()
 
     readded = owned_caldav_account(db_session, user)
     event = cast(EventData, {**mock_event_data, "calendar_ids": ["colleague"]})
-    calendar.sync_calendar_event(readded.id, _serialize_event_data(event))
+    calendar.sync_calendar_event(readded.id, serialize_event_data(event))
 
     db_session.expire_all()
     rows = db_session.query(CalendarEvent).filter_by(external_id="event-123").all()
@@ -1446,7 +1446,7 @@ def test_an_event_stored_before_calendars_were_recorded_is_adopted(
     mock_event_data, caldav_account, db_session, qdrant
 ):
     # Dated 2024, outside the sync window
-    calendar.sync_calendar_event(caldav_account.id, _serialize_event_data(mock_event_data))
+    calendar.sync_calendar_event(caldav_account.id, serialize_event_data(mock_event_data))
     copies = [cast(EventData, {**mock_event_data, "calendar_id": c}) for c in ("primary", "colleague")]
     fetched = FetchedEvents(copies, True, frozenset({"primary", "colleague"}))
 
@@ -1464,10 +1464,10 @@ def test_the_event_task_leaves_a_stored_events_calendars_to_the_stale_check(
 ):
     # The account's stale check may already have recorded where it is now
     stored = cast(EventData, {**mock_event_data, "calendar_ids": ["a"]})
-    calendar.sync_calendar_event(caldav_account.id, _serialize_event_data(stored))
+    calendar.sync_calendar_event(caldav_account.id, serialize_event_data(stored))
     moved = cast(EventData, {**mock_event_data, "calendar_ids": ["c"]})
 
-    calendar.sync_calendar_event(caldav_account.id, _serialize_event_data(moved))
+    calendar.sync_calendar_event(caldav_account.id, serialize_event_data(moved))
 
     assert calendar_ids_by_event(db_session, caldav_account) == {"event-123": ["a"]}
 
@@ -1683,7 +1683,7 @@ def test_sync_calendar_event_records_the_rules_cost(
 ):
     mock_event_data["recurrence_rule"] = rule
 
-    calendar.sync_calendar_event(caldav_account.id, _serialize_event_data(mock_event_data))
+    calendar.sync_calendar_event(caldav_account.id, serialize_event_data(mock_event_data))
 
     event = db_session.query(CalendarEvent).filter_by(external_id="event-123").one()
     assert (event.recurrence_cost_ms is not None) is has_cost
@@ -1693,13 +1693,13 @@ def test_sync_calendar_event_measures_a_rule_checked_without_its_cost(
     mock_event_data, caldav_account, db_session, no_embedding
 ):
     mock_event_data["recurrence_rule"] = "FREQ=WEEKLY;BYDAY=MO"
-    calendar.sync_calendar_event(caldav_account.id, _serialize_event_data(mock_event_data))
+    calendar.sync_calendar_event(caldav_account.id, serialize_event_data(mock_event_data))
     db_session.query(CalendarEvent).filter_by(external_id="event-123").update(
         {"recurrence_expandable": True, "recurrence_cost_ms": None}
     )
     db_session.commit()
 
-    calendar.sync_calendar_event(caldav_account.id, _serialize_event_data(mock_event_data))
+    calendar.sync_calendar_event(caldav_account.id, serialize_event_data(mock_event_data))
 
     event = db_session.query(CalendarEvent).filter_by(external_id="event-123").one()
     db_session.refresh(event)

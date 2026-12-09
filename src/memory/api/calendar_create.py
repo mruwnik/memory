@@ -1,7 +1,7 @@
 """Creating events in a user's own calendars (Google and CalDAV).
 
-Accounts are read from the database first, then the session is closed before any
-provider call. The new event is stored locally by the sync task, from the same
+Accounts are read from the database, and Google tokens refreshed, inside one short
+session; it is closed before any calendar call. The new event is stored locally by the sync task, from the same
 EventData a sync would read for it, so the next sync updates that row rather than
 adding a second one.
 """
@@ -12,8 +12,10 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from typing import Any, cast
 
+import httplib2
 import icalendar
 from caldav.davclient import DAVClient
+from google_auth_httplib2 import AuthorizedHttp
 from googleapiclient.discovery import build
 from googleapiclient.errors import HttpError
 
@@ -26,7 +28,7 @@ from memory.common.db.models.sources import CalendarAccount
 from memory.parsers.google_drive import refresh_credentials
 from memory.common.safe_http import NetworkPolicy
 from memory.common.caldav_session import CALDAV_TIMEOUT_SEC, caldav_error_text, pin_session
-from memory.common.calendar_parse import EventData, _parse_google_event, _serialize_event_data, parse_vevent
+from memory.common.calendar_parse import EventData, parse_google_event, serialize_event_data, parse_vevent
 
 # calendar.events reads and writes events; calendar is full access. The read-only
 # variants (calendar.readonly, calendar.events.readonly) can't create.
@@ -38,6 +40,7 @@ GOOGLE_WRITABLE_ROLES = frozenset({"owner", "writer"})
 DEFAULT_DURATION = timedelta(hours=1)
 # One create (discovery, listing, the PUT) holds an api thread at most this long
 CALDAV_CREATE_SECONDS = 60
+GOOGLE_TIMEOUT_SECONDS = 60
 RECONNECT_GOOGLE = (
     "The Google account {name!r} can't create events. Reconnect it with "
     "Calendar (write) access, then try again."
@@ -197,7 +200,7 @@ def insert_google(target: Target, service: Any, event: NewEvent, zone: str) -> E
         if e.resp.status == 403 and b"insufficient" in (e.content or b"").lower():
             raise ValueError(RECONNECT_GOOGLE.format(name=target.source.name)) from e
         raise ValueError(f"Google Calendar refused the event (HTTP {e.resp.status})") from e
-    return _parse_google_event(created, target.calendar_name, target.calendar_id)
+    return parse_google_event(created, target.calendar_name, target.calendar_id)
 
 
 def insert_caldav(target: Target, event: NewEvent, zone: str) -> EventData:
@@ -213,7 +216,7 @@ def insert_caldav(target: Target, event: NewEvent, zone: str) -> EventData:
     if event.description:
         vevent.add("description", event.description)
     for address in event.attendees:
-        # SCHEDULE-AGENT=CLIENT: the server sends no invitation (RFC 6638)
+        # SCHEDULE-AGENT=CLIENT asks the server not to send an invitation (RFC 6638); some servers ignore it
         vevent.add("attendee", f"mailto:{address}", parameters={"SCHEDULE-AGENT": "CLIENT"})
     ical = icalendar.Calendar()
     ical.add("prodid", "-//memory//calendar create//EN")
@@ -236,19 +239,25 @@ def create_event(user_id: int, event: NewEvent, account: str | None, calendar: s
     sources, zone = owned_sources(user_id, account)
     targets: list[Target] = []
     services: dict[int, Any] = {}
+    # One unreachable server must not block creating in the user's other calendars
+    unreachable: list[str] = []
     for src in sources:
         if src.calendar_type == "caldav" and src.caldav:
             try:
                 targets += caldav_targets(src, caldav_principal(*src.caldav))
             except Exception as e:
-                raise ValueError(f"{src.name}: {caldav_error_text(e)}") from e
+                unreachable.append(f"{src.name}: {caldav_error_text(e)}")
         elif src.calendar_type == "google" and src.google_can_write:
-            services[src.account_id] = build("calendar", "v3", credentials=src.google_credentials, cache_discovery=False)
+            services[src.account_id] = build(
+                "calendar", "v3", cache_discovery=False,
+                http=AuthorizedHttp(src.google_credentials, http=httplib2.Http(timeout=GOOGLE_TIMEOUT_SECONDS)),
+            )
             targets += google_targets(src, services[src.account_id])
     # A calendar that might be on a Google account without write access
     unwritable = [s for s in sources if s.calendar_type == "google" and not s.google_can_write]
-    if unwritable and not choose_from(targets, calendar):
-        raise ValueError(RECONNECT_GOOGLE.format(name=unwritable[0].name))
+    if not choose_from(targets, calendar) and (unreachable or unwritable):
+        reasons = unreachable + [RECONNECT_GOOGLE.format(name=s.name) for s in unwritable[:1]]
+        raise ValueError("; ".join(reasons))
     target = choose(targets, calendar)
 
     if target.source.calendar_type == "google":
@@ -256,5 +265,5 @@ def create_event(user_id: int, event: NewEvent, account: str | None, calendar: s
     else:
         stored = insert_caldav(target, event, zone)
     stored = cast(EventData, {**stored, "calendar_ids": [target.calendar_id]})
-    celery_app.send_task(SYNC_CALENDAR_EVENT, args=[target.source.account_id, _serialize_event_data(stored)])
+    celery_app.send_task(SYNC_CALENDAR_EVENT, args=[target.source.account_id, serialize_event_data(stored)])
     return {"id": stored.get("external_id"), "account": target.source.name, "calendar": target.calendar_name}

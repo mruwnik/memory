@@ -45,9 +45,9 @@ from memory.common.caldav_session import (
 from memory.common.calendar_parse import (
     UNTITLED_EVENT,
     EventData,
-    _deserialize_event_data,
-    _parse_google_event,
-    _serialize_event_data,
+    deserialize_event_data,
+    parse_google_event,
+    serialize_event_data,
     parse_vevent,
     vevent_value,
 )
@@ -459,7 +459,7 @@ def read_google_events(
 
                 for event in events_result.get("items", []):
                     try:
-                        events.append(_parse_google_event(event, calendar_name, calendar_id))
+                        events.append(parse_google_event(event, calendar_name, calendar_id))
                     except Exception:
                         logger.exception("Unable to parse a Google event for account %s", account_id)
                         raise
@@ -580,7 +580,7 @@ def sync_calendar_event(
     account_id: int, event_data_raw: dict[str, Any]
 ) -> dict[str, Any]:
     """Sync a single calendar event."""
-    event_data = _deserialize_event_data(event_data_raw)
+    event_data = deserialize_event_data(event_data_raw)
     logger.info("Syncing a calendar event")
 
     with make_session() as session:
@@ -723,7 +723,7 @@ def sync_calendar_account(account_id: int, force_full: bool = False) -> dict[str
             task_ids = []
             for event_data in one_per_event(fetched.events, own_calendars):
                 try:
-                    serialized = _serialize_event_data(event_data)
+                    serialized = serialize_event_data(event_data)
                     task = sync_calendar_event.delay(account_id, serialized)
                     task_ids.append(task.id)
                 except Exception:

@@ -44,7 +44,7 @@ def vevent_value(component: Any, attr: str, default: Any = None) -> Any:
     return value.dt if hasattr(value, "dt") else value
 
 
-def _serialize_event_data(event_data: EventData) -> dict[str, Any]:
+def serialize_event_data(event_data: EventData) -> dict[str, Any]:
     """Serialize event data for Celery task passing (datetime -> ISO string)."""
     serialized: dict[str, Any] = dict(event_data)
     if isinstance(serialized.get("start_time"), datetime):
@@ -54,7 +54,7 @@ def _serialize_event_data(event_data: EventData) -> dict[str, Any]:
     return serialized
 
 
-def _deserialize_event_data(data: dict[str, Any]) -> EventData:
+def deserialize_event_data(data: dict[str, Any]) -> EventData:
     """Deserialize event data from Celery task (ISO string -> datetime)."""
     result = dict(data)
     if isinstance(result.get("start_time"), str):
@@ -124,7 +124,7 @@ def google_rrule(recurrence: list[str]) -> str | None:
     return next(rules, None)
 
 
-def _parse_google_event(
+def parse_google_event(
     event: dict[str, Any], calendar_name: str, calendar_id: str | None = None
 ) -> EventData:
     """Parse a Google Calendar event into EventData format."""

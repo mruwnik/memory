@@ -21,7 +21,7 @@ from memory.common.db.models import CalendarEvent
 from memory.common.db.models.sources import CalendarAccount, GoogleAccount
 from memory.common.safe_http import NetworkPolicy
 from memory.workers.tasks import calendar as calendar_tasks
-from memory.common.calendar_parse import _parse_google_event, _serialize_event_data
+from memory.common.calendar_parse import parse_google_event, serialize_event_data
 from memory.workers.tasks.calendar import caldav_object_events
 from tests.conftest import mcp_auth_context
 
@@ -100,11 +100,11 @@ def test_google_event_is_created_without_invitations_and_stored_as_sync_would(
     assert insert["calendarId"] == "primary@x"
     assert insert["sendUpdates"] == "none"
     created = service.events.return_value.insert.return_value.execute()
-    expected = {**_parse_google_event(created, "Main", "primary@x"), "calendar_ids": ["primary@x"]}
+    expected = {**parse_google_event(created, "Main", "primary@x"), "calendar_ids": ["primary@x"]}
     task, = sent.call_args_list
     assert task.args == (SYNC_CALENDAR_EVENT,)
     assert task.kwargs["args"][0] == account.id
-    assert task.kwargs["args"][1] == _serialize_event_data(expected)
+    assert task.kwargs["args"][1] == serialize_event_data(expected)
     assert result == {"id": "g-1", "account": "Work", "calendar": "Main"}
 
 
@@ -145,6 +145,33 @@ def test_google_account_without_write_is_named_beside_a_caldav_one(db_session, r
         create_event(regular_user.id, MEETING, account=None, calendar="Team")
 
 
+@pytest.mark.parametrize("calendar", [None, "Main"])
+def test_unreachable_caldav_account_does_not_block_another(db_session, regular_user, sent, no_refresh, calendar):
+    google_account(db_session, regular_user, [READ_SCOPE, WRITE_SCOPE])
+    caldav_account(db_session, regular_user)
+    service = google_service([{"id": "primary@x", "summary": "Main", "accessRole": "owner"}])
+
+    with (
+        patch.object(calendar_create, "build", return_value=service),
+        patch.object(calendar_create, "caldav_principal", side_effect=Exception("connect to 10.0.0.7 refused")),
+    ):
+        result = create_event(regular_user.id, MEETING, account=None, calendar=calendar)
+    assert result["calendar"] == "Main"
+
+
+@pytest.mark.parametrize("calendar", [None, "Home"])
+def test_unreachable_caldav_account_is_named_when_nothing_else_matches(db_session, regular_user, sent, calendar):
+    caldav_account(db_session, regular_user, name="Fastmail")
+
+    with (
+        patch.object(calendar_create, "caldav_principal", side_effect=Exception("connect to 10.0.0.7 refused")),
+        pytest.raises(ValueError, match="^Fastmail: ") as refused,
+    ):
+        create_event(regular_user.id, MEETING, account=None, calendar=calendar)
+    assert "10.0.0.7" not in str(refused.value)
+    sent.assert_not_called()
+
+
 def test_caldav_refusal_never_echoes_the_server(db_session, regular_user, sent):
     caldav_account(db_session, regular_user)
     home = caldav_calendar("home", "Home")
@@ -172,7 +199,7 @@ def test_caldav_event_invites_nobody_and_is_stored_as_sync_would(db_session, reg
     assert vevent["attendee"].params["SCHEDULE-AGENT"] == "CLIENT"
     stored = SimpleNamespace(icalendar_instance=icalendar.Calendar.from_ical(ical_text))
     synced, = caldav_object_events(stored, "Home calendar", "home", START - timedelta(days=1), START + timedelta(days=1))
-    assert sent.call_args.kwargs["args"] == [account.id, _serialize_event_data({**synced, "calendar_ids": ["home"]})]
+    assert sent.call_args.kwargs["args"] == [account.id, serialize_event_data({**synced, "calendar_ids": ["home"]})]
 
 
 def test_all_day_event_ends_after_its_last_day(db_session, regular_user, sent):
@@ -345,6 +372,6 @@ def test_caldav_create_over_the_wire_then_sync_keeps_one_row(db_session, regular
     synced, = caldav_object_events(stored, "Home", "home", START - timedelta(days=1), START + timedelta(days=1))
     with patch.object(calendar_tasks, "process_content_item", side_effect=lambda item, session: session.add(item) or session.commit()):
         calendar_tasks.sync_calendar_event(account.id, created)
-        calendar_tasks.sync_calendar_event(account.id, _serialize_event_data({**synced, "calendar_ids": ["home"]}))
+        calendar_tasks.sync_calendar_event(account.id, serialize_event_data({**synced, "calendar_ids": ["home"]}))
 
     assert db_session.query(CalendarEvent).filter_by(calendar_account_id=account.id).count() == 1

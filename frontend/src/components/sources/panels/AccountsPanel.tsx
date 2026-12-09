@@ -33,7 +33,7 @@ export const AccountsPanel = ({ provider }: { provider?: 'github' | 'google' }) 
   // Google scope selection
   const [showScopeModal, setShowScopeModal] = useState(false)
   const [availableScopes, setAvailableScopes] = useState<GoogleAvailableScopes | null>(null)
-  const [selectedScopes, setSelectedScopes] = useState<string[]>(['drive', 'calendar', 'calendar_write', 'gmail_read', 'gmail_send'])
+  const [selectedScopes, setSelectedScopes] = useState<string[]>(['drive', 'calendar', 'gmail_read', 'gmail_send'])
   const [reauthorizingAccountId, setReauthorizingAccountId] = useState<number | null>(null)
   const [validations, setValidations] = useState<Record<number, { status: string; message: string }>>({})
   const { run, notice } = useActionNotice({ floating: true })
