@@ -405,7 +405,7 @@ def apply_enabled(
         schedule_next(subscription, db.get_one(User, subscription.user_id).timezone)
 
 
-@subscription_mcp.tool(annotations=writes(destructive=True, idempotent=False))
+@subscription_mcp.tool(annotations=writes(destructive=True, idempotent=False, open_world=True))
 @visible_when(require_scopes(*WRITERS))
 async def upsert(
     name: str | None = None,

@@ -105,7 +105,8 @@ async def test_tools_that_reach_outside_memory_say_so():
     open_world = {name for name, t in mounted_tools.items() if t.annotations and t.annotations.openWorldHint}
 
     assert open_reads == READS_OUTSIDE
-    assert set(EXTERNAL_WRITE_TOOLS) <= open_world
+    # Runs and subscriptions run any tool, and notify handlers message anyone.
+    assert set(EXTERNAL_WRITE_TOOLS) | {"agent_run", "subscription_upsert"} <= open_world
 
 
 # What a credential needs to list and call each tool: a key narrowed to these
