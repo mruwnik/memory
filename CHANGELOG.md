@@ -31,6 +31,7 @@ a new, empty `## Unreleased` above it.
 - Changing an MCP client's scopes and deleting a client are recorded in the audit log (`mcp_client.update`, `mcp_client.delete`), alongside the `settings.update` record a change to the default client scopes already makes.
 - Any registration whose redirect is the web UI's callback counts as a web UI client, since the server can't tell the real frontend's registration from a copy of it. An admin can therefore delete such a client, except the one they are signed in through; no one can narrow one.
 - Email accounts no longer send email unless their owner turns sending on. Upgrading turns sending off on every existing account; turn it back on with the new "Sending off" toggle on each account's row in Sources → Email. Until then notifications, password resets and the `email_send` tool have no mailbox to send from.
+- `deadlines_list_upcoming` with `include_past` reaches back only `days` days, as far as it looks ahead, and deadline `attachment_ids` list only items the caller can read.
 
 ### Required env vars
 None

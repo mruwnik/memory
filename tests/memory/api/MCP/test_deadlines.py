@@ -221,7 +221,7 @@ async def test_fetch_returns_deadline(
 
 
 @pytest.mark.asyncio
-async def test_fetch_lists_only_attachments_the_viewer_can_read(
+async def test_attachments_list_only_items_the_viewer_can_read(
     db_session, regular_user, user_session, regular_user_other_creator_item
 ):
     readable = SourceItem(
@@ -235,18 +235,23 @@ async def test_fetch_lists_only_attachments_the_viewer_can_read(
     db_session.commit()
 
     with mcp_auth_context(user_session.token):
-        created = await get_fn(create)(title="t", date="2026-09-01")
+        created = await get_fn(create)(
+            title="t", date=(date.today() + timedelta(days=2)).isoformat()
+        )
     deadline = db_session.get(Deadline, created["id"])
     deadline.attachments = [readable, regular_user_other_creator_item]
     db_session.commit()
 
     with mcp_auth_context(user_session.token):
         result = await get_fn(fetch)(deadline_id=created["id"])
+        listed = unwrapped(await get_fn(list_upcoming)(days=7))["deadlines"]
 
     assert in_block(result, result["attachments"][0]["title"])
     assert unwrapped(result)["attachments"] == [
         {"id": readable.id, "modality": "doc", "title": "brief.pdf"}
     ]
+    assert result["attachment_ids"] == [readable.id]
+    assert [d["attachment_ids"] for d in listed] == [[readable.id]]
 
 
 @pytest.mark.asyncio
@@ -356,6 +361,7 @@ async def test_list_upcoming_excludes_past(
 ):
     today = date.today()
     with mcp_auth_context(admin_session.token):
+        await get_fn(create)(title="long past", date=(today - timedelta(days=30)).isoformat())
         await get_fn(create)(title="past", date=(today - timedelta(days=3)).isoformat())
         await get_fn(create)(title="future", date=(today + timedelta(days=3)).isoformat())
         no_past = unwrapped(await get_fn(list_upcoming)(days=14))["deadlines"]
@@ -366,6 +372,7 @@ async def test_list_upcoming_excludes_past(
     assert "past" not in titles_no_past
     assert "future" in titles_no_past
     assert "past" in titles_with_past
+    assert "long past" not in titles_with_past
 
 
 @pytest.mark.parametrize(

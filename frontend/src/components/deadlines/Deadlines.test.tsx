@@ -1,7 +1,8 @@
-import { describe, it, expect, vi, beforeEach } from 'vitest'
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
 import { renderWithRouter, screen, waitFor, within } from '@/test/utils'
 import userEvent from '@testing-library/user-event'
 import type { Deadline } from '@/hooks/useDeadlines'
+import { resetUserTimezone, setUserTimezone } from '@/utils/timezones'
 import Deadlines from './Deadlines'
 
 const listDeadlines = vi.fn()
@@ -28,6 +29,11 @@ beforeEach(() => {
   hasScope.mockReturnValue(true)
 })
 
+afterEach(() => {
+  resetUserTimezone()
+  vi.useRealTimers()
+})
+
 describe('Deadlines page', () => {
   it('lists deadlines with their priority and description', async () => {
     listDeadlines.mockResolvedValue([makeDeadline({ priority: 'urgent', description: 'Final draft' })])
@@ -36,6 +42,16 @@ describe('Deadlines page', () => {
     expect(await screen.findByText('Grant')).toBeInTheDocument()
     expect(screen.getByText('urgent')).toBeInTheDocument()
     expect(screen.getByText('Final draft')).toBeInTheDocument()
+  })
+
+  it("counts days from the user's timezone, not the browser's", async () => {
+    vi.useFakeTimers({ toFake: ['Date'] })
+    vi.setSystemTime(new Date('2026-12-09T12:00:00Z'))  // already 10 December in Kiritimati (UTC+14)
+    setUserTimezone('Pacific/Kiritimati')
+    listDeadlines.mockResolvedValue([makeDeadline({ date: '2026-12-10' })])
+    renderWithRouter(<Deadlines />)
+
+    expect(await screen.findByText('Today')).toBeInTheDocument()
   })
 
   it('reloads the wider window when the range changes', async () => {

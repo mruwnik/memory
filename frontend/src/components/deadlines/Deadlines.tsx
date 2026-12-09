@@ -3,7 +3,8 @@ import { useAuth } from '@/hooks/useAuth'
 import { useDeadlines, type Deadline, type DeadlineAttachment, type DeadlineForm } from '@/hooks/useDeadlines'
 import { useNewestRequest } from '@/hooks/useNewestRequest'
 import type { TaskPriority } from '@/hooks/useTasks'
-import { PRIORITY_TONES, dueLabel } from '@/constants/priority'
+import { PRIORITY_TONES } from '@/constants/priority'
+import { getUserTimezone } from '@/utils/timezones'
 import {
   Badge, Button, Checkbox, ConfirmButton, EmptyState, ExpandToggle, Field, FieldRow, FormActions, Input, List, LoadingState,
   Modal, MultiSelect, Page, Row, Select, SubList, Textarea, ToggleGroup, Toolbar, requiredLabel, useActionNotice,
@@ -28,9 +29,22 @@ const localDay = (date: string) => {
   return new Date(y, m - 1, d)
 }
 
+const utcDay = ([y, m, d]: number[]) => Date.UTC(y, m - 1, d)
+
+/** Days from today to `date`, where today is on the user's timezone, as the server counts it. */
 const daysUntil = (date: string) => {
-  const now = new Date()
-  return Math.round((localDay(date).getTime() - new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime()) / 86400000)
+  const parts = new Intl.DateTimeFormat('en-US', { timeZone: getUserTimezone(), year: 'numeric', month: 'numeric', day: 'numeric' })
+    .formatToParts(new Date())
+  const today = ['year', 'month', 'day'].map(type => Number(parts.find(p => p.type === type)!.value))
+  return (utcDay(date.split('-').map(Number)) - utcDay(today)) / 86400000
+}
+
+const dueBadge = (date: string) => {
+  const days = daysUntil(date)
+  if (days < 0) return <Badge tone="danger">Overdue</Badge>
+  if (days === 0) return <Badge tone="warning">Today</Badge>
+  if (days === 1) return <Badge tone="info">Tomorrow</Badge>
+  return null
 }
 
 const longDate = (date: string) => localDay(date).toLocaleDateString('en-US', { weekday: 'short', month: 'short', day: 'numeric', year: 'numeric' })
@@ -187,28 +201,25 @@ const Deadlines = () => {
         ? <EmptyState message={`No deadlines in the ${rangeLabel}`} />
         : (
           <List>
-            {deadlines?.map(d => {
-              const due = dueLabel(d.date)
-              return (
-                <Row
-                  key={d.id}
-                  title={d.title}
-                  badges={<>
-                    {d.priority && <Badge tone={PRIORITY_TONES[d.priority]}>{d.priority}</Badge>}
-                    {due.tone !== 'neutral' && <Badge tone={due.tone}>{due.text}</Badge>}
-                    {d.tags.map(t => <Badge key={t}>{t}</Badge>)}
-                  </>}
-                  meta={[longDate(d.date)]}
-                  actions={canWrite && <>
-                    <Button size="sm" onClick={() => setEditing(d)}>Edit</Button>
-                    <ConfirmButton confirm={`Delete "${d.title}"? Attached items are kept.`} onConfirm={() => remove(d)} />
-                  </>}
-                >
-                  {d.description && <p className="text-slate-600 whitespace-pre-wrap">{d.description}</p>}
-                  {d.attachment_ids.length > 0 && <Attachments deadline={d} canWrite={canWrite} onDetached={load} />}
-                </Row>
-              )
-            })}
+            {deadlines?.map(d => (
+              <Row
+                key={d.id}
+                title={d.title}
+                badges={<>
+                  {d.priority && <Badge tone={PRIORITY_TONES[d.priority]}>{d.priority}</Badge>}
+                  {dueBadge(d.date)}
+                  {d.tags.map(t => <Badge key={t}>{t}</Badge>)}
+                </>}
+                meta={[longDate(d.date)]}
+                actions={canWrite && <>
+                  <Button size="sm" onClick={() => setEditing(d)}>Edit</Button>
+                  <ConfirmButton confirm={`Delete "${d.title}"? Attached items are kept.`} onConfirm={() => remove(d)} />
+                </>}
+              >
+                {d.description && <p className="text-slate-600 whitespace-pre-wrap">{d.description}</p>}
+                {d.attachment_ids.length > 0 && <Attachments deadline={d} canWrite={canWrite} onDetached={load} />}
+              </Row>
+            ))}
           </List>
         )}
       {editing && <DeadlineModal deadline={editing === 'new' ? null : editing} onSave={save} onClose={() => setEditing(null)} />}

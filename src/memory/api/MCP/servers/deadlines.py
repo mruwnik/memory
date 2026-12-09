@@ -65,8 +65,19 @@ def parse_date(value: str, field: str) -> date_type:
 DEADLINE_TEXT_FIELDS = frozenset({"title", "description", "tags"})
 
 
-def wrapped_deadline(tag: str, deadline: Deadline) -> dict[str, Any]:
-    return wrap_fields(tag, deadline.as_payload(), DEADLINE_TEXT_FIELDS)
+def readable_attachments(session, user, deadlines: Sequence[Deadline]) -> set[int]:
+    """Ids of the deadlines' attachments the user can read: a shared deadline can carry items they can't."""
+    ids = [a.id for d in deadlines for a in d.attachments]
+    access_filter = build_mcp_user_access_filter(session, user)
+    return {a.id for a in fetch_accessible_source_items(session, ids, access_filter)}
+
+
+def wrapped_deadline(tag: str, deadline: Deadline, readable: set[int]) -> dict[str, Any]:
+    payload = {
+        **deadline.as_payload(),
+        "attachment_ids": [a.id for a in deadline.attachments if a.id in readable],
+    }
+    return wrap_fields(tag, payload, DEADLINE_TEXT_FIELDS)
 
 
 def require_user():
@@ -97,7 +108,7 @@ async def list_upcoming(
 
     Args:
         days: Look this many days ahead from today, on the user's timezone (default 14, max 365).
-        include_past: Include deadlines whose date has passed (default False).
+        include_past: Also include deadlines up to `days` days in the past (default False).
         priority: Filter to only this priority level.
         project_id: Filter to only this project.
         limit: Maximum results (default 50, max 500).
@@ -120,9 +131,8 @@ async def list_upcoming(
         )
 
         query = session.query(Deadline).options(selectinload(Deadline.attachments))
-        if not include_past:
-            query = query.filter(Deadline.date >= today)
-        query = query.filter(Deadline.date <= horizon)
+        start = today - timedelta(days=days) if include_past else today
+        query = query.filter(Deadline.date >= start, Deadline.date <= horizon)
         if priority is not None:
             query = query.filter(Deadline.priority == priority)
         if project_id is not None:
@@ -140,10 +150,11 @@ async def list_upcoming(
 
         query = query.order_by(Deadline.date.asc(), priority_rank(Deadline.priority).desc())
         deadlines = query.offset(offset).limit(limit).all()
+        readable = readable_attachments(session, user, deadlines)
         tag = new_tag()
         return {
             "untrusted": preamble(tag),
-            "deadlines": [wrapped_deadline(tag, d) for d in deadlines],
+            "deadlines": [wrapped_deadline(tag, d, readable) for d in deadlines],
         }
 
 
@@ -176,16 +187,12 @@ async def fetch(deadline_id: int) -> dict[str, Any]:
             if not user_can_access(user, deadline, project_roles):
                 raise LookupError(f"Deadline {deadline_id} not found")
 
-        # A shared deadline can carry items this viewer can't read.
-        attachments = fetch_accessible_source_items(
-            session,
-            [a.id for a in deadline.attachments],
-            build_mcp_user_access_filter(session, user),
-        )
+        readable = readable_attachments(session, user, [deadline])
+        attachments = [a for a in deadline.attachments if a.id in readable]
         tag = new_tag()
         return (
             {"untrusted": preamble(tag)}
-            | wrapped_deadline(tag, deadline)
+            | wrapped_deadline(tag, deadline, readable)
             | {
                 "attachments": [
                     wrap_fields(
