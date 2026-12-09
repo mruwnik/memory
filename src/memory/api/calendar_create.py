@@ -16,6 +16,7 @@ import httplib2
 import icalendar
 from caldav.davclient import DAVClient
 from google_auth_httplib2 import AuthorizedHttp
+from google.auth.exceptions import RefreshError
 from googleapiclient.discovery import build
 from googleapiclient.errors import HttpError
 
@@ -72,6 +73,8 @@ class Source:
     google_credentials: Any = None
     google_can_write: bool = False
     caldav: tuple[str, str, str] | None = None
+    # Why the account can't be used, safe to show the caller
+    error: str | None = None
 
 
 @dataclass(frozen=True)
@@ -113,8 +116,22 @@ def source(session: Any, account: CalendarAccount) -> Source:
         )
     google = account.google_account
     can_write = bool(google and GOOGLE_WRITE_SCOPES & set(google.scopes or []))
-    credentials = refresh_credentials(google, session) if google and can_write else None
+    if not (google and can_write):
+        return Source(account.id, account.name, "google", synced)
+    try:
+        credentials = refresh_credentials(google, session)
+    except Exception as e:
+        return Source(account.id, account.name, "google", synced, google_can_write=True, error=google_error_text(e))
     return Source(account.id, account.name, "google", synced, credentials, can_write)
+
+
+def google_error_text(error: Exception) -> str:
+    """A description of a Google failure that never repeats Google's own text."""
+    if isinstance(error, RefreshError):
+        return "Google refused the account's sign-in; reconnect it"
+    if isinstance(error, HttpError):
+        return f"Google Calendar unreachable (HTTP {error.resp.status})"
+    return "Google Calendar unreachable"
 
 
 def caldav_principal(url: str, username: str, password: str, policy: NetworkPolicy | None = None) -> Any:
@@ -247,12 +264,19 @@ def create_event(user_id: int, event: NewEvent, account: str | None, calendar: s
                 targets += caldav_targets(src, caldav_principal(*src.caldav))
             except Exception as e:
                 unreachable.append(f"{src.name}: {caldav_error_text(e)}")
+        elif src.error:
+            unreachable.append(f"{src.name}: {src.error}")
         elif src.calendar_type == "google" and src.google_can_write:
-            services[src.account_id] = build(
-                "calendar", "v3", cache_discovery=False,
-                http=AuthorizedHttp(src.google_credentials, http=httplib2.Http(timeout=GOOGLE_TIMEOUT_SECONDS)),
-            )
-            targets += google_targets(src, services[src.account_id])
+            try:
+                service = build(
+                    "calendar", "v3", cache_discovery=False,
+                    http=AuthorizedHttp(src.google_credentials, http=httplib2.Http(timeout=GOOGLE_TIMEOUT_SECONDS)),
+                )
+                targets += google_targets(src, service)
+            except Exception as e:
+                unreachable.append(f"{src.name}: {google_error_text(e)}")
+                continue
+            services[src.account_id] = service
     # A calendar that might be on a Google account without write access
     unwritable = [s for s in sources if s.calendar_type == "google" and not s.google_can_write]
     if not choose_from(targets, calendar) and (unreachable or unwritable):

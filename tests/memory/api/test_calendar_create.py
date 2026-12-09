@@ -3,6 +3,7 @@
 import ipaddress
 import threading
 from collections.abc import Iterator
+from contextlib import ExitStack
 from datetime import datetime, timedelta, timezone
 from functools import partial
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -11,6 +12,7 @@ from unittest.mock import MagicMock, patch
 
 import icalendar
 import pytest
+from google.auth.exceptions import RefreshError
 from googleapiclient.errors import HttpError
 
 from memory.api import calendar_create
@@ -168,6 +170,47 @@ def test_unreachable_caldav_account_is_named_when_nothing_else_matches(db_sessio
         pytest.raises(ValueError, match="^Fastmail: ") as refused,
     ):
         create_event(regular_user.id, MEETING, account=None, calendar=calendar)
+    assert "10.0.0.7" not in str(refused.value)
+    sent.assert_not_called()
+
+
+def broken_build(*args, **kwargs):
+    service = google_service([])
+    service.calendarList.return_value.list.return_value.execute.side_effect = HttpError(
+        SimpleNamespace(status=500, reason="x"), b'{"error": {"message": "Backend Error at 10.0.0.7"}}'
+    )
+    return service
+
+
+GOOGLE_FAILURES = {
+    "calendar list": {"refresh_credentials": {"return_value": "creds"}, "build": {"side_effect": broken_build}},
+    "token refresh": {"refresh_credentials": {"side_effect": RefreshError("invalid_grant at 10.0.0.7")}},
+}
+
+
+@pytest.mark.parametrize("failure", GOOGLE_FAILURES.values(), ids=GOOGLE_FAILURES.keys())
+def test_unreachable_google_account_does_not_block_another(db_session, regular_user, sent, failure):
+    google_account(db_session, regular_user, [READ_SCOPE, WRITE_SCOPE])
+    caldav_account(db_session, regular_user)
+    home = caldav_principal(caldav_calendar("home", "Home"))
+
+    with ExitStack() as stack:
+        for name, kwargs in failure.items():
+            stack.enter_context(patch.object(calendar_create, name, **kwargs))
+        stack.enter_context(patch.object(calendar_create, "caldav_principal", return_value=home))
+        result = create_event(regular_user.id, MEETING, account=None, calendar=None)
+    assert result["calendar"] == "Home"
+
+
+@pytest.mark.parametrize("failure", GOOGLE_FAILURES.values(), ids=GOOGLE_FAILURES.keys())
+def test_unreachable_google_account_is_named_when_nothing_else_matches(db_session, regular_user, sent, failure):
+    google_account(db_session, regular_user, [READ_SCOPE, WRITE_SCOPE])
+
+    with ExitStack() as stack:
+        for name, kwargs in failure.items():
+            stack.enter_context(patch.object(calendar_create, name, **kwargs))
+        refused = stack.enter_context(pytest.raises(ValueError, match="^Work: "))
+        create_event(regular_user.id, MEETING, account=None, calendar=None)
     assert "10.0.0.7" not in str(refused.value)
     sent.assert_not_called()
 
