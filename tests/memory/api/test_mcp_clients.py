@@ -162,18 +162,49 @@ def test_only_an_admin_changes_a_client_shared_by_several_users(api, db_session,
     assert statuses == [403, 200]
 
 
-@pytest.mark.parametrize("method", ["patch", "delete"])
-def test_the_web_ui_client_is_neither_narrowed_nor_deleted(api, db_session, admin, method):
+def test_the_web_ui_client_is_never_narrowed(api, db_session, admin):
     web = register_client(db_session, web_ui_redirect())
     authorization(db_session, web, web_ui_redirect(), admin.id)
 
-    response = api.request(
-        method.upper(), f"/api/mcp-clients/{web}", json={"scopes": ["read"]}, headers=headers(db_session, admin)
-    )
+    response = api.patch(f"/api/mcp-clients/{web}", json={"scopes": ["read"]}, headers=headers(db_session, admin))
 
     assert response.status_code == 400
     db_session.expire_all()
     assert db_session.get_one(OAuthClientInformation, web).granted_scopes == ["*"]
+
+
+def web_ui_client_token(db, user: HumanUser) -> tuple[str, str]:
+    """A client shaped like the web UI's that ``user`` signed in through, and its access token."""
+    client_id = register_client(db, web_ui_redirect())
+    state = authorization(db, client_id, web_ui_redirect(), user.id)
+    return client_id, make_token_from_data(db, state.id, user.id, client_id, ["read"]).access_token
+
+
+# Anyone can register a client shaped like the web UI's, so an admin may remove one,
+# but not the one they are signed in through.
+@pytest.mark.parametrize(
+    "caller, through_it, status",
+    [("admin", False, 200), ("admin", True, 400), ("alice", False, 403)],
+)
+def test_only_an_admin_deletes_a_web_ui_client_and_never_their_own(
+    api, db_session, admin, alice, caller, through_it, status
+):
+    user = {"admin": admin, "alice": alice}[caller]
+    client_id, own_token = web_ui_client_token(db_session, user)
+    token = {True: own_token, False: oauth_token(db_session, user, web_ui_redirect(), refreshed=False)}[through_it]
+
+    response = api.delete(f"/api/mcp-clients/{client_id}", headers={"Authorization": f"Bearer {token}"})
+
+    assert response.status_code == status
+
+
+def test_the_list_marks_the_client_the_caller_is_signed_in_through(api, db_session, admin):
+    own, token = web_ui_client_token(db_session, admin)
+    other = connector(db_session, admin)
+
+    response = api.get("/api/mcp-clients", headers={"Authorization": f"Bearer {token}"})
+
+    assert {c["client_id"]: c["current"] for c in response.json()} == {own: True, other: False}
 
 
 def test_deleting_a_client_revokes_its_tokens(api, db_session, alice):

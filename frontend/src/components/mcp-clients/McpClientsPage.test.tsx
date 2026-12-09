@@ -21,6 +21,7 @@ const client = (overrides: Partial<McpClient> = {}): McpClient => ({
   last_token_at: '2026-12-07T10:00:00Z',
   granted_scopes: ['read'],
   web_ui: false,
+  current: false,
   users: [{ id: 1, name: 'Alice', email: 'alice@example.com' }],
   ...overrides,
 })
@@ -79,13 +80,18 @@ it('starts a full-access client with every offered scope ticked', async () => {
   expect(screen.getAllByRole('checkbox').every(box => (box as HTMLInputElement).checked)).toBe(true)
 })
 
-it('does not offer to narrow or delete the web UI client', async () => {
-  list.mockResolvedValue([client({ web_ui: true, granted_scopes: ['*'], name: 'React Memory App' })])
+it.each([
+  { admin: false, current: false, deletable: false },
+  { admin: true, current: true, deletable: false },
+  { admin: true, current: false, deletable: true },
+])('never narrows a web UI client; only an admin deletes one, and not their own (%o)', async ({ admin, current, deletable }) => {
+  hasScope.mockReturnValue(admin)
+  list.mockResolvedValue([client({ web_ui: true, current, granted_scopes: ['*'], name: 'React Memory App' })])
   renderWithUser(<McpClientsPage />)
 
   expect(await screen.findByText('web UI')).toBeInTheDocument()
   expect(screen.queryByRole('button', { name: 'Edit scopes' })).not.toBeInTheDocument()
-  expect(screen.queryByRole('button', { name: 'Delete' })).not.toBeInTheDocument()
+  expect(!!screen.queryByRole('button', { name: 'Delete' })).toBe(deletable)
 })
 
 it('deletes a client after confirming', async () => {

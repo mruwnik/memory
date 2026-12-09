@@ -5,12 +5,12 @@ could widen itself."""
 import logging
 from datetime import datetime, timezone
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel
 from sqlalchemy import delete, func, select, union
 from sqlalchemy.orm import Session
 
-from memory.api.auth import get_interactive_user, is_web_ui_client
+from memory.api.auth import get_interactive_user, get_user_session, is_web_ui_client
 from memory.api.users import ScopeResponse, scopes_beyond
 from memory.common.audit import record_audit
 from memory.common.access_control import credential_scopes, has_admin_scope, narrow_scopes
@@ -53,6 +53,8 @@ class MCPClient(BaseModel):
     web_ui: bool
     # Everyone who has signed in through the client.
     users: list[ClientUser]
+    # The client the caller is signed in through.
+    current: bool
 
 
 class ScopesUpdate(BaseModel):
@@ -77,7 +79,7 @@ def as_utc(naive: datetime | None) -> datetime | None:
 
 
 def client_view(
-    client: OAuthClientInformation, users: list[User], last_token_at: datetime | None
+    client: OAuthClientInformation, users: list[User], last_token_at: datetime | None, current: bool
 ) -> MCPClient:
     return MCPClient(
         client_id=client.client_id,
@@ -90,10 +92,18 @@ def client_view(
         granted_scopes=list(client.granted_scopes),
         web_ui=is_web_ui_client(client),
         users=[ClientUser(id=u.id, name=u.name or "", email=u.email) for u in users],
+        current=current,
     )
 
 
-def views(db: Session, clients: list[OAuthClientInformation], user_ids: dict[str, set[int]]) -> list[MCPClient]:
+def caller_client_id(request: Request, db: Session) -> str | None:
+    session = get_user_session(request, db)
+    return session and session.oauth_client_id
+
+
+def views(
+    db: Session, clients: list[OAuthClientInformation], user_ids: dict[str, set[int]], current: str | None
+) -> list[MCPClient]:
     ids = {client.client_id for client in clients}
     accounts = {
         u.id: u
@@ -110,6 +120,7 @@ def views(db: Session, clients: list[OAuthClientInformation], user_ids: dict[str
             client,
             sorted((accounts[i] for i in user_ids.get(client.client_id, set()) if i in accounts), key=lambda u: u.id),
             last_tokens.get(client.client_id),
+            client.client_id == current,
         )
         for client in clients
     ]
@@ -117,7 +128,7 @@ def views(db: Session, clients: list[OAuthClientInformation], user_ids: dict[str
 
 @router.get("")
 def list_clients(
-    user: User = Depends(get_interactive_user), db: Session = Depends(get_session)
+    request: Request, user: User = Depends(get_interactive_user), db: Session = Depends(get_session)
 ) -> list[MCPClient]:
     """The clients the caller has signed in through; an admin gets every client and
     everyone who uses each. Anyone else sees only themselves among a client's users."""
@@ -126,7 +137,7 @@ def list_clients(
     if not has_admin_scope(user):
         user_ids = {client_id: {user.id} for client_id, ids in user_ids.items() if user.id in ids}
         query = query.filter(OAuthClientInformation.client_id.in_(user_ids))
-    return views(db, query.all(), user_ids)
+    return views(db, query.all(), user_ids, caller_client_id(request, db))
 
 
 @router.get("/scopes")
@@ -159,6 +170,7 @@ def managed_client(db: Session, client_id: str, user: User) -> OAuthClientInform
 def update_client_scopes(
     client_id: str,
     data: ScopesUpdate,
+    request: Request,
     user: User = Depends(get_interactive_user),
     db: Session = Depends(get_session),
 ) -> MCPClient:
@@ -183,20 +195,26 @@ def update_client_scopes(
         target=client_id,
         attributes={"old": old, "new": client.granted_scopes},
     )
-    return views(db, [client], client_user_ids(db))[0]
+    return views(db, [client], client_user_ids(db), caller_client_id(request, db))[0]
 
 
 @router.delete("/{client_id}")
 def delete_client(
     client_id: str,
+    request: Request,
     user: User = Depends(get_interactive_user),
     db: Session = Depends(get_session),
 ) -> dict:
     """Delete a client and every token issued to it. It can register and ask to sign in again."""
     client = managed_client(db, client_id, user)
-    # A browser keeps reusing its stored client id and can't sign in again until its storage is cleared.
+    # Anyone can register a client shaped like the web UI's, so an admin may remove one. A browser
+    # keeps reusing its stored client id and can't sign in again until its storage is cleared, so
+    # nobody deletes the one they're signed in through, and only an admin judges the others.
     if is_web_ui_client(client):
-        raise HTTPException(status_code=400, detail="The web UI's own client can't be deleted; sign out instead")
+        if caller_client_id(request, db) == client_id:
+            raise HTTPException(status_code=400, detail="The client you're signed in through can't be deleted; sign out instead")
+        if not has_admin_scope(user):
+            raise HTTPException(status_code=403, detail="Only an admin can delete a web UI client")
     # Sessions first: they reference the client's authorizations as well as the client.
     db.execute(
         delete(UserSession)

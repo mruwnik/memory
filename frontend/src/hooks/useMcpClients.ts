@@ -14,6 +14,8 @@ export interface McpClient {
   last_token_at: string | null
   granted_scopes: string[]
   web_ui: boolean
+  // The client this browser is signed in through.
+  current: boolean
   users: McpClientUser[]
 }
 

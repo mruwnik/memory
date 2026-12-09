@@ -66,13 +66,16 @@ export const McpClientsPage = () => {
                 client.last_token_at ? `Last signed in or refreshed ${when(client.last_token_at)}` : 'Never signed in',
                 admin && (client.users.length ? `Used by ${client.users.map(u => u.email).join(', ')}` : 'No users'),
               ]}
-              actions={!client.web_ui && <>
-                <Button size="sm" onClick={() => setEditing(client)}>Edit scopes</Button>
-                <ConfirmButton
-                  confirm={`Delete ${client.name || 'this client'}? Its tokens stop working at once; it can connect again and will get the default scopes.`}
-                  onConfirm={() => run(async () => { await remove(client.client_id); await load() }, 'Client deleted.')}>
-                  Delete
-                </ConfirmButton>
+              actions={<>
+                {!client.web_ui && <Button size="sm" onClick={() => setEditing(client)}>Edit scopes</Button>}
+                {/* Anyone can register a client shaped like the web UI's; only an admin removes one. */}
+                {(!client.web_ui || (admin && !client.current)) && (
+                  <ConfirmButton
+                    confirm={`Delete ${client.name || 'this client'}? Its tokens stop working at once; ${client.web_ui ? 'a browser using it must clear its storage for this site to sign in again' : 'it can connect again and will get the default scopes'}.`}
+                    onConfirm={() => run(async () => { await remove(client.client_id); await load() }, 'Client deleted.')}>
+                    Delete
+                  </ConfirmButton>
+                )}
               </>}>
               <p className="text-sm text-slate-600">{grantSummary(client.granted_scopes)}</p>
             </Row>
