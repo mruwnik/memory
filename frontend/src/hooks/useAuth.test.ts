@@ -422,6 +422,25 @@ describe('shared auth state', () => {
     expect(meCalls(fetchMock)).toHaveLength(1)
   })
 
+  it('a check started earlier but answered later does not overwrite a newer one', async () => {
+    setCookie('access_token', 'tok')
+    const answers: ((r: Response) => void)[] = []
+    mockFetch(() => new Promise<Response>(resolve => answers.push(resolve)))
+    const { result } = renderHook(() => useAuth())
+    await waitFor(() => expect(answers).toHaveLength(1))
+
+    let fresh: Promise<boolean> = Promise.resolve(false)
+    act(() => { fresh = result.current.checkAuth() })
+    await waitFor(() => expect(answers).toHaveLength(2))
+    await act(async () => {
+      answers[1](mockResponse({ json: { ...me, name: 'Fresh' } }))
+      await fresh
+      answers[0](mockResponse({ json: { ...me, name: 'Stale' } }))
+    })
+
+    await waitFor(() => expect(result.current.user?.name).toBe('Fresh'))
+  })
+
   it('checkAuth asks again and updates every mounted useAuth', async () => {
     setCookie('access_token', 'tok')
     let name = 'Before'

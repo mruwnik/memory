@@ -1,6 +1,7 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest'
-import { renderHook, act } from '@testing-library/react'
+import { renderHook, act, waitFor } from '@testing-library/react'
 import { isForbiddenOrMissing, MCPError, unwrapUntrusted, useMCP } from './useMCP'
+import { useAuth } from './useAuth'
 import { mockFetch, mockResponse, clearCookies } from '@/test/utils'
 
 beforeEach(() => {
@@ -417,4 +418,15 @@ describe('convenience wrappers', () => {
       use_hyde: true,
     })
   })
+})
+
+it('mounting more useMCP consumers after sign-in asks /auth/me no more', async () => {
+  const fetchMock = mockFetch(async () => mockResponse({ json: { user_id: 1, name: 'A', email: 'a@x', user_type: 'human', scopes: [] } }))
+  const auth = renderHook(() => useAuth())
+  await waitFor(() => expect(auth.result.current.isAuthenticated).toBe(true))
+
+  renderHook(() => useMCP())
+  renderHook(() => useMCP())
+
+  expect(fetchMock.mock.calls.filter(([u]) => u.toString().endsWith('/auth/me'))).toHaveLength(1)
 })

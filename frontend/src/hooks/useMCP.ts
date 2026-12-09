@@ -1,4 +1,4 @@
-import { useEffect, useCallback } from 'react'
+import { useCallback } from 'react'
 import { useAuth } from '@/hooks/useAuth'
 
 const parseServerSentEvents = async (response: Response): Promise<any> => {
@@ -137,7 +137,7 @@ export const isForbiddenOrMissing = (e: unknown) =>
   e instanceof MCPError && (e.denied || e.status === 403 || e.status === 404)
 
 export const useMCP = () => {
-  const { apiCall, checkAuth } = useAuth()
+  const { apiCall } = useAuth()
 
   const mcpCall = useCallback(async <T = any[]>(method: string, params: any = {}): Promise<T> => {
     // Always POST to exactly /mcp — the tool is named in the JSON-RPC body.
@@ -246,10 +246,6 @@ export const useMCP = () => {
     // A reply that isn't JSON comes back as text blocks, which the results view shows as they are.
     return blocks[0]?.results ?? blocks
   }, [mcpCall])
-
-  useEffect(() => {
-    checkAuth()
-  }, [checkAuth])
 
   return {
     mcpCall,

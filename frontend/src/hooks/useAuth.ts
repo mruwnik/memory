@@ -50,7 +50,8 @@ const LOADING: AuthState = { isAuthenticated: false, isLoading: true, user: null
 const SIGNED_OUT: AuthState = { isAuthenticated: false, isLoading: false, user: null }
 let authState = LOADING
 let checkStarted = false
-let checkInFlight: Promise<boolean> | null = null
+// Only the latest check's answer counts: an earlier one may carry the tokens from before a sign-in.
+let latestCheck = 0
 const listeners = new Set<() => void>()
 
 const setAuthState = (next: AuthState) => {
@@ -72,7 +73,7 @@ const signOutPage = () => {
 export const resetAuthState = () => {
   authState = LOADING
   checkStarted = false
-  checkInFlight = null
+  latestCheck = 0
   refreshInFlight = null
 }
 
@@ -169,7 +170,7 @@ const apiCall = async (endpoint: string, options: RequestInit = {}) => {
   return freshToken ? authedFetch(endpoint, options, freshToken) : response
 }
 
-const fetchAuth = async (): Promise<boolean> => {
+const fetchAuth = async (check: number): Promise<boolean> => {
   const accessToken = getCookie('access_token')
   const sessionId = getCookie(SESSION_COOKIE_NAME)
   if (!accessToken && !sessionId) {
@@ -185,6 +186,7 @@ const fetchAuth = async (): Promise<boolean> => {
   } catch (error) {
     console.error('Auth check failed:', error)
   }
+  if (check !== latestCheck) return authState.isAuthenticated
 
   // Only a 401 is a verdict on the session; dropping the tokens every tab
   // shares over a network blip or a 5xx would sign them all out.
@@ -212,11 +214,10 @@ const fetchAuth = async (): Promise<boolean> => {
   return true
 }
 
-/** Asks the server who is signed in and updates every useAuth; concurrent calls share one request. */
+/** Asks the server who is signed in and updates every useAuth. */
 const checkAuth = () => {
   checkStarted = true
-  checkInFlight ??= fetchAuth().finally(() => { checkInFlight = null })
-  return checkInFlight
+  return fetchAuth(++latestCheck)
 }
 
 // Logout goes straight to the server: refreshing a session only to delete it
