@@ -9,7 +9,6 @@ from datetime import datetime, timezone
 from typing import Any, Literal
 
 from fastmcp import FastMCP
-from mcp.types import ToolAnnotations
 from sqlalchemy.exc import IntegrityError
 
 from memory.agents.subscription_input import new_tag, preamble, wrap_fields
@@ -449,7 +448,7 @@ def parse_event_time(value: str, field: str) -> datetime:
         raise ValueError(f"Invalid {field}: expected ISO 8601, got {value!r}") from e
 
 
-@organizer_mcp.tool(annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=False, openWorldHint=True))
+@organizer_mcp.tool(annotations=writes(destructive=False, idempotent=False, open_world=True))
 @visible_when(require_scopes(SCOPE_CALENDAR_WRITE))
 async def create_event(
     title: str,
