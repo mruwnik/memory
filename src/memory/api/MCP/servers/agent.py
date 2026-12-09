@@ -784,9 +784,11 @@ async def wait(
     transcript, and with wait > 0 blocks until it finishes or AGENT_MAX_WAIT_SEC pass,
     whichever is first: a timeout returns the run as it is, so check its `status`. Handing you an ended run of
     yours marks it seen (agent_list_runs unseen), which is the only thing it writes.
-    Admins can read any user's run. Called by a run, it reaches only that run's children. A credential lacking a scope
-    the run acted with gets the run's status and cost but not what it read: input,
-    result, error, trigger_ref and steps are withheld (listed under `withheld`).
+    Admins can read any user's run. Called by a run, it reaches only that run's children.
+    A credential narrower than your account reaches only runs agent_list_runs shows it.
+    A credential lacking a scope the run acted with gets the run's status and cost but
+    not what it read: input, result, error, trigger_ref and steps are withheld (listed
+    under `withheld`).
     """
     user_id, is_admin = caller()
     by_run = in_run()
@@ -836,7 +838,7 @@ async def list_runs(
     before_id: str | None = None,
     unseen: bool = False,
 ) -> dict:
-    """Your runs, newest first, optionally only a definition's or a prebuilt or system agent's (by slug). To page, pass the last run's `created_at` as `before` and its `id` as `before_id`; `limit` is at most 200.
+    """Your runs, newest first, optionally only a definition's or a prebuilt or system agent's (by slug). To page, pass the last run's `created_at` as `before` and its `id` as `before_id`; `limit` is at most 200. A credential narrower than your account sees only runs that ran with no more scopes than it holds, and no queue or raw deliveries.
 
     With `unseen`, only the runs you started with agent_run that have ended and that
     neither agent_wait nor an unseen listing has handed you yet. It marks the runs it
