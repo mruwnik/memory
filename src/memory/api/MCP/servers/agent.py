@@ -112,7 +112,7 @@ from memory.common.llms.registry import PROVIDERS, all_models, split_model
 from memory.common.mcp_oauth import MCPServerError, describe, revoke
 from memory.common.notify import channel_problems, get_notification_channel, user_info_for
 from memory.common.rate_limit import check_rate_limit
-from memory.common.scopes import SCOPE_AGENTS, SCOPE_AGENTS_WORK, SCOPE_WRITE, has_scope
+from memory.common.scopes import SCOPE_AGENTS, SCOPE_AGENTS_SERVERS, SCOPE_AGENTS_WORK, SCOPE_WRITE, has_scope
 
 logger = logging.getLogger(__name__)
 
@@ -1442,7 +1442,7 @@ async def server_list() -> dict:
 
 
 @agent_mcp.tool()
-@visible_when(require_scopes(SCOPE_AGENTS))
+@visible_when(require_scopes(SCOPE_AGENTS_SERVERS))
 async def server_upsert(
     name: str,
     url: str,
@@ -1528,7 +1528,7 @@ async def server_upsert(
 
 
 @agent_mcp.tool()
-@visible_when(require_scopes(SCOPE_AGENTS))
+@visible_when(require_scopes(SCOPE_AGENTS_SERVERS))
 async def server_authorize(server_id: int) -> dict:
     """A fresh URL to (re-)authorize one of your OAuth MCP servers in a browser."""
     user_id = server_changes_allowed(changeable_server(server_id))
@@ -1540,7 +1540,7 @@ async def server_authorize(server_id: int) -> dict:
 
 
 @agent_mcp.tool()
-@visible_when(require_scopes(SCOPE_AGENTS))
+@visible_when(require_scopes(SCOPE_AGENTS_SERVERS))
 async def server_refresh_tools(server_id: int) -> dict:
     """Re-list a server's tools: what was added, removed, changed or dropped (and why)."""
     user_id = server_changes_allowed(changeable_server(server_id))
@@ -1554,7 +1554,7 @@ async def server_refresh_tools(server_id: int) -> dict:
 
 
 @agent_mcp.tool()
-@visible_when(require_scopes(SCOPE_AGENTS))
+@visible_when(require_scopes(SCOPE_AGENTS_SERVERS))
 async def server_disconnect(server_id: int) -> dict:
     """Revoke (best effort) and forget a server's tokens; it stays registered."""
     user_id = changeable_server(server_id)
@@ -1572,7 +1572,7 @@ async def server_disconnect(server_id: int) -> dict:
 
 
 @agent_mcp.tool()
-@visible_when(require_scopes(SCOPE_AGENTS))
+@visible_when(require_scopes(SCOPE_AGENTS_SERVERS))
 async def server_delete(server_id: int) -> dict:
     """Delete one of your MCP servers. Refused while any of your agents use it."""
     user_id = changeable_server(server_id)

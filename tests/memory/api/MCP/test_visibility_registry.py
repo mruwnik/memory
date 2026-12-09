@@ -88,12 +88,12 @@ TOOL_SCOPES = {
     "agent_list_all": ("agents",),
     "agent_list_runs": ("agents",),
     "agent_run": ("agents",),
-    "agent_server_authorize": ("agents",),
-    "agent_server_delete": ("agents",),
-    "agent_server_disconnect": ("agents",),
+    "agent_server_authorize": ("agents:servers",),
+    "agent_server_delete": ("agents:servers",),
+    "agent_server_disconnect": ("agents:servers",),
     "agent_server_list": ("agents",),
-    "agent_server_refresh_tools": ("agents",),
-    "agent_server_upsert": ("agents",),
+    "agent_server_refresh_tools": ("agents:servers",),
+    "agent_server_upsert": ("agents:servers",),
     "agent_star": ("agents",),
     "agent_system_list": ("agents", "write"),
     "agent_upsert": ("agents",),
@@ -199,6 +199,11 @@ async def test_every_mounted_tool_requires_exactly_its_pinned_scopes():
 
 # Tools that change something outside memory, each with the one scope that allows it.
 EXTERNAL_WRITE_TOOLS = {
+    # Agent runs call the tools of the servers these register, which may change anything.
+    **dict.fromkeys(
+        ("agent_server_authorize", "agent_server_delete", "agent_server_disconnect"), "agents:servers"
+    ),
+    **dict.fromkeys(("agent_server_refresh_tools", "agent_server_upsert"), "agents:servers"),
     "discord_send_message": "discord:write",
     "email_send": "email:write",
     "meta_notify_user": "notify",

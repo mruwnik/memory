@@ -106,6 +106,7 @@ SCOPE_PROJECTS_WRITE = "projects:write"
 SCOPE_CLAUDE_AI = "claudeai"
 SCOPE_AGENTS = "agents"  # define and run your own agents
 SCOPE_AGENTS_WORK = "agents:work"  # claim and answer your own runs placed on workers
+SCOPE_AGENTS_SERVERS = "agents:servers"  # connect agents to outside MCP servers
 
 # ---------------------------------------------------------------------------
 # Metadata for UI display — grouped by category.
@@ -338,6 +339,12 @@ VALID_SCOPES: list[ScopeInfo] = [
         "value": SCOPE_AGENTS_WORK,
         "label": "Agent worker",
         "description": "Claim and answer your own agent runs placed on workers",
+        "category": "ai",
+    },
+    {
+        "value": SCOPE_AGENTS_SERVERS,
+        "label": "Agent MCP servers",
+        "description": "Connect your agents to outside MCP servers, whose tools may change anything there",
         "category": "ai",
     },
 ]

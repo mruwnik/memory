@@ -389,7 +389,7 @@ def make_server(db, user) -> ExternalMCPServer:
 )
 def test_a_capped_client_cannot_change_existing_agents_or_servers(db_session, mcp_client, issue, tool, arguments):
     user = make_user(db_session, ["*"])
-    make_client(db_session, ["read", "agents"])
+    make_client(db_session, ["read", "agents", "agents:servers"])
     definition = make_definition(db_session, user)
     server = make_server(db_session, user)
     token = issue(db_session, user)
