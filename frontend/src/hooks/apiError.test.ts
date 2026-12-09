@@ -27,4 +27,9 @@ describe('apiError', () => {
     const response = { status: 502, json: () => Promise.reject(new SyntaxError('<html>')) } as unknown as Response
     expect((await apiError(response, 'Failed to sync')).message).toBe('Failed to sync (502)')
   })
+
+  it('says when to retry after a 429 rather than echoing the limit', async () => {
+    const response = mockResponse({ status: 429, json: { error: 'Rate limit exceeded', detail: '100 per 1 minute', retry_after: 42 } })
+    expect((await apiError(response, 'Failed to load')).message).toBe('Too many requests. Try again in 42 seconds.')
+  })
 })

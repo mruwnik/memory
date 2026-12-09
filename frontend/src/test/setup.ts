@@ -1,11 +1,13 @@
 import '@testing-library/jest-dom/vitest'
 import { cleanup } from '@testing-library/react'
 import { afterEach, vi } from 'vitest'
+import { resetAuthState } from '@/hooks/useAuth'
 
 // React Testing Library cleanup after every test (clearMocks/restoreMocks are
 // handled by the vitest config).
 afterEach(() => {
   cleanup()
+  resetAuthState()
 })
 
 // jsdom does not implement matchMedia; several components (theme, responsive

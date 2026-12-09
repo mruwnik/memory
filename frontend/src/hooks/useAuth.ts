@@ -1,4 +1,4 @@
-import { useState, useEffect, useCallback } from 'react'
+import { useEffect, useCallback, useSyncExternalStore } from 'react'
 import { resetUserTimezone, setUserTimezone } from '@/utils/timezones'
 import { deleteCookie, getCookie, setCookie } from '@/utils/cookies'
 
@@ -12,8 +12,6 @@ export const CLIENT_ID_KEY = `oauth_client_id:${REDIRECT_URI}`
 // URI, so their refresh tokens still work.
 export const LEGACY_CLIENT_ID_KEY = 'oauth_client_id'
 
-const AUTH_LOST_EVENT = 'memory:auth-lost'
-
 /** Signs this browser in with a session token, the way an OAuth code exchange does. */
 export const storeSession = (accessToken: string) => {
   setCookie('access_token', accessToken, 30)
@@ -23,15 +21,68 @@ export const storeSession = (accessToken: string) => {
 const getClientId = () =>
   localStorage.getItem(CLIENT_ID_KEY) ?? localStorage.getItem(LEGACY_CLIENT_ID_KEY)
 
-// Every useAuth instance listens for this, so whichever call notices first
-// signs the whole page out once.
+export interface PersonRef {
+  id: number
+  display_name: string
+}
+
+export interface AuthUser {
+  id: number
+  name: string
+  email: string
+  user_type: 'human' | 'bot'
+  scopes: string[]
+  timezone: string
+  modules: string[]
+  // The Person linked to this user.
+  person: PersonRef | null
+}
+
+interface AuthState {
+  isAuthenticated: boolean
+  isLoading: boolean
+  user: AuthUser | null
+}
+
+// One auth state per page, shared by every useAuth: each mount asking /auth/me
+// on its own took a page load to ~10 requests and tripped the API rate limit.
+const LOADING: AuthState = { isAuthenticated: false, isLoading: true, user: null }
+const SIGNED_OUT: AuthState = { isAuthenticated: false, isLoading: false, user: null }
+let authState = LOADING
+let checkStarted = false
+let checkInFlight: Promise<boolean> | null = null
+const listeners = new Set<() => void>()
+
+const setAuthState = (next: AuthState) => {
+  authState = next
+  listeners.forEach(listener => listener())
+}
+
+const subscribe = (listener: () => void) => {
+  listeners.add(listener)
+  return () => { listeners.delete(listener) }
+}
+
+const signOutPage = () => {
+  resetUserTimezone()
+  setAuthState(SIGNED_OUT)
+}
+
+/** Forgets the page's auth state, as a fresh page load would; tests share one module. */
+export const resetAuthState = () => {
+  authState = LOADING
+  checkStarted = false
+  checkInFlight = null
+  refreshInFlight = null
+}
+
 const dropAuth = () => {
   deleteCookie('access_token')
   deleteCookie('refresh_token')
   deleteCookie(SESSION_COOKIE_NAME)
   localStorage.removeItem(CLIENT_ID_KEY)
   localStorage.removeItem(LEGACY_CLIENT_ID_KEY)
-  window.dispatchEvent(new Event(AUTH_LOST_EVENT))
+  signOutPage()
 }
 
 const authedFetch = (endpoint: string, options: RequestInit, accessToken: string) => {
@@ -103,86 +154,51 @@ const refreshOnce = (staleAccessToken: string) => {
   return refreshInFlight
 }
 
-export interface PersonRef {
-  id: number
-  display_name: string
+// Make authenticated API calls, refreshing the token at most once on 401
+const apiCall = async (endpoint: string, options: RequestInit = {}) => {
+  const accessToken = getCookie('access_token')
+  if (!accessToken) {
+    throw new Error('No access token available')
+  }
+
+  const response = await authedFetch(endpoint, options, accessToken)
+  if (response.status !== 401) return response
+  const freshToken = await refreshOnce(accessToken)
+  // Handing back the 401 would read as a lost session to callers like checkAuth.
+  if (freshToken === undefined) throw new Error('Could not reach the server to refresh the session')
+  return freshToken ? authedFetch(endpoint, options, freshToken) : response
 }
 
-export interface AuthUser {
-  id: number
-  name: string
-  email: string
-  user_type: 'human' | 'bot'
-  scopes: string[]
-  timezone: string
-  modules: string[]
-  // The Person linked to this user.
-  person: PersonRef | null
-}
+const fetchAuth = async (): Promise<boolean> => {
+  const accessToken = getCookie('access_token')
+  const sessionId = getCookie(SESSION_COOKIE_NAME)
+  if (!accessToken && !sessionId) {
+    signOutPage()
+    return false
+  }
 
-export const useAuth = () => {
-  const [isAuthenticated, setIsAuthenticated] = useState(false)
-  const [isLoading, setIsLoading] = useState(true)
-  const [user, setUser] = useState<AuthUser | null>(null)
+  let response: Response | null = null
+  let userData = null
+  try {
+    response = await apiCall('/auth/me')
+    if (response.ok) userData = await response.json()
+  } catch (error) {
+    console.error('Auth check failed:', error)
+  }
 
-  useEffect(() => {
-    const onAuthLost = () => {
-      resetUserTimezone()
-      setIsAuthenticated(false)
-      setUser(null)
-      setIsLoading(false)
-    }
-    window.addEventListener(AUTH_LOST_EVENT, onAuthLost)
-    return () => window.removeEventListener(AUTH_LOST_EVENT, onAuthLost)
-  }, [])
+  // Only a 401 is a verdict on the session; dropping the tokens every tab
+  // shares over a network blip or a 5xx would sign them all out.
+  if (response?.status === 401) dropAuth()
+  if (!userData) {
+    signOutPage()
+    return false
+  }
 
-  // Make authenticated API calls, refreshing the token at most once on 401
-  const apiCall = useCallback(async (endpoint: string, options: RequestInit = {}) => {
-    const accessToken = getCookie('access_token')
-    if (!accessToken) {
-      throw new Error('No access token available')
-    }
-
-    const response = await authedFetch(endpoint, options, accessToken)
-    if (response.status !== 401) return response
-    const freshToken = await refreshOnce(accessToken)
-    // Handing back the 401 would read as a lost session to callers like checkAuth.
-    if (freshToken === undefined) throw new Error('Could not reach the server to refresh the session')
-    return freshToken ? authedFetch(endpoint, options, freshToken) : response
-  }, [])
-
-  // Check if user has valid authentication
-  const checkAuth = useCallback(async () => {
-    const accessToken = getCookie('access_token')
-    const sessionId = getCookie(SESSION_COOKIE_NAME)
-    if (!accessToken && !sessionId) {
-      resetUserTimezone()
-      setIsAuthenticated(false)
-      setIsLoading(false)
-      return false
-    }
-
-    let response: Response | null = null
-    let userData = null
-    try {
-      response = await apiCall('/auth/me')
-      if (response.ok) userData = await response.json()
-    } catch (error) {
-      console.error('Auth check failed:', error)
-    }
-
-    // Only a 401 is a verdict on the session; dropping the tokens every tab
-    // shares over a network blip or a 5xx would sign them all out.
-    if (response?.status === 401) dropAuth()
-    if (!userData) {
-      resetUserTimezone()
-      setIsAuthenticated(false)
-      setIsLoading(false)
-      return false
-    }
-
-    setUserTimezone(userData.timezone)
-    setUser({
+  setUserTimezone(userData.timezone)
+  setAuthState({
+    isAuthenticated: true,
+    isLoading: false,
+    user: {
       id: userData.user_id,
       name: userData.name,
       email: userData.email,
@@ -191,35 +207,43 @@ export const useAuth = () => {
       timezone: userData.timezone,
       modules: userData.modules || [],
       person: userData.person ?? null,
-    })
-    setIsAuthenticated(true)
-    setIsLoading(false)
-    return true
-  }, [apiCall])
+    },
+  })
+  return true
+}
 
-  // Logout goes straight to the server: refreshing a session only to delete it
-  // would just spend the refresh token.
-  const logout = useCallback(async () => {
-    const accessToken = getCookie('access_token')
-    if (accessToken) {
-      try {
-        await authedFetch('/auth/logout', { method: 'POST' }, accessToken)
-      } catch (error) {
-        console.error('Logout failed:', error)
-      }
+/** Asks the server who is signed in and updates every useAuth; concurrent calls share one request. */
+const checkAuth = () => {
+  checkStarted = true
+  checkInFlight ??= fetchAuth().finally(() => { checkInFlight = null })
+  return checkInFlight
+}
+
+// Logout goes straight to the server: refreshing a session only to delete it
+// would just spend the refresh token.
+const logout = async () => {
+  const accessToken = getCookie('access_token')
+  if (accessToken) {
+    try {
+      await authedFetch('/auth/logout', { method: 'POST' }, accessToken)
+    } catch (error) {
+      console.error('Logout failed:', error)
     }
-    dropAuth()
+  }
+  dropAuth()
+}
+
+export const useAuth = () => {
+  const { isAuthenticated, isLoading, user } = useSyncExternalStore(subscribe, () => authState)
+
+  useEffect(() => {
+    if (!checkStarted) checkAuth()
   }, [])
 
-  // Check if user has a specific scope
   const hasScope = useCallback((scope: string): boolean => {
     if (!user?.scopes) return false
     return user.scopes.includes('*') || user.scopes.includes(scope)
   }, [user])
-
-  useEffect(() => {
-    checkAuth()
-  }, [checkAuth])
 
   return {
     isAuthenticated,

@@ -407,6 +407,37 @@ describe('token refresh', () => {
   })
 })
 
+describe('shared auth state', () => {
+  const me = { user_id: 1, name: 'A', email: 'a@x', user_type: 'human', scopes: [] }
+  const meCalls = (fetchMock: ReturnType<typeof mockFetch>) =>
+    fetchMock.mock.calls.filter(([u]) => u.toString().endsWith('/auth/me'))
+
+  it('asks /auth/me once however many components use useAuth', async () => {
+    setCookie('access_token', 'tok')
+    const fetchMock = mockFetch(async () => mockResponse({ json: me }))
+    const hooks = [renderHook(() => useAuth()), renderHook(() => useAuth()), renderHook(() => useAuth())]
+    await waitFor(() => expect(hooks.every(h => h.result.current.isAuthenticated)).toBe(true))
+    renderHook(() => useAuth())
+
+    expect(meCalls(fetchMock)).toHaveLength(1)
+  })
+
+  it('checkAuth asks again and updates every mounted useAuth', async () => {
+    setCookie('access_token', 'tok')
+    let name = 'Before'
+    const fetchMock = mockFetch(async () => mockResponse({ json: { ...me, name } }))
+    const first = renderHook(() => useAuth())
+    const second = renderHook(() => useAuth())
+    await waitFor(() => expect(second.result.current.user?.name).toBe('Before'))
+
+    name = 'After'
+    await act(async () => { await first.result.current.checkAuth() })
+
+    expect(second.result.current.user?.name).toBe('After')
+    expect(meCalls(fetchMock)).toHaveLength(2)
+  })
+})
+
 describe('logout', () => {
   it('clears auth cookies, localStorage client id, and resets state', async () => {
     setCookie('access_token', 'tok')

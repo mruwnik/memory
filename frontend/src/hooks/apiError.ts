@@ -27,7 +27,13 @@ const serverDetail = (body: unknown): { message: string; fields: Record<string, 
 
 /** An Error for a failed response that keeps the server's reason, so users can tell "not configured" from "denied" from "down". */
 export const apiError = async (response: Response, fallback: string): Promise<ApiError> => {
-  const { message, fields } = serverDetail(await response.json().catch(() => null))
+  const body = await response.json().catch(() => null)
+  // The request limiter's detail is the limit itself ("100 per 1 minute"), which reads as nonsense.
+  const retryAfter = (body as { retry_after?: unknown } | null)?.retry_after
+  if (response.status === 429 && typeof retryAfter === 'number') {
+    return new ApiError(`Too many requests. Try again in ${retryAfter} seconds.`)
+  }
+  const { message, fields } = serverDetail(body)
   return new ApiError(message || `${fallback} (${response.status})`, fields)
 }
 

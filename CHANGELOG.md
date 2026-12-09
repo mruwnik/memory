@@ -34,6 +34,7 @@ a new, empty `## Unreleased` above it.
 - `deadlines_list_upcoming` with `include_past` reaches back only `days` days, as far as it looks ahead, and deadline `attachment_ids` list only items the caller can read.
 - Deadlines carry `editable` (creator or admin). The Deadlines page offers Edit, Delete and Detach only on those, and says when a listing hits its 500-deadline limit.
 - A task whose worker process dies while running it (out of memory, a crash, the hard time limit, or a worker stopped mid-task) is dropped after four such starts instead of being redelivered forever, which crash-looped the worker serving every ingest queue. Tasks tracked as jobs keep their own limit of three, which fails the job and notifies; this covers the rest. Each drop logs an ERROR with the task's name and id.
+- The web UI asks the server who is signed in once per page load instead of once per component, so ordinary browsing no longer hits the 100 requests/minute API limit. A rate-limited request now says how long to wait instead of showing "100 per 1 minute".
 
 ### Required env vars
 None
