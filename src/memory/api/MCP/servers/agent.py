@@ -261,33 +261,17 @@ def shown_run(run: AgentRun, include_spec: bool = False) -> dict:
     return data | dict.fromkeys(RUN_READ_FIELDS) | {"withheld": [*RUN_READ_FIELDS, "steps"]}
 
 
-def standing_work(db: DBSession, definition_id: int, user_id: int) -> bool:
-    """Whether a subscription, cron or pending timer runs the definition."""
-    subscribed = db.query(Subscription).filter(
-        Subscription.definition_id == definition_id, Subscription.user_id == user_id
-    )
-    timers = db.query(Event).filter(
-        Event.kind == TIMER,
-        Event.owner_id == user_id,
-        Event.routed_at.is_(None),
-        Event.handler.contains({"agent": definition_id}),
-    )
-    return bool(db.query(subscribed.exists()).scalar() or db.query(timers.exists()).scalar())
-
-
-def check_standing_edit(definition_id: int, user_id: int) -> None:
-    """Subscriptions, crons and timers run a definition later with the scopes they
-    were set up with, which can't carry an OAuth client's cap: a client capped below
-    its user can't change a definition they run."""
+def check_unchanged_by_capped_client(what: str) -> None:
+    """Subscriptions, crons, timers and other agents' runs use existing definitions,
+    and those use existing servers, later and with scopes that can't carry an OAuth
+    client's cap. A client capped below its user may make new ones but change none."""
     token, _ = caller_token()
     with make_session() as db:
         principal = lookup_principal(token, db, record_use=False)
-        if principal is None or not client_capped(principal):
-            return
-        if standing_work(db, definition_id, user_id):
+        if principal is not None and client_capped(principal):
             raise PermissionError(
-                "This MCP client's access is limited, so it can't change an agent that "
-                "subscriptions or timers run. Widen the client's scopes on the MCP clients page."
+                f"This MCP client's access is limited, so it can't change or delete existing {what}. "
+                "Make a new one, or widen the client's scopes on the MCP clients page."
             )
 
 
@@ -469,7 +453,7 @@ async def upsert(
     user_id, _ = caller()
     token, _ = caller_token()
     if definition_id is not None:
-        check_standing_edit(definition_id, user_id)
+        check_unchanged_by_capped_client("agents")
     name = name.strip()
     if not name:
         raise ValueError("name is required")
@@ -513,6 +497,7 @@ async def delete(definition_id: int) -> dict:
     """Delete an agent definition with its subscriptions, cancelling its
     timers. Its past runs keep their frozen spec."""
     user_id, _ = caller()
+    check_unchanged_by_capped_client("agents")
     token, _ = caller_token()
     return await asyncio.to_thread(delete_definition, definition_id, user_id, token)
 
@@ -1488,6 +1473,8 @@ async def server_upsert(
     re-tests nothing: check the server's `status` and use agent_server_authorize to reconnect.
     """
     user_id = server_changes_allowed(caller()[0])
+    if server_id is not None:
+        check_unchanged_by_capped_client("MCP servers")
     name = name.strip()
     if not name or len(name) > MAX_NAME_CHARS:
         raise ValueError(f"name must be 1 to {MAX_NAME_CHARS} characters")
@@ -1557,6 +1544,7 @@ async def server_upsert(
 async def server_authorize(server_id: int) -> dict:
     """A fresh URL to (re-)authorize one of your OAuth MCP servers in a browser."""
     user_id = server_changes_allowed(changeable_server(server_id))
+    check_unchanged_by_capped_client("MCP servers")
     try:
         return {"authorize_url": await authorize(user_id, server_id)}
     except MCPServerError as e:
@@ -1582,6 +1570,7 @@ async def server_refresh_tools(server_id: int) -> dict:
 async def server_disconnect(server_id: int) -> dict:
     """Revoke (best effort) and forget a server's tokens; it stays registered."""
     user_id = changeable_server(server_id)
+    check_unchanged_by_capped_client("MCP servers")
     try:
         server = load_detached(server_id, user_id)
     except MCPServerError as e:
@@ -1599,6 +1588,7 @@ async def server_disconnect(server_id: int) -> dict:
 async def server_delete(server_id: int) -> dict:
     """Delete one of your MCP servers. Refused while any of your agents use it."""
     user_id = changeable_server(server_id)
+    check_unchanged_by_capped_client("MCP servers")
     with make_session() as db:
         if users := server_definitions(db, user_id, server_id):
             raise ValueError(f"MCP server {server_id} is used by {', '.join(sorted(d.name for d in users))}")

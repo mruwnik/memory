@@ -1,7 +1,7 @@
 """An OAuth client's tokens carry at most the scopes granted to the client, end to end over HTTP."""
 
 import json
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timedelta
 from decimal import Decimal
 from unittest.mock import patch
 
@@ -26,15 +26,15 @@ from memory.common.db.models import (
     AgentDefinition,
     AgentRun,
     BlogPost,
-    Event,
+    ExternalMCPServer,
     HumanUser,
     InstanceSetting,
     OAuthClientInformation,
     OAuthRefreshToken,
     OAuthState,
+    ServerStatus,
     Subscription,
 )
-from memory.common.db.models.events import TIMER
 from tests.conftest import unique_sha256
 from tests.memory.api.MCP.test_mcp_gate import call, result, rpc
 
@@ -364,67 +364,62 @@ def make_definition(db, user) -> AgentDefinition:
     return definition
 
 
-def subscribed(db, user, definition: AgentDefinition, kind: str) -> None:
-    config = {"cron": "0 9 * * *", "input": "go"} if kind == "cron" else {"filter": {}}
-    db.add(
-        Subscription(
-            user_id=user.id,
-            name=kind,
-            kind=kind,
-            handler={"agent": definition.id},
-            config=config,
-            definition_id=definition.id,
-        )
+def make_server(db, user) -> ExternalMCPServer:
+    server = ExternalMCPServer(
+        user_id=user.id, name="ext", url="https://mcp.example.com/mcp", transport="http",
+        auth_type="none", status=ServerStatus.PENDING_AUTH.value,
     )
+    db.add(server)
     db.commit()
+    return server
 
 
-def timed(db, user, definition: AgentDefinition, kind: str) -> None:
-    db.add(
-        Event(
-            kind=TIMER,
-            owner_id=user.id,
-            fire_at=datetime.now(timezone.utc) + timedelta(days=1),
-            handler={"agent": definition.id},
-            data={"input": "go"},
-        )
-    )
-    db.commit()
-
-
-def unwired(db, user, definition: AgentDefinition, kind: str) -> None:
-    pass
-
-
+# Subscriptions, crons, timers and other agents' runs use existing definitions and their servers
+# later, with scopes that can't carry the client's cap.
 @pytest.mark.parametrize("issue", [code_issued, refresh_issued])
 @pytest.mark.parametrize(
-    "wire, kind, granted, refused",
+    "tool, arguments",
     [
-        (subscribed, "ingest", ["read", "agents"], True),
-        (subscribed, "cron", ["read", "agents"], True),
-        (timed, "timer", ["read", "agents"], True),
-        (unwired, "none", ["read", "agents"], False),
-        (subscribed, "ingest", ["*"], False),
+        ("agent_upsert", lambda d, s: {"name": "standing", "definition_id": d, "spec": {"system_prompt": "changed"}}),
+        ("agent_delete", lambda d, s: {"definition_id": d}),
+        ("agent_server_upsert", lambda d, s: {"name": "ext", "url": "https://other.example.com/mcp", "server_id": s}),
+        ("agent_server_authorize", lambda d, s: {"server_id": s}),
+        ("agent_server_disconnect", lambda d, s: {"server_id": s}),
+        ("agent_server_delete", lambda d, s: {"server_id": s}),
     ],
 )
-def test_a_capped_client_cannot_change_an_agent_that_runs_unattended(
-    db_session, mcp_client, issue, wire, kind, granted, refused
-):
-    # Subscriptions, crons and timers run the definition later with the scopes they were set up with.
+def test_a_capped_client_cannot_change_existing_agents_or_servers(db_session, mcp_client, issue, tool, arguments):
+    user = make_user(db_session, ["*"])
+    make_client(db_session, ["read", "agents"])
+    definition = make_definition(db_session, user)
+    server = make_server(db_session, user)
+    token = issue(db_session, user)
+
+    text, is_error = call(mcp_client, token, tool, arguments(definition.id, server.id))
+
+    assert is_error
+    assert "access is limited" in text
+
+
+# The server tools dial out, so only the agent tools stand in for what an unlimited client may change.
+@pytest.mark.parametrize("issue", [code_issued, refresh_issued])
+@pytest.mark.parametrize(
+    "granted, tool, arguments",
+    [
+        (["read", "agents"], "agent_upsert", lambda d: {"name": "new", "spec": {"system_prompt": "x"}}),
+        (["*"], "agent_upsert", lambda d: {"name": "standing", "definition_id": d, "spec": {"system_prompt": "y"}}),
+        (["*"], "agent_delete", lambda d: {"definition_id": d}),
+    ],
+)
+def test_new_agents_and_unlimited_clients_are_not_refused(db_session, mcp_client, issue, granted, tool, arguments):
     user = make_user(db_session, ["*"])
     make_client(db_session, granted)
     definition = make_definition(db_session, user)
-    wire(db_session, user, definition, kind)
     token = issue(db_session, user)
 
-    text, _ = call(
-        mcp_client,
-        token,
-        "agent_upsert",
-        {"name": "standing", "definition_id": definition.id, "spec": {"system_prompt": "changed"}},
-    )
+    text, _ = call(mcp_client, token, tool, arguments(definition.id))
 
-    assert ("access is limited" in text) == refused
+    assert "access is limited" not in text
 
 
 def queue_subscription(db, user) -> Subscription:
