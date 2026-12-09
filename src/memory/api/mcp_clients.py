@@ -118,12 +118,13 @@ def views(db: Session, clients: list[OAuthClientInformation], user_ids: dict[str
 def list_clients(
     user: User = Depends(get_interactive_user), db: Session = Depends(get_session)
 ) -> list[MCPClient]:
-    """The clients the caller has signed in through; an admin gets every client."""
+    """The clients the caller has signed in through; an admin gets every client and
+    everyone who uses each. Anyone else sees only themselves among a client's users."""
     user_ids = client_user_ids(db)
     query = db.query(OAuthClientInformation).order_by(OAuthClientInformation.client_id_issued_at.desc())
     if not has_admin_scope(user):
-        mine = [client_id for client_id, ids in user_ids.items() if user.id in ids]
-        query = query.filter(OAuthClientInformation.client_id.in_(mine))
+        user_ids = {client_id: {user.id} for client_id, ids in user_ids.items() if user.id in ids}
+        query = query.filter(OAuthClientInformation.client_id.in_(user_ids))
     return views(db, query.all(), user_ids)
 
 

@@ -127,6 +127,22 @@ def test_a_user_cannot_change_someone_elses_client(api, db_session, alice, bob, 
     assert response.status_code == 404
 
 
+def test_only_an_admin_sees_who_else_uses_a_shared_client(api, db_session, admin, alice, bob):
+    client_id = connector(db_session, alice)
+    authorization(db_session, client_id, THIRD_PARTY, bob.id)
+
+    emails = {
+        user.email: [u["email"] for u in listed(api, db_session, user)[client_id]["users"]]
+        for user in (alice, bob, admin)
+    }
+
+    assert emails == {
+        "alice@example.com": ["alice@example.com"],
+        "bob@example.com": ["bob@example.com"],
+        "admin@example.com": ["alice@example.com", "bob@example.com"],
+    }
+
+
 @pytest.mark.parametrize("method", ["patch", "delete"])
 def test_only_an_admin_changes_a_client_shared_by_several_users(api, db_session, admin, alice, bob, method):
     client_id = connector(db_session, alice)
