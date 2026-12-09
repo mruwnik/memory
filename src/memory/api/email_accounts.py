@@ -261,9 +261,7 @@ def account_to_response(
         last_sync_at=account.last_sync_at.isoformat() if account.last_sync_at else None,
         **sync_status_fields(account),
         active=cast(bool, account.active),
-        send_enabled=cast(bool, account.send_enabled)
-        if account.send_enabled is not None
-        else True,
+        send_enabled=cast(bool, account.send_enabled),
         created_at=account.created_at.isoformat() if account.created_at else "",
         updated_at=account.updated_at.isoformat() if account.updated_at else "",
         project_id=account.project_id,
