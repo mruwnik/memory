@@ -91,6 +91,7 @@ SCOPE_FORECAST_WRITE = "forecast:write"
 # Organisation & planning
 SCOPE_ORGANIZER = "organizer"
 SCOPE_ORGANIZER_WRITE = "organizer:write"
+SCOPE_CALENDAR_WRITE = "calendar:write"  # create events in your Google or CalDAV calendars
 SCOPE_PEOPLE = "people"
 SCOPE_PEOPLE_WRITE = "people:write"
 SCOPE_POLLING = "polling"
@@ -112,6 +113,7 @@ SCOPE_AGENTS_SERVERS = "agents:servers"  # connect agents to outside MCP servers
 EXTERNAL_WRITE_SCOPES = frozenset(
     {
         SCOPE_EMAIL_WRITE,
+        SCOPE_CALENDAR_WRITE,
         SCOPE_SLACK_WRITE,
         SCOPE_DISCORD_WRITE,
         SCOPE_GITHUB_WRITE,
@@ -219,6 +221,12 @@ VALID_SCOPES: list[ScopeInfo] = [
         "value": SCOPE_EMAIL_WRITE,
         "label": "Email (write)",
         "description": "Send emails via configured accounts",
+        "category": "integrations",
+    },
+    {
+        "value": SCOPE_CALENDAR_WRITE,
+        "label": "Calendar (write)",
+        "description": "Create events in your calendars",
         "category": "integrations",
     },
     {

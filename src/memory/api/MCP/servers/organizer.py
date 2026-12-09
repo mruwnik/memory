@@ -27,7 +27,7 @@ from memory.common.access_control import (
     user_can_edit,
 )
 from memory.common.dates import parse_iso_datetime
-from memory.common.scopes import SCOPE_ORGANIZER, SCOPE_ORGANIZER_WRITE
+from memory.common.scopes import SCOPE_CALENDAR_WRITE, SCOPE_ORGANIZER, SCOPE_ORGANIZER_WRITE
 from memory.common.calendar import EventDict, get_events_in_range, parse_date_range
 from memory.common.celery_app import REINGEST_ITEM, app as celery_app
 from memory.common.db.connection import make_session
@@ -450,8 +450,7 @@ def parse_event_time(value: str, field: str) -> datetime:
 
 
 @organizer_mcp.tool(annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=False, openWorldHint=True))
-# TODO(710b34c9): gate on the dedicated calendar write scope once it lands
-@visible_when(require_scopes(SCOPE_ORGANIZER_WRITE))
+@visible_when(require_scopes(SCOPE_CALENDAR_WRITE))
 async def create_event(
     title: str,
     start: str,

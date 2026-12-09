@@ -179,7 +179,7 @@ TOOL_SCOPES = {
     "meta_notify_user": ("notify",),
     "notes_note_files": ("notes",),
     "notes_upsert": ("notes:write",),
-    "organizer_create_event": ("organizer:write",),  # TODO(710b34c9): calendar write scope
+    "organizer_create_event": ("calendar:write",),
     "organizer_create_task": ("organizer:write",),
     "organizer_fetch": ("organizer",),
     "organizer_list_tasks": ("organizer",),
@@ -242,6 +242,7 @@ EXTERNAL_WRITE_TOOLS = {
     "discord_send_message": "discord:write",
     "email_send": "email:write",
     "meta_notify_user": "notify",
+    "organizer_create_event": "calendar:write",
     "slack_add_reaction": "slack:write",
     "slack_send": "slack:write",
 }
