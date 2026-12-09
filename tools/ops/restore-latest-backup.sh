@@ -1,12 +1,13 @@
 #!/usr/bin/env bash
-# Replace the data with the newest complete backup set: Postgres and the Qdrant
-# snapshot (backup_databases.sh) and the file-storage directories (the worker's
-# S3 backup). Everything written since the backup is lost. After stopping the
-# app services it keeps a fresh dump as $BACKUP_DIR/pre-restore-<timestamp>.dump
-# and a tarball of the Qdrant volume as pre-restore-qdrant-<timestamp>.tar.gz.
-# Refuses if the newest Postgres backup has no Qdrant snapshot of the same date.
+# Replace the data with a backup set: Postgres and the Qdrant snapshot
+# (backup_databases.sh) of one date, by default the newest date that has both,
+# and the file-storage directories (the worker's S3 backup, current versions
+# only, whatever the date). Everything written since the backup is lost. After
+# stopping the app services it keeps a fresh dump as
+# $BACKUP_DIR/pre-restore-<timestamp>.dump and a tarball of the Qdrant volume as
+# pre-restore-qdrant-<timestamp>.tar.gz.
 #
-#   tools/ops/restore-latest-backup.sh --yes [--dry-run]
+#   tools/ops/restore-latest-backup.sh --yes [--dry-run] [YYYYMMDD]
 #
 # Reads s3://$S3_BACKUP_BUCKET/$S3_BACKUP_PREFIX with the aws cli (the instance
 # role), region $S3_BACKUP_REGION, or a local directory with the same layout
@@ -82,25 +83,57 @@ fetch_decrypted() {
     done 3<<<"$BACKUP_KEYS"
     return 1
 }
-is_gzip() { gzip -t "$1" 2>/dev/null; }
+# A failed or interrupted pg_dump still yields valid gzip: require the trailer
+# pg_dump writes last (only \unrestrict may follow it) and at least one table.
+is_pg_dump() {
+    gzip -dc "$1" 2>/dev/null | awk '
+        /^CREATE TABLE / { tables = 1 }
+        $0 == "-- PostgreSQL database dump complete" { trailer = NR }
+        END { exit !(tables && trailer && NR - trailer < 10) }'
+}
 is_tar() { tar -tf "$1" > /dev/null 2>&1; }
 
 mkdir -p "$STATE_DIR"
+usage() { echo "usage: $(basename "$0") --yes [--dry-run] [YYYYMMDD]" >&2; exit 2; }
+((${#POSITIONAL[@]} <= 1)) || usage
+date=${POSITIONAL[0]:-}
+[[ -z $date || $date =~ ^[0-9]{8}$ ]] || usage
+
 databases=$(src_ls databases/) || { echo "could not list the backup source" >&2; exit 1; }
-latest=$(sed -En 's/^(postgres|qdrant)-([0-9]{8})\.(sql\.gz|snapshot)\.enc$/\2/p' <<<"$databases" | sort | tail -n1)
-[[ -n $latest ]] || { echo "no database backups found" >&2; exit 1; }
-for name in "postgres-$latest.sql.gz.enc" "qdrant-$latest.snapshot.enc"; do
-    grep -qx "$name" <<<"$databases" \
-        || { echo "incomplete backup set for $latest: $name is missing; refusing to restore" >&2; exit 1; }
-done
+complete_sets=$(sed -En 's/^postgres-([0-9]{8})\.sql\.gz\.enc$/\1/p' <<<"$databases" | while read -r day; do
+    if grep -qx "qdrant-$day.snapshot.enc" <<<"$databases"; then echo "$day"; fi
+done | sort)
+if [[ -n $date ]]; then
+    grep -qx "$date" <<<"$complete_sets" \
+        || { echo "incomplete backup set for $date: postgres-$date.sql.gz.enc and qdrant-$date.snapshot.enc are both needed; refusing to restore" >&2; exit 1; }
+    latest=$date
+else
+    latest=$(tail -n1 <<<"$complete_sets")
+    [[ -n $latest ]] || { echo "no complete database backup set found" >&2; exit 1; }
+fi
 # The worker's backup layout (settings.storage_dirs): PRIVATE_DIRS as encrypted
 # archives, the others synced in plain. Only these names are restored: anyone
 # who can write to the bucket can add objects, but cannot encrypt them.
-ARCHIVED_DIRS='emails|beeper|notes|photos|reports|misc'
-PLAIN_DIRS='ebooks|comics|webpages|discord|slack'
+ARCHIVED_DIRS='emails|discord|slack|beeper|sessions|notes|photos|reports|misc'
+PLAIN_DIRS='ebooks|comics|webpages'
 top=$(src_ls "")
 file_archives=$(grep -E "^($ARCHIVED_DIRS)\.tar\.gz\.(enc|ssl)\$" <<<"$top" || true)
 file_dirs=$(grep -E "^($PLAIN_DIRS)/\$" <<<"$top" || true)
+# When a directory's archive crosses the Fernet size limit its name changes,
+# and the other name stays until the bucket expires it: restore only the newer.
+src_time() {
+    if [[ -n $SOURCE ]]; then
+        date -r "$SOURCE/$1" '+%Y-%m-%d %H:%M:%S'
+        return
+    fi
+    aws s3 ls "s3://$BUCKET/$PREFIX/$1" --region "$REGION" | awk -v name="$1" '$4 == name {print $1, $2}'
+}
+for dir in ${ARCHIVED_DIRS//|/ }; do
+    grep -qx "$dir.tar.gz.enc" <<<"$file_archives" && grep -qx "$dir.tar.gz.ssl" <<<"$file_archives" || continue
+    stale=$dir.tar.gz.ssl
+    [[ $(src_time "$dir.tar.gz.ssl") > $(src_time "$dir.tar.gz.enc") ]] && stale=$dir.tar.gz.enc
+    file_archives=$(grep -vx "$stale" <<<"$file_archives")
+done
 ignored=$(grep -cvE "^(databases/|($ARCHIVED_DIRS)\.tar\.gz\.(enc|ssl)|($PLAIN_DIRS)/)\$" <<<"$top" || true)
 
 log "Restoring the backup set of $latest"
@@ -113,10 +146,10 @@ echo "files: $(tr '\n' ' ' <<<"$file_archives $file_dirs")"
 stage=$(mktemp -d "$STATE_DIR/restore-tmp.XXXXXX")
 trap 'rm -rf "$stage"' EXIT
 stage_failed() {
-    echo "could not fetch and decrypt $1 (free_mb=$(( $(free_bytes) / 1048576 )) in $STATE_DIR); no known BACKUP_ENCRYPTION_KEY, corrupt object or full disk?" >&2
+    echo "could not fetch and decrypt $1 (free_mb=$(( $(free_bytes) / 1048576 )) in $STATE_DIR); no known BACKUP_ENCRYPTION_KEY, an incomplete dump, a corrupt object or a full disk? An older set can be restored by its date (YYYYMMDD)." >&2
     exit 1
 }
-fetch_decrypted "databases/postgres-$latest.sql.gz.enc" "$stage/postgres.sql.gz" is_gzip \
+fetch_decrypted "databases/postgres-$latest.sql.gz.enc" "$stage/postgres.sql.gz" is_pg_dump \
     || stage_failed "postgres-$latest.sql.gz.enc"
 fetch_decrypted "databases/qdrant-$latest.snapshot.enc" "$stage/qdrant.snapshot" is_tar \
     || stage_failed "qdrant-$latest.snapshot.enc"
@@ -128,13 +161,19 @@ cipher = MultiFernet([get_cipher(key) for key in os.environ["BACKUP_KEYS"].split
 data = cipher.decrypt(sys.stdin.buffer.read())
 tarfile.open(fileobj=io.BytesIO(data), mode="r:gz").extractall("/app/memory_files", filter="data")'
 
-# A wrong key yields no gzip stream, so tar fails before extracting anything.
+# Extracted into the stage and moved over only once whole: a truncated or
+# corrupt archive would otherwise leave part of its files written.
 extract_archive() {
-    local key archive=$stage/archive
+    local key archive=$stage/archive unpacked=$stage/unpacked
     src_cat "$1" > "$archive" || return 1
     while read -r -u 3 key; do
-        BACKUP_ENCRYPTION_KEY=$key decrypt < "$archive" | tar -xz -C "$FILES_DIR" 2>>"$RESTORE_LOG" \
-            && { rm -f "$archive"; return; }
+        rm -rf "$unpacked"
+        mkdir "$unpacked"
+        BACKUP_ENCRYPTION_KEY=$key decrypt < "$archive" | tar -xz -C "$unpacked" 2>>"$RESTORE_LOG" || continue
+        rm -f "$archive"
+        tar -C "$unpacked" -cf - . | tar -C "$FILES_DIR" -xf -
+        rm -rf "$unpacked"
+        return
     done 3<<<"$BACKUP_KEYS"
     return 1
 }

@@ -143,6 +143,9 @@ function IntField({ label, value, onChange, onError, ...props }: {
   )
 }
 
+const outOfRange = (n: number | null, min: number, max?: number) =>
+  n === null || (n >= min && (max === undefined || n <= max)) ? null : max === undefined ? `At least ${min}` : `Between ${min} and ${max}`
+
 const isAmount = (text: string | null) => !text || /^\d+(\.\d+)?$/.test(text.trim())
 const AMOUNT_ERROR = 'Enter an amount in dollars, like 2.50'
 
@@ -167,14 +170,25 @@ const fitToModel = (spec: AgentSpec, model: ModelEntry | undefined): AgentSpec =
 
 export function SpecEditor({ value, catalog, onChange, onValidityChange }: Props) {
   const [invalidFields, setInvalidFields] = useState<Record<string, boolean>>({})
-  const costsValid = isAmount(value.max_cost_usd) && isAmount(value.max_cost_usd_per_day)
-  useEffect(() => {
-    onValidityChange?.(costsValid && !Object.values(invalidFields).some(Boolean))
-  }, [invalidFields, costsValid, onValidityChange])
-  const fieldError = (id: string) => (invalid: boolean) => setInvalidFields(prev => ({ ...prev, [id]: invalid }))
+  const [toolFilter, setToolFilter] = useState('')
   const model = catalog.models.find(m => m.model === value.model)
-  const levels = REASONING_ORDER.filter(l => model?.capabilities.reasoning_levels.includes(l))
+  // Save is a plain button, so the inputs' min/max are checked here rather than by the browser.
+  const rangeErrors = {
+    temperature: outOfRange(value.temperature, 0, 2),
+    maxOutputTokens: outOfRange(value.max_output_tokens, 1, model?.capabilities.max_output_tokens),
+    runsPerHour: outOfRange(value.max_runs_per_hour, 1, catalog.ceilings.max_runs_per_hour),
+  }
+  const costsValid = isAmount(value.max_cost_usd) && isAmount(value.max_cost_usd_per_day)
+  const inRange = !Object.values(rangeErrors).some(Boolean)
+  useEffect(() => {
+    onValidityChange?.(costsValid && inRange && !Object.values(invalidFields).some(Boolean))
+  }, [invalidFields, costsValid, inRange, onValidityChange])
+  const fieldError = (id: string) => (invalid: boolean) => setInvalidFields(prev => ({ ...prev, [id]: invalid }))
+  // A model retired from the catalog keeps the settings it was saved with.
+  const levels = model ? REASONING_ORDER.filter(l => model.capabilities.reasoning_levels.includes(l)) : [value.reasoning]
   const toolNames = [...catalog.builtins, ...catalog.tools.map(t => t.name)]
+  const unlistedTools = value.tools.filter(t => !toolNames.includes(t))
+  const shownTools = toolNames.filter(name => name.toLowerCase().includes(toolFilter.trim().toLowerCase()))
   const sideEffects = new Set(catalog.tools.filter(t => !t.read_only).map(t => t.name))
   const servers = catalog.mcp_servers
   const externalNames = value.mcp_servers.flatMap(s => s.tools.map(t => externalToolName(s.server_id, t)))
@@ -209,6 +223,7 @@ export function SpecEditor({ value, catalog, onChange, onValidityChange }: Props
         <Field label="Model">
           <Select value={value.model}
             onChange={e => onChange(fitToModel(value, catalog.models.find(m => m.model === e.target.value)))}>
+            {!model && <option value={value.model}>{value.model} (unavailable)</option>}
             {catalog.models.map(m => <option key={m.model} value={m.model}>{m.model}</option>)}
           </Select>
         </Field>
@@ -218,13 +233,13 @@ export function SpecEditor({ value, catalog, onChange, onValidityChange }: Props
             {levels.map(l => <option key={l} value={l}>{REASONING_LABELS[l]}</option>)}
           </Select>
         </Field>
-        <Field label="Temperature" hint={!model?.capabilities.sampling_params && "This model doesn't take temperature"}>
+        <Field label="Temperature" hint={!model?.capabilities.sampling_params && "This model doesn't take temperature"} error={rangeErrors.temperature}>
           <Input type="number" step="0.1" min="0" max="2"
             disabled={!model?.capabilities.sampling_params}
             value={value.temperature ?? ''}
             onChange={e => set({ temperature: e.target.value === '' ? null : Number(e.target.value) })} />
         </Field>
-        <Field label="Max output tokens">
+        <Field label="Max output tokens" error={rangeErrors.maxOutputTokens}>
           <Input type="number" min="1" max={model?.capabilities.max_output_tokens}
             placeholder="auto"
             value={value.max_output_tokens ?? ''}
@@ -232,17 +247,31 @@ export function SpecEditor({ value, catalog, onChange, onValidityChange }: Props
         </Field>
       </div>
 
+      {!model && (
+        <Notice tone="warning">{value.model} is no longer offered. Runs fail until you pick another model.</Notice>
+      )}
+
       <div className="md:w-1/2">
         <KeyPicker value={value} catalog={catalog} onChange={provider_key => set({ provider_key })} />
       </div>
 
       <Fieldset legend="Tools">
+        <div className="text-sm text-slate-600">
+          {value.tools.length ? `Selected (${value.tools.length}): ${value.tools.join(', ')}` : 'No tools selected.'}
+        </div>
+        <Input type="search" aria-label="Filter tools" placeholder="Filter tools..." className="sm:w-72"
+          value={toolFilter} onChange={e => setToolFilter(e.target.value)} />
         <div className="grid grid-cols-2 md:grid-cols-3 gap-1 max-h-64 overflow-y-auto border border-slate-200 rounded p-2">
-          {toolNames.map(name => (
+          {unlistedTools.map(name => (
+            <Checkbox key={name} className="flex-wrap min-w-0" checked onChange={() => set({ tools: toggle(value.tools, name) })}
+              label={<><span className="font-mono break-all">{name}</span><span className="text-xs text-amber-700">no longer available</span></>} />
+          ))}
+          {shownTools.map(name => (
             <Checkbox key={name} className="flex-wrap min-w-0" checked={value.tools.includes(name)}
               onChange={() => set({ tools: toggle(value.tools, name) })}
               label={<><span className="font-mono break-all">{name}</span>{sideEffects.has(name) && <SideEffects />}</>} />
           ))}
+          {shownTools.length === 0 && <div className="text-sm text-slate-500">No tools match.</div>}
         </div>
       </Fieldset>
 
@@ -286,7 +315,7 @@ export function SpecEditor({ value, catalog, onChange, onValidityChange }: Props
             placeholder="optional"
             onChange={e => set({ max_cost_usd_per_day: e.target.value || null })} />
         </Field>
-        <Field label={`Max runs per hour (≤ ${catalog.ceilings.max_runs_per_hour})`}>
+        <Field label={`Max runs per hour (≤ ${catalog.ceilings.max_runs_per_hour})`} error={rangeErrors.runsPerHour}>
           <Input type="number" min="1" max={catalog.ceilings.max_runs_per_hour}
             placeholder={String(catalog.ceilings.max_runs_per_hour)} value={value.max_runs_per_hour ?? ''}
             onChange={e => set({ max_runs_per_hour: e.target.value ? Number(e.target.value) : null })} />

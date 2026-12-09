@@ -64,12 +64,11 @@ def run_pandoc(pandoc: str, args: Sequence[str]) -> bytes:
         preexec_fn=limit_memory,
     ) as process:
         try:
-            stdout, stderr = process.communicate(timeout=timeout)
+            stdout, _ = process.communicate(timeout=timeout)
         except subprocess.TimeoutExpired:
             kill_group(process.pid)
             process.communicate()
             raise PandocError(f"pandoc ran longer than {timeout} seconds")
     if process.returncode != 0:
-        logger.debug("pandoc stderr: %s", stderr[-2000:].decode("utf-8", "replace"))
         raise PandocError(f"pandoc exited with status {process.returncode}")
     return stdout

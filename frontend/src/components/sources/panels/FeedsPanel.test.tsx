@@ -153,6 +153,25 @@ describe('FeedsPanel mutate flows', () => {
     expect(screen.queryByText('Loading...')).not.toBeInTheDocument()
   })
 
+  it('keeps the list and reports in a notice when a reload after an action fails', async () => {
+    const mock = mockFetchRoutes({ '/article-feeds': { json: [feed] }, '/auth/me': authMe, __default: { json: {} } })
+    let gets = 0
+    const answer = mock.getMockImplementation()!
+    mock.mockImplementation(async (input, init) => {
+      const method = (init as RequestInit)?.method ?? 'GET'
+      if (String(input).includes('/article-feeds') && method === 'GET' && ++gets > 1) {
+        return { ok: false, status: 500, json: async () => ({ detail: 'db down' }) } as unknown as Response
+      }
+      return answer(input, init)
+    })
+    const { user } = renderWithRouter(<FeedsPanel />)
+    await screen.findByText('Example Blog')
+    await user.click(screen.getByRole('button', { name: 'Pause' }))
+
+    expect(await screen.findByText(/Couldn't refresh the feeds/)).toBeInTheDocument()
+    expect(screen.getByText('Example Blog')).toBeInTheDocument()
+  })
+
   it('shows a delete failure inline and keeps the list', async () => {
     const mock = mockFetchRoutes({ '/article-feeds': { json: [feed] }, '/auth/me': authMe, __default: { json: {} } })
     mock.mockImplementation(async (input, init) => {
@@ -167,6 +186,13 @@ describe('FeedsPanel mutate flows', () => {
     await user.click(within(screen.getByRole('dialog')).getByRole('button', { name: 'Delete' }))
     expect(await screen.findByText(/delete broke/)).toBeInTheDocument()
     expect(screen.getByText('Example Blog')).toBeInTheDocument()
+  })
+
+  it('confirms a sync was queued', async () => {
+    mockFetchRoutes({ '/article-feeds': { json: [feed] }, '/auth/me': authMe, __default: { json: {} } })
+    const { user } = renderWithRouter(<FeedsPanel />)
+    await user.click(await screen.findByRole('button', { name: 'Sync' }))
+    expect(await screen.findByText('Sync queued')).toBeInTheDocument()
   })
 
   it('toggles active with a PATCH', async () => {

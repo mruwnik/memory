@@ -23,9 +23,10 @@ def owner(db_session, regular_user):
 @pytest.fixture
 def told(monkeypatch):
     notices = []
-    monkeypatch.setattr(
-        "memory.agents.clock.tell_owner", lambda db, owner, subject, message: notices.append(subject)
-    )
+    for module in ("clock", "subscriptions"):
+        monkeypatch.setattr(
+            f"memory.agents.{module}.tell_owner", lambda db, owner, subject, message: notices.append(subject)
+        )
     return notices
 
 
@@ -203,7 +204,7 @@ def test_a_subscription_that_can_never_run_fails_and_trips(
 
     db_session.refresh(e)
     db_session.refresh(subscription)
-    assert (e.result["status"], subscription.enabled, told) == ("failed", False, ["Schedule paused: daily"])
+    assert (e.result["status"], subscription.enabled, told) == ("failed", False, ["Subscription paused: daily"])
     assert expected in e.result["error"]
     assert "pydantic" not in e.result["error"] and "\n" not in e.result["error"]
     assert db_session.query(AgentRun).count() == 0
@@ -288,11 +289,16 @@ def late_timer(db, owner, d, at):
     return e
 
 
-@pytest.mark.parametrize("make", [late_tick, late_timer])
-def test_a_start_that_waited_past_max_lateness_is_skipped(db_session, owner, fake_providers, make):
+@pytest.mark.parametrize("make, notice", [(late_tick, "Schedule missed a run"), (late_timer, "Timer failed")])
+def test_a_start_that_waited_past_max_lateness_is_skipped_and_its_owner_told(
+    db_session, owner, fake_providers, told, make, notice
+):
     e = make(db_session, owner, definition(db_session, owner), now() - timedelta(hours=7))
+    e.attempts = 1
+    db_session.commit()
 
     assert start_time_run(e.id) is None
 
     db_session.refresh(e)
     assert (e.result["status"], db_session.query(AgentRun).count()) == ("skipped:late", 0)
+    assert [subject.split(":")[0] for subject in told] == [notice]

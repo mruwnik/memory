@@ -1,6 +1,6 @@
 import { useCallback } from 'react'
 import { useAuth } from './useAuth'
-import { apiError } from './apiError'
+import { apiJson } from './apiError'
 
 export interface SSHKey {
   id: number
@@ -18,11 +18,8 @@ export interface SSHKeyInput {
 }
 export function useSSHKeys() {
   const { apiCall } = useAuth()
-  const request = useCallback(async (path: string, method = 'GET', body?: unknown) => {
-    const response = await apiCall(`/api/ssh-keys${path}`, { method, ...(body === undefined ? {} : { body: JSON.stringify(body) }) })
-    if (!response.ok) throw await apiError(response, 'SSH key operation failed')
-    return response.json()
-  }, [apiCall])
+  const request = useCallback(<T,>(path: string, method = 'GET', body?: unknown) =>
+    apiJson<T>(apiCall, `/api/ssh-keys${path}`, 'SSH key operation failed', { method, body }), [apiCall])
   const list = useCallback((): Promise<SSHKey[]> => request(''), [request])
   const save = useCallback((body: SSHKeyInput, id?: number): Promise<SSHKey> => request(id === undefined ? '' : `/${id}`, id === undefined ? 'POST' : 'PUT', body), [request])
   const remove = useCallback((id: number) => request(`/${id}`, 'DELETE'), [request])

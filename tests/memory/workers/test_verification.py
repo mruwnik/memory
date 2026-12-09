@@ -1,5 +1,6 @@
 """Tests for the verification module."""
 
+from contextlib import nullcontext
 from datetime import datetime, timedelta, timezone
 from unittest.mock import Mock, patch
 
@@ -8,6 +9,7 @@ import pytest
 from memory.common import settings
 from memory.common.db.models import GithubIssue, GithubPR, MailMessage
 from memory.common.db.models.sources import EmailAccount, GithubAccount, GithubRepo
+from memory.workers.tasks import verification as verification_tasks
 from memory.workers.verification import (
     BatchVerificationResult,
     VerificationResult,
@@ -22,6 +24,7 @@ from memory.workers.verification import (
     verify_github_items,
     verify_items,
 )
+from tests.providers.email_provider import MockEmailProvider
 from tests.providers.gmail_provider import FakeGmailService
 
 
@@ -446,6 +449,19 @@ def test_select_items_for_verification_respects_batch_size(db_session, mail_mess
     assert len(items) == 2
 
 
+def test_items_whose_check_errored_go_behind_the_rest(db_session, mail_messages, github_items):
+    # A source that always errors (expired password, inactive account) must not fill every batch.
+    errored = select_items_for_verification(db_session, batch_size=2)
+    results = {i.id: VerificationResult(i.id, exists=True, error="login failed") for i in errored}
+    process_verification_results(db_session, errored, results)
+    db_session.flush()
+
+    next_batch = select_items_for_verification(db_session, batch_size=2)
+
+    assert {i.id for i in next_batch}.isdisjoint({i.id for i in errored})
+    assert [i.verification_failures for i in errored] == [0, 0]
+
+
 def test_select_items_for_verification_filters_by_source_type(
     db_session, mail_messages, github_items
 ):
@@ -491,6 +507,25 @@ def test_verify_github_items_account_inactive(db_session, github_repo):
     assert results[1].error == "Account inactive"
 
 
+def test_verify_github_items_calls_github_outside_the_transaction(db_session, github_repo, github_items):
+    # A rate-limited check waits up to 15 minutes; Postgres kills a connection idle in a transaction after one.
+    open_during = []
+
+    def recording(result):
+        def call(*args, **kwargs):
+            open_during.append(db_session.in_transaction() or db_session.autobegin)
+            return result
+        return call
+
+    client = Mock(items_exist=Mock(side_effect=recording({(1, "issue"): True, (2, "issue"): False})))
+    db_session.expire_all()  # so the repo and account load as in a worker
+    with patch("memory.workers.verification.GithubClient", side_effect=recording(client)):
+        results = verify_github_items(db_session, github_repo.id, github_items)
+
+    assert sorted(r.exists for r in results.values()) == [False, True]
+    assert open_during == [False, False]
+
+
 def test_group_items_from_database(db_session, mail_messages, github_items):
     all_items = mail_messages + github_items
 
@@ -510,45 +545,85 @@ def test_group_items_from_database(db_session, mail_messages, github_items):
 # =============================================================================
 
 
-def test_verify_emails_imap_message_exists():
-    session = Mock()
-    account = Mock(account_type="imap", folders=["INBOX"])
-    session.get.return_value = account
+@pytest.mark.parametrize(
+    "folders,stored_id,expected",
+    [
+        ({"INBOX": [{"uid": 101, "message_id": "<a@x>"}]}, "<a@x>", [("INBOX", "101")]),
+        # A new UID in the same folder (moved out and back, UIDVALIDITY reset)
+        ({"INBOX": [{"uid": 7, "message_id": "<a@x>"}]}, "<a@x>", [("INBOX", "7")]),
+        ({"INBOX": [], "Archive": [{"uid": 3, "message_id": "<a@x>"}]}, "<a@x>", [("Archive", "3")]),
+        # No Message-ID to look it up by: can't tell, so kept
+        ({"INBOX": [{"uid": 1}]}, "generated-" + "ab" * 32, [("INBOX", "101")]),
+        ({"INBOX": [{"uid": 1}], "Trash": [{"uid": 3, "message_id": "<a@x>"}]}, "<a@x>", []),
+    ],
+)
+def test_verify_emails_follows_imap_mail_to_its_current_uid(
+    db_session, email_account, folders, stored_id, expected
+):
+    msg = MailMessage(
+        modality="mail",
+        sha256=b"verify".ljust(32, b"\0"),
+        email_account_id=email_account.id,
+        message_id=stored_id,
+        imap_uid="101",
+        folder="INBOX",
+        embed_status="STORED",
+    )
+    db_session.add(msg)
+    db_session.commit()
+    provider = MockEmailProvider(folders)
 
-    msg = Mock(id=1, imap_uid="101", folder="INBOX")
+    with patch("memory.workers.verification.imap_connection", return_value=nullcontext(provider)):
+        for _ in range(settings.MAX_VERIFICATION_FAILURES):
+            verify_items(db_session, "mail_message", email_account.id, [msg.id])
+            db_session.commit()
 
-    with patch("memory.workers.email.imap_connection") as mock_imap:
-        mock_conn = Mock()
-        mock_imap.return_value.__enter__ = Mock(return_value=mock_conn)
-        mock_imap.return_value.__exit__ = Mock(return_value=False)
-
-        with patch("memory.workers.email.get_folder_uids") as mock_uids:
-            mock_uids.return_value = {"101", "102", "103"}
-
-            results = verify_emails(session, 1, [msg])
-
-    assert results[1].exists is True
-    assert results[1].error is None
+    locations = [
+        (m.folder, m.imap_uid)
+        for m in db_session.query(MailMessage).filter_by(message_id=stored_id)
+    ]
+    assert locations == expected
 
 
-def test_verify_emails_imap_message_missing():
-    session = Mock()
-    account = Mock(account_type="imap", folders=["INBOX"])
-    session.get.return_value = account
+@pytest.mark.parametrize("account_type", ["imap", "gmail"])
+def test_verify_emails_reads_the_mailbox_outside_the_transaction(
+    db_session, email_account, account_type
+):
+    # Searching every folder of a big account can outlast Postgres' idle-in-transaction timeout
+    email_account.account_type = account_type
+    db_session.add(
+        MailMessage(
+            modality="mail", sha256=b"moved".ljust(32, b"\0"), email_account_id=email_account.id,
+            message_id="<a@x>", imap_uid="101", folder="INBOX", embed_status="STORED",
+        )
+    )
+    db_session.commit()
+    open_during = []
 
-    msg = Mock(id=1, imap_uid="999", folder="INBOX")
+    def recording(call):
+        def record(*args, **kwargs):
+            open_during.append(db_session.in_transaction() or db_session.autobegin)
+            return call(*args, **kwargs)
+        return record
 
-    with patch("memory.workers.email.imap_connection") as mock_imap:
-        mock_conn = Mock()
-        mock_imap.return_value.__enter__ = Mock(return_value=mock_conn)
-        mock_imap.return_value.__exit__ = Mock(return_value=False)
+    provider = MockEmailProvider({"INBOX": [{"uid": 7, "message_id": "<a@x>"}]})
+    ids = [m.id for m in db_session.query(MailMessage)]
+    db_session.expire_all()  # so the account and mail load as in a worker
+    with (
+        patch.object(provider, "uid", side_effect=recording(provider.uid)),
+        # The real imap_connection, so its reads of the account run in the block too
+        patch("memory.workers.email.CappedIMAP4SSL", return_value=provider),
+        patch("memory.workers.verification.get_gmail_service"),
+        patch(
+            "memory.workers.verification.gmail_gone_message_ids",
+            side_effect=recording(lambda service, ids: set()),
+        ),
+    ):
+        result = verify_items(db_session, "mail_message", email_account.id, ids)
+        db_session.commit()
 
-        with patch("memory.workers.email.get_folder_uids") as mock_uids:
-            mock_uids.return_value = {"101", "102", "103"}
-
-            results = verify_emails(session, 1, [msg])
-
-    assert results[1].exists is False
+    assert (len(open_during) > 0, set(open_during)) == (True, {False})
+    assert (result.verified, result.errors) == (1, 0)
 
 
 def test_verify_emails_imap_no_uid():
@@ -558,12 +633,12 @@ def test_verify_emails_imap_no_uid():
 
     msg = Mock(id=1, imap_uid=None, folder="INBOX")
 
-    with patch("memory.workers.email.imap_connection") as mock_imap:
+    with patch("memory.workers.verification.imap_connection") as mock_imap:
         mock_conn = Mock()
         mock_imap.return_value.__enter__ = Mock(return_value=mock_conn)
         mock_imap.return_value.__exit__ = Mock(return_value=False)
 
-        with patch("memory.workers.email.get_folder_uids") as mock_uids:
+        with patch("memory.workers.verification.get_folder_uids") as mock_uids:
             mock_uids.return_value = {"101"}
 
             results = verify_emails(session, 1, [msg])
@@ -588,7 +663,7 @@ def test_verify_emails_gmail(mailbox, exists):
     msg = Mock(id=1, imap_uid="msg123")
 
     with patch(
-        "memory.workers.email.get_gmail_service",
+        "memory.workers.verification.get_gmail_service",
         return_value=FakeGmailService(mailbox),
     ):
         results = verify_emails(session, 1, [msg])
@@ -603,7 +678,7 @@ def test_verify_emails_api_error():
 
     msg = Mock(id=1, imap_uid="101", folder="INBOX")
 
-    with patch("memory.workers.email.imap_connection") as mock_imap:
+    with patch("memory.workers.verification.imap_connection") as mock_imap:
         mock_imap.return_value.__enter__ = Mock(
             side_effect=Exception("Connection refused")
         )
@@ -631,7 +706,7 @@ def test_verify_github_items_issue_exists():
 
     item = Mock(id=1, number=42, kind="issue")
 
-    with patch("memory.common.github.GithubClient") as mock_client_cls:
+    with patch("memory.workers.verification.GithubClient") as mock_client_cls:
         mock_client = Mock()
         mock_client.items_exist.return_value = {(42, "issue"): True}
         mock_client_cls.return_value = mock_client
@@ -652,7 +727,7 @@ def test_verify_github_items_issue_deleted():
 
     item = Mock(id=1, number=999, kind="issue")
 
-    with patch("memory.common.github.GithubClient") as mock_client_cls:
+    with patch("memory.workers.verification.GithubClient") as mock_client_cls:
         mock_client = Mock()
         mock_client.items_exist.return_value = {(999, "issue"): False}
         mock_client_cls.return_value = mock_client
@@ -673,7 +748,7 @@ def test_verify_github_items_api_error():
 
     item = Mock(id=1, number=42, kind="issue")
 
-    with patch("memory.common.github.GithubClient") as mock_client_cls:
+    with patch("memory.workers.verification.GithubClient") as mock_client_cls:
         mock_client = Mock()
         mock_client.items_exist.side_effect = Exception("Rate limited")
         mock_client_cls.return_value = mock_client
@@ -695,7 +770,7 @@ def test_verify_github_items_client_setup_error():
 
     item = Mock(id=1, number=42, kind="issue")
 
-    with patch("memory.common.github.GithubClient") as mock_client_cls:
+    with patch("memory.workers.verification.GithubClient") as mock_client_cls:
         mock_client_cls.side_effect = Exception("Invalid credentials")
 
         results = verify_github_items(session, 1, [item])
@@ -717,7 +792,7 @@ def test_verify_github_items_pr_exists():
 
     item = Mock(id=1, number=42, kind="pr")
 
-    with patch("memory.common.github.GithubClient") as mock_client_cls:
+    with patch("memory.workers.verification.GithubClient") as mock_client_cls:
         mock_client = Mock()
         mock_client.items_exist.return_value = {(42, "pr"): True}
         mock_client_cls.return_value = mock_client
@@ -743,7 +818,7 @@ def test_verify_github_items_batch():
         Mock(id=3, number=44, kind="issue"),
     ]
 
-    with patch("memory.common.github.GithubClient") as mock_client_cls:
+    with patch("memory.workers.verification.GithubClient") as mock_client_cls:
         mock_client = Mock()
         mock_client.items_exist.return_value = {
             (42, "issue"): True,
@@ -772,7 +847,7 @@ def test_verify_github_items_comment_skipped():
 
     item = Mock(id=1, number=None, kind="comment")
 
-    with patch("memory.common.github.GithubClient") as mock_client_cls:
+    with patch("memory.workers.verification.GithubClient") as mock_client_cls:
         mock_client = Mock()
         mock_client_cls.return_value = mock_client
 
@@ -788,81 +863,62 @@ def test_verify_github_items_comment_skipped():
 # =============================================================================
 
 
-def test_verify_orphans_task_no_items():
-    from memory.workers.tasks.verification import verify_orphans
-
-    with patch("memory.workers.tasks.verification.make_session") as mock_session:
-        mock_db = Mock()
-        mock_session.return_value.__enter__ = Mock(return_value=mock_db)
-        mock_session.return_value.__exit__ = Mock(return_value=False)
-
-        with patch(
-            "memory.workers.tasks.verification.select_items_for_verification"
-        ) as mock_select:
-            mock_select.return_value = []
-
-            result = verify_orphans()
-
-    assert result["status"] == "no_items"
-    assert result["checked"] == 0
+@pytest.fixture
+def tasks_on(db_session, monkeypatch):
+    monkeypatch.setattr(verification_tasks, "make_session", lambda: nullcontext(db_session))
+    dispatched = []
+    monkeypatch.setattr(
+        verification_tasks.verify_source_batch,
+        "delay",
+        lambda *args: dispatched.append(args) or Mock(id="task"),
+    )
+    return dispatched
 
 
-def test_verify_orphans_task_dispatches_batches():
-    from memory.workers.tasks.verification import verify_orphans, verify_source_batch
-
-    mock_items = [
-        Mock(type="mail_message", email_account_id=1, id=10),
-        Mock(type="mail_message", email_account_id=1, id=11),
-        Mock(type="mail_message", email_account_id=2, id=12),
-    ]
-
-    with patch("memory.workers.tasks.verification.make_session") as mock_session:
-        mock_db = Mock()
-        mock_session.return_value.__enter__ = Mock(return_value=mock_db)
-        mock_session.return_value.__exit__ = Mock(return_value=False)
-
-        with patch(
-            "memory.workers.tasks.verification.select_items_for_verification"
-        ) as mock_select:
-            mock_select.return_value = mock_items
-
-            with patch.object(verify_source_batch, "delay") as mock_delay:
-                mock_delay.return_value = Mock(id="task-123")
-
-                result = verify_orphans()
-
-    assert result["status"] == "dispatched"
-    assert result["total_items"] == 3
-    assert result["groups"] == 2
-    assert len(result["tasks"]) == 2
+def test_verify_orphans_task_with_nothing_stored_dispatches_nothing(tasks_on):
+    assert verification_tasks.verify_orphans() == {"status": "no_items", "checked": 0}
+    assert tasks_on == []
 
 
-def test_verify_source_batch_task():
-    from memory.workers.tasks.verification import verify_source_batch
+@pytest.mark.parametrize(
+    "kwargs, expected",
+    [
+        ({}, {"mail_message": 3, "github_issue": 2}),
+        ({"source_types": ["github_issue"]}, {"github_issue": 2}),
+        ({"batch_size": 1, "source_types": ["mail_message"]}, {"mail_message": 1}),
+    ],
+)
+def test_verify_orphans_task_dispatches_one_batch_per_source(tasks_on, mail_messages, github_items, kwargs, expected):
+    keys = {"mail_message": mail_messages[0].email_account_id, "github_issue": github_items[0].repo_id}
+    ids = {"mail_message": {m.id for m in mail_messages}, "github_issue": {i.id for i in github_items}}
 
-    with patch("memory.workers.tasks.verification.make_session") as mock_session:
-        mock_db = Mock()
-        mock_session.return_value.__enter__ = Mock(return_value=mock_db)
-        mock_session.return_value.__exit__ = Mock(return_value=False)
+    result = verification_tasks.verify_orphans(**kwargs)
 
-        with patch("memory.workers.tasks.verification.verify_items") as mock_verify:
-            mock_verify.return_value = BatchVerificationResult(
-                verified=2, orphaned=1, errors=0, deleted=1
-            )
+    assert {source: len(item_ids) for source, _, item_ids in tasks_on} == expected
+    assert all(key == keys[source] and set(item_ids) <= ids[source] for source, key, item_ids in tasks_on)
+    assert (result["status"], result["total_items"]) == ("dispatched", sum(expected.values()))
 
-            result = verify_source_batch("mail_message", 1, [10, 11, 12])
 
-    assert result["status"] == "completed"
-    assert result["verified"] == 2
-    assert result["orphaned"] == 1
-    assert result["deleted"] == 1
-    mock_db.commit.assert_called_once()
+@pytest.mark.parametrize("failures, remaining", [(0, 1), (settings.MAX_VERIFICATION_FAILURES - 1, 0)])
+def test_verify_source_batch_task_deletes_items_gone_upstream_after_enough_misses(
+    db_session, tasks_on, github_items, failures, remaining
+):
+    gone, kept = github_items
+    gone.verification_failures = failures
+    db_session.commit()
+    client = Mock()
+    client.items_exist.return_value = {(gone.number, "issue"): False, (kept.number, "issue"): True}
+
+    with patch("memory.workers.verification.GithubClient", return_value=client):
+        result = verification_tasks.verify_source_batch("github_issue", gone.repo_id, [gone.id, kept.id])
+
+    assert (result["verified"], result["orphaned"], result["deleted"]) == (1, 1, 1 - remaining)
+    db_session.expire_all()
+    assert db_session.query(GithubIssue).filter(GithubIssue.id == gone.id).count() == remaining
+    assert db_session.get(GithubIssue, kept.id).last_verified_at is not None
 
 
 def test_verify_source_batch_unknown_type():
-    from memory.workers.tasks.verification import verify_source_batch
+    result = verification_tasks.verify_source_batch("unknown_type", 1, [1, 2, 3])
 
-    result = verify_source_batch("unknown_type", 1, [1, 2, 3])
-
-    assert result["status"] == "error"
-    assert "No verifier" in result["error"]
+    assert result == {"status": "error", "error": "No verifier for unknown_type"}

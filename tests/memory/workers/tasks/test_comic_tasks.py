@@ -1,9 +1,10 @@
 import pytest
-from datetime import datetime
+from datetime import datetime, timezone
 from unittest.mock import Mock, patch
 
-from memory.common import settings
-from memory.common.db.models import Comic
+from memory.common import instance_settings, settings
+from memory.common.db.models import Comic, InstanceSetting
+from memory.parsers.comics import ComicInfo
 from memory.workers.tasks import comic
 
 
@@ -105,6 +106,18 @@ def test_find_new_urls_with_existing_comics(mock_parse, mock_feed_data, db_sessi
     }
 
 
+def test_find_new_urls_never_opens_a_body_naming_a_file(tmp_path, db_session):
+    """feedparser opens bytes that name a path, so an attacker-controlled RSS
+    body could make the worker read a local file or /dev/zero."""
+    local_feed = tmp_path / "feed.xml"
+    local_feed.write_text(
+        "<rss version=\"2.0\"><channel><item><link>https://example.com/leaked</link></item></channel></rss>"
+    )
+    response = Mock(content=str(local_feed).encode())
+    with patch("memory.workers.tasks.comic.safe_get", return_value=response):
+        assert comic.find_new_urls("https://example.com", "https://example.com/rss") == set()
+
+
 @patch("memory.workers.tasks.comic.feedparser.parse")
 def test_find_new_urls_parse_error(mock_parse):
     """Test handling of RSS feed parsing errors."""
@@ -196,6 +209,27 @@ def test_fetch_new_comics_multiple_urls(
     assert mock_sync_delay.call_count == 2
 
 
+def parse_page(url: str) -> ComicInfo:
+    if url.endswith("broken"):
+        raise ValueError("page 500")
+    image = "https://example.com/interactive/" if url.endswith("interactive") else "https://example.com/c.png"
+    return {"title": "T", "image_url": image, "url": url}
+
+
+@patch("memory.workers.tasks.comic.sync_comic.delay")
+@patch("memory.workers.tasks.comic.find_new_urls")
+def test_fetch_new_comics_queues_every_storable_comic(mock_find_urls, mock_sync_delay):
+    # A page that fails to parse or has no image must not cost the rest of the batch.
+    urls = [f"https://example.com/{name}" for name in ("a", "broken", "interactive", "b")]
+    mock_find_urls.return_value = set(urls)
+
+    queued = comic.fetch_new_comics("https://example.com", "https://example.com/rss", parse_page)
+
+    dispatched = {call.kwargs["url"] for call in mock_sync_delay.call_args_list}
+    assert (queued, dispatched) == ({urls[0], urls[3]}, {urls[0], urls[3]})
+
+
+@pytest.mark.stores_items("comic")
 def test_sync_comic_success(mock_image_response, db_session, qdrant):
     """Test successful comic synchronization."""
 
@@ -204,7 +238,7 @@ def test_sync_comic_success(mock_image_response, db_session, qdrant):
         image_url="https://example.com/image.png",
         title="Test Comic",
         author="https://example.com",
-        published_date=datetime(2024, 1, 1, 12, 0, 0),
+        published_date=datetime(2024, 1, 1, 12, 0, 0, tzinfo=timezone.utc),
     )
 
     # Verify comic was created in database
@@ -225,7 +259,7 @@ def test_sync_comic_success(mock_image_response, db_session, qdrant):
     vectors, _ = qdrant.scroll(collection_name="comic")
     expected_payload = {
         "author": "https://example.com",
-        "published": "2024-01-01T12:00:00",
+        "published": "2024-01-01T12:00:00+00:00",
         "tags": ["comic", "https://example.com"],
         "title": "Test Comic",
         "url": "https://example.com/comic/1",
@@ -422,14 +456,20 @@ def test_sync_comic_embedding_failure(
     }
 
 
+@pytest.mark.parametrize("enabled, dispatched", [(None, 0), (False, 0), (True, 1)])
 @patch("memory.workers.tasks.comic.sync_xkcd.delay")
 @patch("memory.workers.tasks.comic.sync_smbc.delay")
-def test_sync_all_comics(mock_smbc_delay, mock_xkcd_delay):
-    """Test synchronization of all comics."""
+def test_sync_all_comics_runs_only_once_an_admin_turns_it_on(
+    mock_smbc_delay, mock_xkcd_delay, db_session, enabled, dispatched
+):
+    if enabled is not None:
+        db_session.add(InstanceSetting(key="sync_comics", value=enabled))
+        db_session.commit()
+    instance_settings.invalidate_cache()
+
     comic.sync_all_comics()
 
-    mock_smbc_delay.assert_called_once()
-    mock_xkcd_delay.assert_called_once()
+    assert (mock_smbc_delay.call_count, mock_xkcd_delay.call_count) == (dispatched, dispatched)
 
 
 @patch("memory.workers.tasks.comic.sync_comic.delay")
@@ -532,14 +572,26 @@ def test_sync_comic_refuses_url_without_image_extension(mock_image_response, db_
 
 
 @pytest.mark.parametrize(
-    "image_url, title, expected",
+    "image_url, title, stem, extension",
     [
-        ("https://example.com/a/comic.PNG?v=1", "Hello World", "https___example_com/Hello_World.png"),
-        ("https://example.com/a.b/comic.jpeg#x", "", "https___example_com/untitled.jpeg"),
-        ("https://example.com/comic.webp", "../../up", "https___example_com/up.webp"),
+        ("https://example.com/a/comic.PNG?v=1", "Hello World", "Hello_World_", ".png"),
+        ("https://example.com/a.b/comic.jpeg#x", "", "untitled_", ".jpeg"),
+        ("https://example.com/comic.webp", "../../up", "up_", ".webp"),
     ],
 )
-def test_comic_image_path_stays_in_comic_dir(image_url, title, expected):
+def test_comic_image_path_stays_in_comic_dir(image_url, title, stem, extension):
     path = comic.comic_image_path(image_url, "https://example.com", title)
 
-    assert path == settings.COMIC_STORAGE_DIR.resolve() / expected
+    assert path is not None
+    assert path.parent == settings.COMIC_STORAGE_DIR.resolve() / "https___example_com"
+    assert (path.name.startswith(stem), path.suffix) == (True, extension)
+
+
+@pytest.mark.parametrize("title", ["I'm not sure whether this joke works", "日本語のタイトル"])
+def test_comics_whose_titles_clean_to_the_same_name_get_their_own_files(title):
+    paths = {
+        comic.comic_image_path(url, "https://example.com", title)
+        for url in ("https://example.com/1.png", "https://example.com/2.png", "https://example.com/1.png")
+    }
+
+    assert len(paths) == 2

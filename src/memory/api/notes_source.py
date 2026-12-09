@@ -207,7 +207,7 @@ def get_notes_source(
     return notes_source(db, UserProxy.from_user(user, scopes=scopes))
 
 
-@router.put("/git")
+@router.put("/git", dependencies=[Depends(get_interactive_user)])
 def set_up_git(
     body: GitSetupIn, user: User = require_scope(SCOPE_ADMIN), db: Session = Depends(get_session)
 ) -> Queued:
@@ -270,7 +270,7 @@ def set_up_git(
     return Queued(**notes_source(db, user).model_dump(), job_id=job.id)
 
 
-@router.delete("/git/token")
+@router.delete("/git/token", dependencies=[Depends(get_interactive_user)])
 def clear_git_token(
     user: User = require_scope(SCOPE_ADMIN), db: Session = Depends(get_session)
 ) -> NotesSource:
@@ -281,7 +281,7 @@ def clear_git_token(
     return notes_source(db, user)
 
 
-@router.post("/sync")
+@router.post("/sync", dependencies=[Depends(get_interactive_user)])
 def sync_now(user: User = require_scope(SCOPE_ADMIN), db: Session = Depends(get_session)) -> dict:
     if not read_vault_git(settings.NOTES_STORAGE_DIR).has_repo:
         raise HTTPException(status_code=409, detail="The notes vault isn't a git repository yet")

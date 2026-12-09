@@ -1,4 +1,4 @@
-from collections.abc import Sequence
+from collections.abc import Iterable, Sequence
 from datetime import datetime
 import logging
 from typing import Optional, cast, TypedDict, NotRequired, TYPE_CHECKING
@@ -48,12 +48,16 @@ class SearchResult(BaseModel):
         previews: Optional[bool] = False,
         summary: str | None = None,
     ) -> "SearchResult":
+        limit = settings.MAX_PREVIEW_LENGTH if previews else settings.MAX_NON_PREVIEW_LENGTH
         try:
             metadata = source.display_contents or {}
             metadata.pop("content", None)
         except Exception:
             # Polymorphic subclass attributes may fail to load with deferred loading
             metadata = {"modality": source.modality}
+        # Bodies also sit under other keys (a task's description, a meeting's
+        # summary and notes), and the limit holds for them too.
+        metadata = {k: elide_content(v, limit) if isinstance(v, str) else v for k, v in metadata.items()}
         chunk_size = settings.DEFAULT_CHUNK_TOKENS * 4
 
         # Use max chunk score - we want to find documents with at least one
@@ -61,7 +65,6 @@ class SearchResult(BaseModel):
         # This is better for "half-remembered" searches where users recall one specific detail.
         search_score = max((chunk_score(chunk) for chunk in chunks), default=0)
         content = cast(str, source.readable_content)
-        limit = settings.MAX_PREVIEW_LENGTH if previews else settings.MAX_NON_PREVIEW_LENGTH
         # The summary says more about a long item than its first `limit` characters.
         if summary and content and len(content) > limit:
             content = summary
@@ -109,7 +112,6 @@ class MCPSearchFilters(TypedDict):
     authors: NotRequired[list[str]]
 
     # String match filters (exact match)
-    folder_path: NotRequired[str]
     folder: NotRequired[str]
     # Mail ingested by the email account with this address (resolved to the
     # account's email_account_id, so it groups every alias the account handled).
@@ -127,6 +129,8 @@ class MCPSearchFilters(TypedDict):
 
     # Mail subject, case-insensitive substring
     subject: NotRequired[str]
+    # Google Drive folder path, case-insensitive substring
+    folder_path: NotRequired[str]
 
     # Person filter - only return items associated with this person
     # Items without a 'people' field in metadata are included (not filtered out)
@@ -188,3 +192,12 @@ class SearchConfig(BaseModel):
             object.__setattr__(self, "timeout", 1)
         elif self.timeout > 300:
             object.__setattr__(self, "timeout", 300)
+
+
+def max_merge(score_maps: Iterable[dict[str, float]]) -> dict[str, float]:
+    """One score per chunk id: the best any of the maps gave it."""
+    merged: dict[str, float] = {}
+    for scores in score_maps:
+        for chunk_id, score in scores.items():
+            merged[chunk_id] = max(score, merged.get(chunk_id, score))
+    return merged

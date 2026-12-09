@@ -362,16 +362,19 @@ class APIKey(Base):
             "name": self.name,
             "key_type": self.key_type,
             "scopes": self.scopes,
-            "created_at": self.created_at.isoformat() if self.created_at else None,
-            "expires_at": self.expires_at.isoformat() if self.expires_at else None,
-            "last_used_at": (
-                self.last_used_at.isoformat() if self.last_used_at else None
-            ),
+            "created_at": utc_iso(self.created_at),
+            "expires_at": utc_iso(self.expires_at),
+            "last_used_at": utc_iso(self.last_used_at),
             "revoked": self.revoked,
             "key_preview": self.key_preview,
             "agent_max_run_cost_usd": money(self.agent_max_run_cost_usd),
             "agent_max_daily_cost_usd": money(self.agent_max_daily_cost_usd),
         }
+
+
+def utc_iso(value: datetime | None) -> str | None:
+    """A naive UTC column value as ISO with its offset, which a browser would otherwise read as local time."""
+    return value.replace(tzinfo=timezone.utc).isoformat() if value else None
 
 
 class UserSession(Base):
@@ -492,7 +495,10 @@ class OAuthToken:
 class OAuthState(Base, OAuthToken):
     __tablename__ = "oauth_states"
 
-    state: Mapped[str] = mapped_column(String, nullable=False, unique=True, index=True)
+    # Server-generated key of the pending authorization; the client's own state
+    # is only echoed back, as clients may reuse or share theirs.
+    state: Mapped[str] = mapped_column(String, nullable=False, index=True)
+    client_state: Mapped[str | None] = mapped_column(String, nullable=True)
     code: Mapped[str | None] = mapped_column(String, nullable=True)
     redirect_uri: Mapped[str] = mapped_column(String, nullable=False)
     redirect_uri_provided_explicitly: Mapped[bool] = mapped_column(
@@ -532,7 +538,7 @@ class OAuthRefreshToken(Base, OAuthToken):
 
     # Optional: link to the access token session that was created with this refresh token
     access_token_session_id: Mapped[str | None] = mapped_column(
-        String, ForeignKey("user_sessions.id", ondelete="SET NULL"), nullable=True
+        String, ForeignKey("user_sessions.id", ondelete="SET NULL"), nullable=True, index=True
     )
 
     # Relationships

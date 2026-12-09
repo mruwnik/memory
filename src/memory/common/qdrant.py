@@ -222,7 +222,7 @@ def upsert_vectors(
 
     client.upsert(
         collection_name=collection_name,
-        points=points,  # type: ignore
+        points=points,  # pyright: ignore[reportArgumentType]
     )
 
     logger.debug(f"Upserted {len(ids)} vectors into {collection_name}")
@@ -269,7 +269,7 @@ def delete_points(
         client.delete(
             collection_name=collection_name,
             points_selector=qdrant_models.PointIdsList(
-                points=ids,  # type: ignore
+                points=ids,  # pyright: ignore[reportArgumentType]
             ),
         )
 
@@ -283,7 +283,7 @@ def get_collection_sizes(client: qdrant_client.QdrantClient) -> dict[str, int]:
     """Get the size of each collection."""
     collections = [i.name for i in client.get_collections().collections]
     return {
-        collection_name: client.count(collection_name).count  # type: ignore
+        collection_name: client.count(collection_name).count
         for collection_name in collections
     }
 
@@ -329,13 +329,22 @@ def set_payload(
         point_id: Vector ID (as string)
         payload: New payload to set
     """
+    set_payloads(client, collection_name, [point_id], payload)
+
+
+def set_payloads(
+    client: qdrant_client.QdrantClient,
+    collection_name: str,
+    point_ids: list[str],
+    payload: dict[str, Any],
+) -> None:
+    """Set the same payload keys on many points in one request, vectors untouched."""
     client.set_payload(
         collection_name=collection_name,
         payload=payload,
-        points=[point_id],
+        points=qdrant_models.PointIdsList(points=cast(list[qdrant_models.ExtendedPointId], point_ids)),
     )
-
-    logger.debug(f"Set payload for point {point_id} in {collection_name}")
+    logger.debug("Set payload for %d points in %s", len(point_ids), collection_name)
 
 
 def get_payloads(

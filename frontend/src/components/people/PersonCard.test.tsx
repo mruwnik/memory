@@ -11,7 +11,6 @@ const makePerson = (overrides: Partial<Person> = {}): Person => ({
   display_name: 'Alice Chen',
   aliases: [],
   contact_info: {},
-  tags: [],
   created_at: null,
   ...overrides,
 })
@@ -69,16 +68,6 @@ describe('PersonCard basic rendering', () => {
     expect(screen.getByText('A')).toBeInTheDocument()
   })
 
-  it('renders tags when present', () => {
-    render(<PersonCard {...baseProps} person={makePerson({ tags: ['work', 'vip'] })} />)
-    expect(screen.getByText('work')).toBeInTheDocument()
-    expect(screen.getByText('vip')).toBeInTheDocument()
-  })
-
-  it('does not render a tag list when tags are absent', () => {
-    render(<PersonCard {...baseProps} person={makePerson({ tags: [] })} />)
-    expect(screen.queryByText('work')).not.toBeInTheDocument()
-  })
 })
 
 describe('PersonCard actions', () => {

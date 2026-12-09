@@ -11,13 +11,14 @@ import logging
 import re
 from typing import TYPE_CHECKING, Any, TypeAlias
 
-from sqlalchemy import Text, or_
+from sqlalchemy import ColumnElement, Text, or_
 from sqlalchemy import cast as sql_cast
 from sqlalchemy import func as sql_func
-from sqlalchemy.dialects.postgresql import JSONB
+from sqlalchemy.dialects.postgresql import ARRAY, JSONB
 from sqlalchemy.orm import Query, Session, scoped_session
 
 from memory.common.db.models import Person, User
+from memory.common.db.upsert import add_or_find
 from memory.common.db.models.sources import GithubUser
 
 if TYPE_CHECKING:
@@ -87,27 +88,35 @@ def find_person_by_name(session: DBSession, name: str | None) -> Person | None:
         return None
 
     name_lower = name.lower().strip()
-
-    candidates = {
-        p.id: p for p in session.query(Person).filter(sql_func.lower(Person.display_name) == name_lower).all()
-    }
-    for person in session.query(Person).filter(Person.aliases.isnot(None)).all():
-        if any(alias.lower() == name_lower for alias in (person.aliases or [])):
-            candidates[person.id] = person
+    matches = list(name_matches(name_lower))
     if "@" in name_lower:
-        stored_lower = sql_cast(sql_func.lower(sql_cast(Person.contact_info["email"], Text)), JSONB)
-        for person in session.query(Person).filter(stored_lower.contains(json_string(name_lower))).all():
-            candidates[person.id] = person
+        matches.append(email_matches(name_lower))
     # Names and aliases are not unique identities. Never arbitrarily choose
     # a recipient when multiple people match, including across match types.
-    return next(iter(candidates.values())) if len(candidates) == 1 else None
+    candidates = session.query(Person).filter(or_(*matches)).limit(2).all()
+    return candidates[0] if len(candidates) == 1 else None
+
+
+def name_matches(name_lower: str) -> tuple[ColumnElement[bool], ColumnElement[bool]]:
+    """Display-name and alias matches for a lowercased name, in the forms
+    the people_lower_* indexes cover."""
+    return (
+        sql_func.lower(Person.display_name) == name_lower,
+        sql_func.people_lower_aliases(Person.aliases, type_=ARRAY(Text)).contains([name_lower]),
+    )
+
+
+def email_matches(email_lower: str) -> ColumnElement[bool]:
+    # Lowercasing the JSON text keeps it valid JSON, and @> matches a scalar
+    # string or any element of a list, so either shape of contact_info.email works.
+    # Spelled with ->, as people_lower_email_idx is, so the index matches the query.
+    email = Person.contact_info.op("->")("email")
+    stored_lower = sql_cast(sql_func.lower(sql_cast(email, Text)), JSONB)
+    return stored_lower.contains(json_string(email_lower))
 
 
 def people_with_email(session: DBSession, email: str) -> Query[Person]:
-    # Lowercasing the JSON text keeps it valid JSON, and @> matches a scalar
-    # string or any element of a list, so either shape of contact_info.email works.
-    stored_lower = sql_cast(sql_func.lower(sql_cast(Person.contact_info["email"], Text)), JSONB)
-    return session.query(Person).filter(stored_lower.contains(json_string(email.lower().strip())))
+    return session.query(Person).filter(email_matches(email.lower().strip()))
 
 
 def find_person_by_email(session: DBSession, email: str | None) -> Person | None:
@@ -261,12 +270,16 @@ def link_github_user_to_person(
     others = [h for h in contact_values((person.contact_info or {}).get("github")) if h != login]
     person.contact_info = {**(person.contact_info or {}), "github": [login, *others] if others else login}
     session.flush()
-    logger.info(f"Linked GitHub user {login} to person '{person.identifier}'")
+    logger.info(f"Linked GitHub user {login} to person {person.id}")
     return github_user
 
 
-def new_person_for_user(session: DBSession, user: User) -> Person:
-    """A new, bare Person linked to ``user``, named after them. Flushed, not committed."""
+def new_person_for_user(session: DBSession, user: User, email: str | None = None) -> Person:
+    """A new, bare Person linked to ``user``, named after them. Flushed, not committed.
+
+    ``email`` goes into its contact info, so ingest links that address's mail
+    and calendar items to it: pass only an address an admin set.
+    """
     name = user.name or user.email.split("@")[0]
     identifier = make_identifier(name)
     if session.query(Person).filter(Person.identifier == identifier).first():
@@ -275,7 +288,7 @@ def new_person_for_user(session: DBSession, user: User) -> Person:
         identifier=identifier,
         display_name=name,
         aliases=[name],
-        contact_info={"email": user.email},
+        contact_info={"email": email} if email else {},
         creator_id=user.id,
         user_id=user.id,
     )
@@ -301,7 +314,7 @@ def link_person_to_user(session: DBSession, user: User) -> Person | None:
     """
     matches = people_with_email(session, user.email).filter(Person.creator_trusted).limit(2).all()
     if len(matches) != 1:
-        person = new_person_for_user(session, user)
+        person = new_person_for_user(session, user, email=user.email)
         session.commit()
         return person
     person = matches[0]
@@ -356,10 +369,12 @@ def find_or_create_person(
         contact_info={"email": email} if email else {},
         creator_id=creator_id,
     )
-    session.add(person)
-    session.flush()
-    logger.info(f"Created person '{identifier}' for name '{name}'")
-    return person, True
+    person, created = add_or_find(
+        session, person, lambda: session.query(Person).filter(Person.identifier == identifier).first()
+    )
+    if created:
+        logger.info(f"Created person {person.id}")
+    return person, created
 
 
 def find_person(session: DBSession, identifier: str | None) -> Person | None:

@@ -5,7 +5,9 @@ Database connection utilities.
 import json
 from contextlib import contextmanager
 from typing import Any, Generator, TypeAlias
-from sqlalchemy import Engine, create_engine, event
+from psycopg2.errors import LockNotAvailable
+from sqlalchemy import Engine, create_engine, event, text
+from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import sessionmaker, scoped_session, Session
 
 from memory.common import settings
@@ -19,6 +21,8 @@ DBSession: TypeAlias = Session | scoped_session[Session]
 # pin a pooled connection. Combined with pool_pre_ping below, the pool then
 # transparently replaces the dead connection on next checkout.
 IDLE_IN_TRANSACTION_TIMEOUT_MS = 60_000
+# How long a request a person waits on, such as a cancel, waits for a row lock.
+INTERACTIVE_LOCK_TIMEOUT = "3s"
 
 
 def strip_nul(value: Any) -> Any:
@@ -64,6 +68,8 @@ def get_engine():
             settings.DB_URL,
             pool_pre_ping=True,  # Verify connections before use
             pool_recycle=3600,   # Recycle connections after 1 hour
+            # Error text reaches logs, task results and run errors; bound values are user data.
+            hide_parameters=True,
             connect_args=connect_args,
             # JSON is serialised before before_cursor_execute sees it, and jsonb
             # rejects the \u0000 escapes that NULs become.
@@ -118,3 +124,47 @@ def make_session() -> Generator[Session, None, None]:
         raise
     finally:
         session.close()
+
+
+@contextmanager
+def released(session: DBSession) -> Generator[None, None, None]:
+    """Commit, then refuse any use of `session` until the block ends.
+
+    For slow network I/O: a transaction left idle across it outlives
+    IDLE_IN_TRANSACTION_TIMEOUT_MS and Postgres kills the connection. A stray
+    query, lazy load or expired-attribute read inside the block would quietly
+    open one; here it raises InvalidRequestError instead, so tests catch it.
+    What is loaded stays readable, whatever the session's expire_on_commit.
+    """
+    target = session() if isinstance(session, scoped_session) else session
+    expire, target.expire_on_commit = target.expire_on_commit, False
+    try:
+        target.commit()
+    finally:
+        target.expire_on_commit = expire
+    target.autobegin = False
+    try:
+        yield
+    finally:
+        target.autobegin = True
+
+
+def limit_statement_time(db: DBSession, seconds: float) -> None:
+    """Postgres cancels this transaction's statements after ``seconds``. A thread
+    whose caller stopped waiting can't be cancelled, so its query must stop itself."""
+    db.execute(text(f"SET LOCAL statement_timeout = {max(1, round(seconds * 1000))}"))
+
+
+@contextmanager
+def busy_after_lock_timeout(db: DBSession, what: str) -> Generator[None, None, None]:
+    """Row locks taken inside wait at most INTERACTIVE_LOCK_TIMEOUT for the rest of the
+    transaction, then fail as a ValueError saying `what` is busy. Pending writes are
+    flushed before leaving, so a lock their statements wait on is reported the same way."""
+    db.execute(text(f"SET LOCAL lock_timeout = '{INTERACTIVE_LOCK_TIMEOUT}'"))
+    try:
+        yield
+        db.flush()
+    except OperationalError as e:
+        if not isinstance(e.orig, LockNotAvailable):
+            raise
+        raise ValueError(f"{what} is busy; try again in a moment") from e

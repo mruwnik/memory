@@ -1,24 +1,89 @@
 """MCP subserver: add arbitrary content (file/page/image) by URL or upload."""
 
+import asyncio
 import base64
 import binascii
+import contextlib
 import logging
+from collections import defaultdict
 
+import httpx
 from fastmcp import FastMCP
 
 from memory.api import ingest_tokens
 from memory.api.MCP.access import get_mcp_current_user, require_project_membership
 from memory.api.MCP.visibility import require_scopes, visible_when
 from memory.api.ingest import land_and_dispatch
+from memory.api.large_bodies import LARGE_BODIES
+from memory.api.request_body import Staged
 from memory.common import ingest_routing, settings
 from memory.common.db.connection import make_session
-from memory.common.downloads import stream_download_to_bytes
+from memory.common.downloads import DEFAULT_MAX_REDIRECTS, download_seconds
+from memory.common.safe_http import (
+    ResponseTooLarge,
+    public_http_client,
+    public_only_backend,
+    stream_following_redirects,
+)
 from memory.common.scopes import SCOPE_INGEST
-from memory.common.ssrf import validate_public_url
+from memory.common.ssrf import UnsafeURLError
 
 logger = logging.getLogger(__name__)
 
 ingest_mcp = FastMCP("memory-ingest")
+
+# Each URL ingest holds up to max_ingest_bytes in memory until it has landed,
+# so it takes one of the slots uploads use; the rest wait their turn. One per user at a
+# time, so one caller's slow servers can't take every slot. Waits are short:
+# slow servers can hold a slot for minutes, and queued callers would only
+# pile up as open requests their clients have given up on.
+URL_INGESTS = LARGE_BODIES
+USER_URL_INGESTS: defaultdict[int | None, asyncio.Lock] = defaultdict(asyncio.Lock)
+URL_SLOT_WAIT_SECONDS = 20.0
+
+
+@contextlib.asynccontextmanager
+async def url_ingest_slot(user_id: int | None):
+    async with contextlib.AsyncExitStack() as held:
+        try:
+            async with asyncio.timeout(URL_SLOT_WAIT_SECONDS):
+                await held.enter_async_context(USER_URL_INGESTS[user_id])
+                await held.enter_async_context(URL_INGESTS)
+        except TimeoutError:
+            raise ValueError(
+                "URL ingest is busy; retry shortly, or download the file and call "
+                "add_content without url or data for an upload URL."
+            ) from None
+        yield
+
+
+async def fetch_url(url: str, max_bytes: int) -> tuple[str, bytes]:
+    """``(content_type, body)`` of a public URL. Async with one deadline over
+    the whole fetch, so a slow server holds neither the API's event loop nor
+    the call past it."""
+    try:
+        async with asyncio.timeout(download_seconds(max_bytes)):
+            async with public_http_client(
+                backend=public_only_backend(), max_response_bytes=max_bytes
+            ) as client:
+                async with stream_following_redirects(client, url, DEFAULT_MAX_REDIRECTS) as response:
+                    response.raise_for_status()
+                    body = await response.aread()
+                    return response.headers.get("content-type", ""), body
+    except ResponseTooLarge:
+        raise ValueError("URL content exceeds the maximum ingest size.")
+    # InvalidURL and UnicodeError (IDNA): malformed caller URLs or Location headers.
+    except (TimeoutError, httpx.HTTPError, httpx.InvalidURL, UnicodeError, UnsafeURLError):
+        raise ValueError(f"Could not fetch url: {url}")
+
+
+def land(content: bytes, intent: ingest_tokens.IngestTokenPayload) -> dict:
+    """Blocks on hashing, the disk write, the DB and the Celery dispatch."""
+    # Already in memory and capped by the caller; land_and_dispatch checks its bucket's cap.
+    with make_session() as db, Staged(len(content)) as staged:
+        staged.write(content)
+        staged.close()
+        return land_and_dispatch(db, staged=staged, intent=intent).model_dump()
 
 
 def upload_url_response(intent: ingest_tokens.IngestTokenPayload) -> dict:
@@ -99,25 +164,16 @@ async def add_content(
     )
 
     if url:
-        validate_public_url(url)
-        fetched_type, raw = stream_download_to_bytes(
-            url, max_bytes=ingest_routing.max_ingest_bytes(), return_content_type=True
-        )
-        if raw is None:
-            # (content_type, None) means the request succeeded but the body was
-            # rejected for size; (None, None) means the fetch itself failed.
-            if fetched_type is not None:
-                raise ValueError("URL content exceeds the maximum ingest size.")
-            raise ValueError(f"Could not fetch url: {url}")
-        norm_fetched = ingest_routing.normalize_mime(fetched_type or "")
-        norm_declared = ingest_routing.normalize_mime(type)
-        if norm_fetched and norm_fetched != norm_declared:
-            raise ValueError(
-                f"URL content-type {norm_fetched!r} does not match declared type "
-                f"{norm_declared!r}"
-            )
-        with make_session() as db:
-            return land_and_dispatch(db, content=raw, intent=intent).model_dump()
+        async with url_ingest_slot(user_id):
+            fetched_type, raw = await fetch_url(url, ingest_routing.max_ingest_bytes())
+            norm_fetched = ingest_routing.normalize_mime(fetched_type)
+            norm_declared = ingest_routing.normalize_mime(type)
+            if norm_fetched and norm_fetched != norm_declared:
+                raise ValueError(
+                    f"URL content-type {norm_fetched!r} does not match declared type "
+                    f"{norm_declared!r}"
+                )
+            return await asyncio.to_thread(land, raw, intent)
 
     if data:
         try:
@@ -126,7 +182,6 @@ async def add_content(
             raise ValueError("`data` is not valid base64.")
         if len(raw) > settings.INGEST_INLINE_MAX_BYTES:
             return upload_url_response(intent)
-        with make_session() as db:
-            return land_and_dispatch(db, content=raw, intent=intent).model_dump()
+        return await asyncio.to_thread(land, raw, intent)
 
     return upload_url_response(intent)

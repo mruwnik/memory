@@ -2,14 +2,17 @@
 """Tests for job tracking utilities."""
 
 from datetime import datetime, timezone
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
 from celery import states
+from celery.app.task import Context
 from celery.exceptions import Ignore, Retry
 
 from memory.common.db.models import HumanUser, PendingJob, JobStatus, JobType
-from memory.common.db.models.events import CAUSING_EVENT
+from memory.common import celery_app as celery_module
+from memory.common.db.models.events import CAUSING_EVENT, CAUSING_RUN
 from memory.common import jobs as job_utils
 
 
@@ -699,6 +702,23 @@ def tracked_job(outcome: str = "done") -> dict:
     return {"outcome": outcome}
 
 
+@pytest.mark.parametrize("run", ["run-1", None])
+def test_a_task_sent_inside_a_run_runs_as_caused_by_it(run):
+    headers: dict = {"id": "t", "task": "x"}
+    token = CAUSING_RUN.set(run)
+    try:
+        celery_module.carry_causing_run(headers=headers)
+    finally:
+        CAUSING_RUN.reset(token)
+    task = SimpleNamespace(request=Context(headers))
+
+    celery_module.take_causing_run(task=task)
+    during = CAUSING_RUN.get()
+    celery_module.drop_causing_run(task=task)
+
+    assert (during, CAUSING_RUN.get()) == (run, None)
+
+
 @job_utils.tracked_task
 def cause_seen() -> int | None:
     return CAUSING_EVENT.get()
@@ -813,6 +833,54 @@ def test_tracked_task_runs_under_its_cause_but_keeps_it_out_of_params(db_session
     assert (result.result, CAUSING_EVENT.get()) == ({"caused_by": 42, "nested": 42}, None)
     job = db_session.query(PendingJob).filter(PendingJob.job_type == "causing_job").one()
     assert job.params == {"_task_name": "test.causing_job", "note": "x"}
+
+
+@job_utils.celery_app.task(name="test.echo_job")
+@job_utils.tracked_task
+def echo_job(*args, **kwargs) -> dict:
+    return {}
+
+
+RERUN = {"retry": job_utils.retry_failed_job, "reingest": job_utils.reingest_job}
+
+
+def failed_echo_job(db_session, args: tuple, kwargs: dict) -> PendingJob:
+    echo_job.apply(args=args, kwargs=kwargs, task_id="echo-task")
+    job = db_session.query(PendingJob).filter(PendingJob.job_type == "echo_job").one()
+    job.status = JobStatus.FAILED.value
+    db_session.commit()
+    return job
+
+
+@pytest.mark.parametrize("operation", ["retry", "reingest"])
+def test_an_automatic_job_is_resent_with_its_exact_arguments(db_session, operation):
+    kwargs = {"note": "x", "tags": ["a"], "meta": {"k": 1}, "n": None}
+    job = failed_echo_job(db_session, (), kwargs)
+
+    with patch.object(job_utils.celery_app, "send_task") as send_task:
+        RERUN[operation](db_session, job)
+
+    assert send_task.call_args.kwargs["kwargs"] == {**kwargs, "job_id": job.id}
+
+
+@pytest.mark.parametrize("operation", ["retry", "reingest"])
+@pytest.mark.parametrize(
+    "args, kwargs",
+    [
+        ((), {"note": "x" * 300}),
+        ((), {"tags": ["a" * 300]}),
+        ((), {"when": datetime(2026, 1, 1, tzinfo=timezone.utc)}),
+        ((5,), {}),
+    ],
+)
+def test_an_automatic_job_recorded_in_part_is_not_resent(db_session, operation, args, kwargs):
+    job = failed_echo_job(db_session, args, kwargs)
+
+    with patch.object(job_utils.celery_app, "send_task") as send_task:
+        with pytest.raises(ValueError, match="only partly recorded"):
+            RERUN[operation](db_session, job)
+
+    send_task.assert_not_called()
 
 
 def test_tracked_task_called_inside_another_gets_a_row_per_call(db_session):

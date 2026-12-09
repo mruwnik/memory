@@ -13,8 +13,7 @@ from memory.common.db.connection import get_session
 from memory.common.db.models import User
 from memory.common.db.models.sources import ArticleFeed
 from memory.common.ssrf import UnsafeURLError, validate_public_url
-from memory.parsers.feeds import get_feed_parser
-from memory.api.auth import require_rest_access
+from memory.api.auth import apply_set_fields, require_rest_access
 from memory.api.field_errors import field_error
 from memory.api.sync_status import SyncStatusResponse, sync_status_fields
 
@@ -42,7 +41,7 @@ def reject_unsafe_url(url: str, loc: tuple[str, ...] | None = None) -> None:
     """Map ``UnsafeURLError`` to HTTP 400 for the public API.
 
     Centralised so the message stays consistent across endpoints —
-    creating, syncing, and discovery all share the same SSRF gate.
+    creating and syncing share the same SSRF gate.
     ``loc`` names the request field the URL came from, if it came from one.
     """
     try:
@@ -88,12 +87,6 @@ class ArticleFeedResponse(SyncStatusResponse):
     created_at: str
     updated_at: str
     llm_key: LLMKeyView
-
-
-class FeedDiscoveryResponse(BaseModel):
-    url: str
-    title: str | None
-    description: str | None
 
 
 def feed_to_response(feed: ArticleFeed, db: Session, user: User) -> ArticleFeedResponse:
@@ -172,18 +165,7 @@ def update_feed(
     """Update an article feed (owner or admin only)."""
     feed = get_owned_feed(db, user, feed_id)
 
-    if updates.title is not None:
-        feed.title = updates.title
-    if updates.description is not None:
-        feed.description = updates.description
-    if updates.tags is not None:
-        feed.tags = updates.tags
-    if updates.check_interval is not None:
-        feed.check_interval = updates.check_interval
-    if updates.ingest_delay is not None:
-        feed.ingest_delay = updates.ingest_delay
-    if updates.active is not None:
-        feed.active = updates.active
+    apply_set_fields(feed, updates, ("title", "description", "tags", "check_interval", "ingest_delay", "active"))
     apply_llm_key(db, user, feed, updates.llm_key)
 
     db.commit()
@@ -227,23 +209,3 @@ def trigger_sync(
     )
 
     return {"task_id": task.id, "status": "scheduled"}
-
-
-@router.post("/discover")
-def discover_feed(
-    url: HttpUrl,
-    user: User = Depends(require_rest_access),
-) -> FeedDiscoveryResponse:
-    """Auto-discover feed metadata from a URL."""
-    url_str = str(url)
-    reject_unsafe_url(url_str, ("query", "url"))
-    parser = get_feed_parser(url_str)
-
-    if not parser:
-        raise HTTPException(status_code=400, detail="Could not parse feed from URL")
-
-    return FeedDiscoveryResponse(
-        url=url_str,
-        title=parser.title,  # type: ignore[reportGeneralTypeIssues]
-        description=parser.description,  # type: ignore[reportGeneralTypeIssues]
-    )

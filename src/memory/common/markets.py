@@ -13,11 +13,56 @@ import statistics
 import threading
 from datetime import datetime, timedelta, timezone
 from typing import Literal, NotRequired, TypedDict
+from urllib.parse import quote
 
 import aiohttp
 from cachetools import TTLCache
 
 logger = logging.getLogger(__name__)
+
+# The providers are fixed public hosts; these bound what a slow or oversized
+# answer costs the api process.
+MARKET_TIMEOUT = aiohttp.ClientTimeout(total=20)
+MAX_MARKET_RESPONSE_BYTES = 16 * 1024 * 1024
+
+
+class ResponseTooLarge(aiohttp.ClientError):
+    pass
+
+
+class CappedResponse(aiohttp.ClientResponse):
+    """A response whose body (and so .json()) is read up to MAX_MARKET_RESPONSE_BYTES."""
+
+    async def read(self) -> bytes:
+        if self._body is None:
+            chunks: list[bytes] = []
+            size = 0
+            try:
+                if (self.content_length or 0) > MAX_MARKET_RESPONSE_BYTES:
+                    raise ResponseTooLarge(f"{self.url.host} answered over {MAX_MARKET_RESPONSE_BYTES} bytes")
+                async for chunk in self.content.iter_any():
+                    size += len(chunk)
+                    if size > MAX_MARKET_RESPONSE_BYTES:
+                        raise ResponseTooLarge(f"{self.url.host} answered over {MAX_MARKET_RESPONSE_BYTES} bytes")
+                    chunks.append(chunk)
+            except BaseException:
+                self.close()
+                raise
+            # aiohttp's own read returns a body already set, after waiting for the connection's release.
+            self._body = b"".join(chunks)
+        return await super().read()
+
+
+def market_session() -> aiohttp.ClientSession:
+    return aiohttp.ClientSession(timeout=MARKET_TIMEOUT, response_class=CappedResponse)
+
+
+def path_segment(value: str) -> str:
+    """A caller's id as one URL path segment: `/`, `?` and `#` can't steer the request."""
+    # Quoting leaves dot segments alone, and URL normalisation collapses them into the parent path.
+    if value in ("", ".", ".."):
+        raise ValueError(f"Not a market id: {value!r}")
+    return quote(value, safe="")
 
 
 def question_similarity(q1: str, q2: str) -> float:
@@ -240,7 +285,7 @@ def parse_outcome_prices(outcome_prices: str | list) -> list:
 async def get_manifold_details(session: aiohttp.ClientSession, market_id: str):
     """Get detailed market info from Manifold."""
     async with session.get(
-        f"https://api.manifold.markets/v0/market/{market_id}"
+        f"https://api.manifold.markets/v0/market/{path_segment(market_id)}"
     ) as resp:
         resp.raise_for_status()
         return await resp.json()
@@ -282,7 +327,7 @@ async def search_manifold_markets(
     term: str, min_volume: int = 1000, binary: bool = False
 ) -> list[dict]:
     """Search Manifold Markets for prediction markets matching the term."""
-    async with aiohttp.ClientSession() as session:
+    async with market_session() as session:
         async with session.get(
             "https://api.manifold.markets/v0/search-markets",
             params={
@@ -307,10 +352,10 @@ async def search_manifold_markets(
 
 async def get_manifold_history(market_id: str, days: int = 7) -> list[dict]:
     """Get price history for a Manifold market by aggregating bets."""
-    async with aiohttp.ClientSession() as session:
+    async with market_session() as session:
         # Verify market exists
         async with session.get(
-            f"https://api.manifold.markets/v0/market/{market_id}"
+            f"https://api.manifold.markets/v0/market/{path_segment(market_id)}"
         ) as resp:
             if resp.status != 200:
                 return []
@@ -367,7 +412,7 @@ async def get_manifold_resolved(
     term: str | None, since: datetime | None
 ) -> list[dict]:
     """Get resolved markets from Manifold."""
-    async with aiohttp.ClientSession() as session:
+    async with market_session() as session:
         params: dict = {"limit": 100, "filter": "resolved"}
         if term:
             params["term"] = term
@@ -425,7 +470,7 @@ async def search_polymarket_markets(
 
     Uses the Gamma API public search endpoint.
     """
-    async with aiohttp.ClientSession() as session:
+    async with market_session() as session:
         params: dict = {
             "q": term,
             "limit_per_type": 50,
@@ -511,7 +556,7 @@ async def get_polymarket_history(market_id: str, days: int = 7) -> list[dict]:
         List of price points with timestamp, probability, and volume.
         Returns empty list if history is unavailable (common for Polymarket).
     """
-    async with aiohttp.ClientSession() as session:
+    async with market_session() as session:
         # Try to get history from Polymarket's CLOB timeseries endpoint
         # Note: This endpoint may require different parameters
         async with session.get(
@@ -541,15 +586,6 @@ async def get_polymarket_history(market_id: str, days: int = 7) -> list[dict]:
         })
 
     return history
-
-
-async def get_polymarket_resolved(
-    term: str | None, since: datetime | None
-) -> list[dict]:
-    """Get resolved markets from Polymarket."""
-    # Polymarket doesn't have an easy resolved markets API
-    # Would need to query specific markets by ID
-    return []
 
 
 # --- Kalshi API ---
@@ -634,7 +670,7 @@ async def search_kalshi_events(
 
             try:
                 async with session.get(
-                    f"https://api.elections.kalshi.com/trade-api/v2/events/{event_ticker}"
+                    f"https://api.elections.kalshi.com/trade-api/v2/events/{path_segment(event_ticker)}"
                 ) as resp:
                     if resp.status != 200:
                         continue
@@ -668,7 +704,7 @@ async def search_kalshi_markets(
     Note: The `binary` parameter is accepted for API consistency but ignored since
     all Kalshi markets are binary (yes/no) by design.
     """
-    async with aiohttp.ClientSession() as session:
+    async with market_session() as session:
         results = await search_kalshi_events(session, term, min_volume)
         logger.debug("Kalshi search for '%s': found %d markets", term, len(results))
         return results
@@ -686,10 +722,10 @@ async def get_kalshi_history(
     }
     resolution, limit = period_map.get(period, ("hour", 168))
 
-    async with aiohttp.ClientSession() as session:
+    async with market_session() as session:
         # Verify market exists
         async with session.get(
-            f"https://api.elections.kalshi.com/trade-api/v2/markets/{ticker}"
+            f"https://api.elections.kalshi.com/trade-api/v2/markets/{path_segment(ticker)}"
         ) as resp:
             if resp.status != 200:
                 return []
@@ -697,7 +733,7 @@ async def get_kalshi_history(
 
         # Get candlesticks
         async with session.get(
-            f"https://api.elections.kalshi.com/trade-api/v2/markets/{ticker}/candlesticks",
+            f"https://api.elections.kalshi.com/trade-api/v2/markets/{path_segment(ticker)}/candlesticks",
             params={
                 "period_interval": resolution,
                 "limit": limit,
@@ -727,7 +763,7 @@ async def get_kalshi_history(
 
 async def get_kalshi_resolved(term: str | None, since: datetime | None) -> list[dict]:
     """Get resolved markets from Kalshi."""
-    async with aiohttp.ClientSession() as session:
+    async with market_session() as session:
         all_markets: list[dict] = []
         cursor = None
 
@@ -854,10 +890,10 @@ async def search_markets(
 
 async def fetch_market_info(market_id: str, source: MarketSource) -> dict | None:
     """Fetch current market info and price."""
-    async with aiohttp.ClientSession() as session:
+    async with market_session() as session:
         if source == "manifold":
             async with session.get(
-                f"https://api.manifold.markets/v0/market/{market_id}"
+                f"https://api.manifold.markets/v0/market/{path_segment(market_id)}"
             ) as resp:
                 if resp.status != 200:
                     return None
@@ -869,7 +905,7 @@ async def fetch_market_info(market_id: str, source: MarketSource) -> dict | None
                 }
         elif source == "kalshi":
             async with session.get(
-                f"https://api.elections.kalshi.com/trade-api/v2/markets/{market_id}"
+                f"https://api.elections.kalshi.com/trade-api/v2/markets/{path_segment(market_id)}"
             ) as resp:
                 if resp.status != 200:
                     return None
@@ -878,13 +914,13 @@ async def fetch_market_info(market_id: str, source: MarketSource) -> dict | None
                 price = market.get("last_price", 0)
                 return {
                     "question": market.get("title"),
-                    "url": f"https://kalshi.com/markets/{market_id}",
+                    "url": f"https://kalshi.com/markets/{path_segment(market_id)}",
                     "probability": price / 100 if price else None,
                 }
         else:  # polymarket
             # For Polymarket, try to get from Gamma API
             async with session.get(
-                f"https://gamma-api.polymarket.com/markets/{market_id}"
+                f"https://gamma-api.polymarket.com/markets/{path_segment(market_id)}"
             ) as resp:
                 if resp.status != 200:
                     return None
@@ -900,6 +936,10 @@ async def fetch_market_info(market_id: str, source: MarketSource) -> dict | None
 # --- Compare and analyze ---
 
 
+# Word overlap above which two markets count as asking the same question.
+SIMILARITY_THRESHOLD = 0.4
+
+
 async def compare_forecasts_data(
     term: str, min_volume: int = 1000
 ) -> dict:
@@ -910,7 +950,8 @@ async def compare_forecasts_data(
         min_volume: Minimum volume threshold for markets to include.
 
     Returns:
-        Dict with markets, consensus, disagreement, and arbitrage_opportunities.
+        Dict with markets, consensus (over the markets asking the highest-volume
+        market's question), disagreement, and arbitrage_opportunities.
     """
     # Check cache first
     key = cache_key("compare", term, str(min_volume))
@@ -921,44 +962,31 @@ async def compare_forecasts_data(
         markets = await search_markets(term, min_volume, binary=True)
         set_cached_search(key, markets)
 
-    if not markets:
+    priced = [m for m in markets if m.get("probability") is not None]
+    if not priced:
         return {
             "term": term,
-            "markets": [],
+            "markets": markets,
             "consensus": None,
+            "consensus_question": None,
+            "consensus_markets": 0,
             "disagreement": None,
             "arbitrage_opportunities": [],
         }
 
-    # Extract probabilities and volumes for consensus calculation
-    probs_with_volume = [
-        (m.get("probability"), m.get("volume", 0))
-        for m in markets
-        if m.get("probability") is not None
-    ]
-
-    consensus = None
-    disagreement = None
-
-    if probs_with_volume:
-        probs: list[float] = [p for p, _ in probs_with_volume if p is not None]
-        volumes = [v for _, v in probs_with_volume]
-        total_volume = sum(volumes)
-
-        if total_volume > 0:
-            # Volume-weighted average
-            consensus = round(
-                sum(p * v for p, v in probs_with_volume if p is not None) / total_volume,
-                3,
-            )
-
-        if len(probs) > 1:
-            # Standard deviation
-            disagreement = round(statistics.stdev(probs), 3)
+    # A term matches many unrelated questions; averaging them is no forecast.
+    leading = max(priced, key=lambda m: m.get("volume", 0) or 0)
+    question = leading.get("question", "")
+    same = [m for m in priced if question_similarity(question, m.get("question", "")) >= SIMILARITY_THRESHOLD]
+    total_volume = sum(m.get("volume", 0) or 0 for m in same)
+    consensus = (
+        round(sum(m["probability"] * (m.get("volume", 0) or 0) for m in same) / total_volume, 3)
+        if total_volume > 0
+        else None
+    )
+    disagreement = round(statistics.stdev(m["probability"] for m in same), 3) if len(same) > 1 else None
 
     # Find arbitrage opportunities (>5% price difference between platforms)
-    # Only flag arbitrage if questions are semantically similar (>40% word overlap)
-    SIMILARITY_THRESHOLD = 0.4
     arbitrage_opportunities = []
     by_source: dict[str, list[dict]] = {}
     for m in markets:
@@ -1020,6 +1048,8 @@ async def compare_forecasts_data(
         "term": term,
         "markets": markets,
         "consensus": consensus,
+        "consensus_question": question,
+        "consensus_markets": len(same),
         "disagreement": disagreement,
         "arbitrage_opportunities": arbitrage_opportunities[:10],  # Top 10
     }

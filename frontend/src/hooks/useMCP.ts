@@ -183,7 +183,8 @@ export const useMCP = () => {
     }
 
     if (resp.result.isError) {
-      const text: string = content[0]?.text ?? `${method} failed`
+      // FastMCP leads a raised error with which tool raised it, which the caller already knows.
+      const text: string = (content[0]?.text ?? `${method} failed`).replace(/^Error calling tool '[^']*':\s*/, '')
       // The visibility middleware denies with "Access denied: <tool name>", which means nothing to a user.
       if (/^Access denied: [a-z_]+$/.test(text)) {
         throw new MCPError("You don't have permission for this. Ask an admin to grant you access.", undefined, true)
@@ -215,7 +216,7 @@ export const useMCP = () => {
       filename,
       content,
       create_only: createOnly,
-      subject: subject || filename.split('/').pop()?.replace('.md', '') || 'Note',
+      ...(subject ? { subject } : {}),
     })
   }, [mcpCall])
 

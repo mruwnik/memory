@@ -63,11 +63,29 @@ describe('AgentRuns', () => {
     expect(await screen.findByRole('link', { name: 'Ad-hoc run' })).toBeInTheDocument()
   })
 
-  it('refreshes the list on demand', async () => {
+  it('refreshes the list on demand, showing it is busy meanwhile', async () => {
     const { user } = renderWithRouter(<AgentRuns />)
     await screen.findByRole('link', { name: 'Ad-hoc run' })
+    listRuns.mockReturnValueOnce(new Promise(() => {}))
     await user.click(screen.getByRole('button', { name: 'Refresh' }))
     expect(listRuns).toHaveBeenCalledTimes(2)
+    expect(screen.getByRole('button', { name: 'Refresh' })).toBeDisabled()
+    expect(screen.getByRole('list')).toHaveAttribute('aria-busy', 'true')
+  })
+
+  it('keeps the status filter in the URL, so returning from a run restores it', async () => {
+    const { user } = renderWithRouter(<AgentRuns />, { initialEntries: ['/agents/runs?status=failed'] })
+    expect(await screen.findByRole('button', { name: 'Failed' })).toHaveAttribute('aria-pressed', 'true')
+    expect(listRuns).toHaveBeenCalledWith({ status: 'failed', limit: 100 })
+
+    await user.click(screen.getByRole('button', { name: 'All' }))
+    await waitFor(() => expect(listRuns).toHaveBeenLastCalledWith({ status: undefined, limit: 100 }))
+  })
+
+  it('says when a run belongs to an agent that was deleted', async () => {
+    listRuns.mockReset().mockResolvedValue([run({ id: 'r9', definition_id: 9 })])
+    renderWithRouter(<AgentRuns />)
+    expect(await screen.findByRole('link', { name: 'Deleted agent (#9)' })).toBeInTheDocument()
   })
 
   it('pages older runs with the before cursor until a short page', async () => {

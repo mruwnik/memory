@@ -3,10 +3,12 @@ import subprocess
 import sys
 
 import pytest
+from sqlalchemy import select
 
 from memory.agents.mcp_client import memory_tools
 from memory.common import instance_settings
-from memory.common.db.models import APIKey, InstanceSetting
+from memory.common.db.models import APIKey, InstanceSetting, Task
+from memory.common.db.models.events import Event
 
 
 async def listed(token: str, scopes: list[str]) -> set[str]:
@@ -114,3 +116,16 @@ def test_importing_does_not_load_the_mcp_server():
     )
 
     assert out.stdout.strip() == "False"
+
+
+@pytest.mark.asyncio
+async def test_what_a_tool_writes_inside_a_run_names_the_run(db_session, admin_session):
+    task = Task(task_title="Pay rent", status="pending", sha256=b"t" * 32, modality="task", size=0, creator_id=admin_session.user_id)
+    db_session.add(task)
+    db_session.commit()
+
+    async with memory_tools(admin_session.token, ["*"], run_id="run-1") as tools:
+        _, is_error = await tools.call("organizer_update_task", {"task_id": task.id, "status": "done"})
+
+    assert not is_error
+    assert db_session.scalars(select(Event.caused_by_run).where(Event.item_id == task.id)).all() == ["run-1"]

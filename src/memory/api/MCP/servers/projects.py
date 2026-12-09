@@ -1,54 +1,49 @@
 """MCP subserver for project management.
 
-Note on error response patterns:
-Each MCP tool returns a specific response schema. When returning errors,
-we include the expected fields with null/empty values to avoid breaking
-clients that expect certain keys.
-
-The orchestration layer in `memory.common.project` raises typed
-`ProjectError` subclasses. The MCP tools here translate those exceptions
-back into the legacy `{"error": str(e), "project": None}` dict shape.
+Refusals raise: ProjectError from `memory.common.project`, and ValueError,
+LookupError or PermissionError here, which reach the client as tool errors.
 """
 
+import asyncio
 import logging
-from datetime import datetime
-from collections.abc import Callable
+from datetime import datetime, timezone
+from collections import Counter
 from typing import Any, Literal, cast
 
 from fastmcp import FastMCP
-from sqlalchemy import func
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session as DBSession, selectinload
 
+from memory.agents.mcp_client import refuse_in_run
 from memory.api.MCP.access import get_mcp_current_user
+from memory.api.search.filters import escape_like
 from memory.api.MCP.visibility import READ_ONLY, require_scopes, visible_when
 from memory.common.access_control import (
-    UserLike,
     filter_projects_query,
-    get_user_team_ids,
-    has_admin_scope,
     user_can_administer_project,
 )
 from memory.common.scopes import SCOPE_PROJECTS, SCOPE_PROJECTS_WRITE
-from memory.common.db.connection import make_session
+from memory.common.db.connection import make_session, released
 from memory.common.db.models import Project, Team
+from memory.common.db.models.sources import GithubAccount
+from memory.common.db.models.base import Base
 from memory.common.db.models.journal import JournalEntry, build_journal_access_filter
 from memory.common.project import (
     ProjectCreationResult,
-    ProjectError,
-    ProjectState,
-    create_milestone_project as _create_milestone_project,
-    create_repo_project as _create_repo_project,
-    create_standalone_project as _create_standalone_project,
+    create_milestone_project,
+    create_repo_project,
+    create_standalone_project,
     find_existing_project_by_repo,
     get_github_client,
     handle_attach,
-    handle_clear_milestone as _handle_clear_milestone,
-    handle_clear_repo as _handle_clear_repo,
+    handle_clear_milestone,
+    handle_clear_repo,
     handle_promote_to_milestone,
     mark_repo_inactive,
-    refresh_from_github,
     sync_milestone_due_date,
 )
+from memory.common.project.client import account_client, github_account
+from memory.common.project.sync import apply_github_state, fetch_github_state
 from memory.common.project.errors import (
     RepoArchivedError,
     RepoMissingError,
@@ -74,9 +69,18 @@ projects_mcp = FastMCP("memory-projects")
 _UNSET = "__UNSET__"
 
 
-def _project_error_response(exc: ProjectError) -> dict:
-    """Translate a ProjectError to the legacy MCP error-dict shape."""
-    return {"error": str(exc), "project": None}
+def children_count(session: DBSession, project_id: int) -> int:
+    return session.query(func.count(Project.id)).filter(Project.parent_id == project_id).scalar() or 0
+
+
+def project_response(session: DBSession, project: Project, include_teams: bool = False) -> dict:
+    return {
+        "success": True,
+        "created": False,
+        "project": project_to_dict(
+            project, include_teams=include_teams, children_count=children_count(session, project.id)
+        ),
+    }
 
 
 def _creation_result_to_dict(
@@ -129,19 +133,21 @@ async def list_all(
     Args:
         state: Filter by state ('open' or 'closed')
         parent_id: Filter by parent (use 0 for root-level only)
-        search: Filter by title (case-insensitive substring match)
-        include_teams: If true, include team list for each project
-        as_tree: If true, return projects as a nested tree structure
+        search: Filter by title (case-insensitive substring match; % and _ are literal)
+        include_teams: If true, include team list for each project (not in a tree)
+        as_tree: If true, return projects as a nested tree structure. limit, offset,
+            count and total then count root nodes; a project whose parent is
+            filtered out (by search or state) is a root.
         limit: Maximum number of projects to return (default: 100)
         offset: Number of projects to skip (default: 0)
 
     Returns:
-        List of projects with count and pagination info.
+        List of projects with count (this page) and total (all matching).
     """
     with make_session() as session:
         user = get_mcp_current_user(session)
         if not user:
-            return {"error": "Not authenticated", "projects": [], "count": 0}
+            raise PermissionError("Not authenticated")
 
         query = session.query(Project)
 
@@ -162,7 +168,7 @@ async def list_all(
             query = query.filter(Project.state == state)
 
         if search:
-            query = query.filter(Project.title.ilike(f"%{search}%"))
+            query = query.filter(Project.title.ilike(f"%{escape_like(search)}%", escape="\\"))
 
         if parent_id is not None:
             if parent_id == 0:
@@ -174,19 +180,18 @@ async def list_all(
         # Get total count before pagination
         total_count = query.count()
 
-        query = query.order_by(Project.title)
+        # Titles repeat (every milestone is a project), and callers page by offset
+        query = query.order_by(Project.title, Project.id)
 
         # For tree view, we need all projects (no pagination at query level)
         # Pagination will be applied to root nodes
         if as_tree:
-            all_projects = query.all()
-            tree = build_tree(all_projects)
-            # Apply pagination to root nodes
+            tree = build_tree(query.all())
             paginated_tree = tree[offset : offset + limit]
             return {
                 "tree": paginated_tree,
-                "count": len(all_projects),
-                "total": total_count,
+                "count": len(paginated_tree),
+                "total": len(tree),
                 "limit": limit,
                 "offset": offset,
             }
@@ -246,7 +251,7 @@ async def fetch(
     with make_session() as session:
         user = get_mcp_current_user(session)
         if not user:
-            return {"error": "Not authenticated", "project": None}
+            raise PermissionError("Not authenticated")
 
         # Build query with optional eager loading
         query = session.query(Project).filter(Project.id == project_id)
@@ -262,18 +267,11 @@ async def fetch(
         project = query.first()
 
         if not project:
-            return {"error": f"Project not found: {project_id}", "project": None}
-
-        # Count children
-        children_count = (
-            session.query(func.count(Project.id))
-            .filter(Project.parent_id == project_id)
-            .scalar()
-        ) or 0
+            raise LookupError(f"Project not found: {project_id}")
 
         result: dict[str, Any] = {
             "project": project_to_dict(
-                project, include_teams, include_owner, children_count
+                project, include_teams, include_owner, children_count(session, project_id)
             )
         }
 
@@ -290,214 +288,6 @@ async def fetch(
             result["journal_entries"] = [e.as_payload() for e in entries]
 
         return result
-
-
-# ----- MCP wrappers around the orchestration creators -----
-#
-# Each `create_*_project` MCP wrapper does the same five things:
-#   1. validate `team_ids`            -> Team[]
-#   2. validate `parent_id`           -> error dict or pass
-#   3. validate `owner_id`            -> error dict or pass
-#   4. parse `due_on` (ISO8601)       -> datetime | None
-#   5. call the orchestration-layer creator
-#   6. translate `ProjectError` -> legacy `{"error": ..., "project": None}`
-#   7. translate the result via `_creation_result_to_dict(kind=...)`
-#
-# The wrappers differ only in:
-#   - which orchestration-layer creator they call,
-#   - which extra kwargs that creator takes (repo_path, milestone_title, etc.),
-#   - the `kind` label on the response dict.
-#
-# `_run_create` factors out steps 1-4, 6-7. Each public wrapper supplies a
-# `create_call` closure for step 5 that captures its own extra args.
-
-
-def _validate_create_inputs(
-    session: DBSession,
-    user: UserLike,
-    team_ids: list[int] | None,
-    parent_id: int | None,
-    owner_id: int | None,
-    due_on: str | None,
-) -> tuple[list[Team] | None, datetime | None, dict | None]:
-    """Run the four MCP-shaped validations every create path shares.
-
-    Returns `(teams, due_on_dt, error_dict)`. If `error_dict` is non-None,
-    the caller should short-circuit and return it; `teams` and `due_on_dt`
-    are undefined in that case.
-    """
-    teams, error = validate_teams_for_project(session, user, team_ids)
-    if error:
-        return None, None, error
-
-    error = validate_parent_project(session, user, parent_id)
-    if error:
-        return None, None, error
-
-    _, error = validate_owner(session, owner_id)
-    if error:
-        return None, None, error
-
-    due_on_dt, error = parse_due_on(due_on)
-    if error:
-        return None, None, error
-
-    return teams, due_on_dt, None
-
-
-async def _run_create(
-    *,
-    session: DBSession,
-    user: UserLike,
-    kind: Literal["standalone", "repo", "milestone"],
-    team_ids: list[int] | None,
-    parent_id: int | None,
-    owner_id: int | None,
-    due_on: str | None,
-    create_call: Callable[[list[Team], datetime | None], ProjectCreationResult],
-) -> dict:
-    """Shared dispatcher for the three MCP creation wrappers.
-
-    Validates the common inputs, calls `create_call(teams, due_on_dt)`,
-    translates `ProjectError` → error dict, and packages the
-    `ProjectCreationResult` with the right `kind` flag.
-    """
-    teams, due_on_dt, error = _validate_create_inputs(
-        session, user, team_ids, parent_id, owner_id, due_on
-    )
-    if error:
-        return error
-
-    try:
-        result = create_call(teams or [], due_on_dt)
-    except ProjectError as e:
-        return _project_error_response(e)
-
-    return _creation_result_to_dict(result, kind=kind)
-
-
-async def create_standalone_project(
-    session: DBSession,
-    user: UserLike,
-    title: str,
-    team_ids: list[int] | None,
-    description: str | None,
-    state: ProjectState,
-    parent_id: int | None,
-    owner_id: int | None = None,
-    due_on: str | None = None,
-    doc_url: str | None = None,
-) -> dict:
-    """MCP wrapper around `memory.common.project.create_standalone_project`.
-
-    Performs MCP-shaped validation (teams, parent, owner, due_on) up-front
-    and translates any orchestration-layer ProjectError to the legacy
-    error-dict shape.
-    """
-    return await _run_create(
-        session=session,
-        user=user,
-        kind="standalone",
-        team_ids=team_ids,
-        parent_id=parent_id,
-        owner_id=owner_id,
-        due_on=due_on,
-        create_call=lambda teams, due_on_dt: _create_standalone_project(
-            session,
-            teams,
-            title,
-            description,
-            state,
-            parent_id,
-            owner_id,
-            due_on_dt,
-            doc_url,
-        ),
-    )
-
-
-async def create_repo_project(
-    session: DBSession,
-    user: UserLike,
-    repo_path: str,
-    team_ids: list[int] | None,
-    description: str | None,
-    state: ProjectState,
-    parent_id: int | None,
-    title_override: str | None,
-    owner_id: int | None = None,
-    due_on: str | None = None,
-    doc_url: str | None = None,
-    create_repo: bool = False,
-    private: bool = True,
-) -> dict:
-    """MCP wrapper around `memory.common.project.create_repo_project`."""
-    return await _run_create(
-        session=session,
-        user=user,
-        kind="repo",
-        team_ids=team_ids,
-        parent_id=parent_id,
-        owner_id=owner_id,
-        due_on=due_on,
-        create_call=lambda teams, due_on_dt: _create_repo_project(
-            session,
-            user,
-            teams,
-            repo_path,
-            description,
-            state,
-            parent_id,
-            title_override,
-            owner_id,
-            due_on_dt,
-            doc_url,
-            create_repo=create_repo,
-            private=private,
-        ),
-    )
-
-
-async def create_milestone_project(
-    session: DBSession,
-    user: UserLike,
-    repo_path: str,
-    milestone_title: str,
-    team_ids: list[int] | None,
-    description: str | None,
-    parent_id: int | None,
-    title_override: str | None,
-    owner_id: int | None = None,
-    due_on: str | None = None,
-    doc_url: str | None = None,
-    create_repo: bool = False,
-    private: bool = True,
-) -> dict:
-    """MCP wrapper around `memory.common.project.create_milestone_project`."""
-    return await _run_create(
-        session=session,
-        user=user,
-        kind="milestone",
-        team_ids=team_ids,
-        parent_id=parent_id,
-        owner_id=owner_id,
-        due_on=due_on,
-        create_call=lambda teams, due_on_dt: _create_milestone_project(
-            session,
-            user,
-            teams,
-            repo_path,
-            milestone_title,
-            description,
-            parent_id,
-            title_override,
-            owner_id,
-            due_on_dt,
-            doc_url,
-            create_repo=create_repo,
-            private=private,
-        ),
-    )
 
 
 @projects_mcp.tool()
@@ -535,11 +325,15 @@ async def upsert(
 
     1. **Client project** (standalone): Provide title and team_ids only
     2. **Repo project**: Provide repo (and optionally title). Creates tracking entry.
-    3. **Milestone project**: Provide repo and milestone. Creates milestone if needed.
-    4. **Update existing**: Provide project_id
+    3. **Milestone project**: Provide repo and milestone; add create_milestone=True
+       to create a milestone that doesn't exist yet.
+    4. **Update existing**: Provide project_id. Giving repo without project_id
+       also updates the project already tracking that repo (team_ids then
+       replaces its teams) instead of creating one.
 
     Args:
-        title: Project title. Required for standalone projects.
+        title: Project title. Required for standalone projects; refused like description
+               on GitHub-backed ones.
                For repo projects, defaults to repo name. For milestone projects,
                defaults to milestone title.
         team_ids: List of team IDs to assign. Required for new projects.
@@ -547,18 +341,22 @@ async def upsert(
         project_id: ID of existing project to update (omit for create). Changing an
                     existing project, including through repo/milestone, needs lead or
                     admin role on one of its teams.
-        description: Optional project description
-        state: Project state ('open' or 'closed')
+        description: Optional project description; "" clears it. Refused for a GitHub-backed project
+                     (or with repo/milestone in the same call): GitHub owns it.
+        state: Project state ('open' or 'closed'). Refused like description.
         parent_id: Optional parent project ID for hierarchy
         clear_parent: If true, removes the parent (sets to NULL)
-        owner_id: Person ID to assign as project owner. Set to null to clear.
-        due_on: Project due date in ISO 8601 format (e.g., "2024-12-31T23:59:59Z")
+        owner_id: Person ID to assign as project owner. An explicit null clears it, so
+                  omit it rather than sending null to leave it unchanged.
+        due_on: Project due date in ISO 8601 format (e.g., "2024-12-31T23:59:59Z").
+                On a milestone-backed project the new date is written to the GitHub
+                milestone first.
         clear_due_on: If true, removes the due date (sets to NULL)
         doc_url: URL to the project's documentation (e.g., Google Doc, Notion page, wiki).
-                 Set to null to clear.
+                 An explicit null clears it, like owner_id.
         repo: GitHub repo path (e.g., "owner/name").
         milestone: GitHub milestone title. Used with repo to create a milestone-level
-                   project. Created on GitHub if it doesn't exist.
+                   project. Must exist on GitHub unless create_milestone is True.
         create_repo: If True and repo doesn't exist on GitHub, creates it (default: False)
         private: Whether to create repo as private if creating (default: True)
         clear_repo: If True, detach this project from its GitHub repo. Project
@@ -571,23 +369,71 @@ async def upsert(
                if linked GithubItems exist. Items will keep their project_id
                but the project will no longer be GitHub-backed.
         create_milestone: If True and milestone doesn't exist on GitHub, create it.
-                          Default False.
+                          Default False: a missing milestone is an error, and
+                          nothing is written to GitHub.
 
     Returns:
         Created/updated project data, or error if validation fails
     """
+    refuse_in_run()
+    # Edits of GitHub-backed projects call GitHub synchronously; keep them off the event loop.
+    return await asyncio.to_thread(
+        save_project,
+        title=title,
+        team_ids=team_ids,
+        project_id=project_id,
+        description=description,
+        state=state,
+        parent_id=parent_id,
+        clear_parent=clear_parent,
+        owner_id=owner_id,
+        due_on=due_on,
+        clear_due_on=clear_due_on,
+        doc_url=doc_url,
+        repo=repo,
+        milestone=milestone,
+        clear_repo=clear_repo,
+        clear_milestone=clear_milestone,
+        force=force,
+        create_repo=create_repo,
+        create_milestone=create_milestone,
+        private=private,
+    )
+
+
+def save_project(
+    *,
+    title: str | None,
+    team_ids: list[int] | None,
+    project_id: int | None,
+    description: str | None,
+    state: Literal["open", "closed"] | None,
+    parent_id: int | None,
+    clear_parent: bool,
+    owner_id: int | str | None,
+    due_on: str | None,
+    clear_due_on: bool,
+    doc_url: str | None,
+    repo: str | None,
+    milestone: str | None,
+    clear_repo: bool,
+    clear_milestone: bool,
+    force: bool,
+    create_repo: bool,
+    create_milestone: bool,
+    private: bool,
+) -> dict:
     with make_session() as session:
         user = get_mcp_current_user(session)
         if not user:
-            return {"error": "Not authenticated", "project": None}
+            raise PermissionError("Not authenticated")
 
         # If milestone provided without repo, require explicit project_id
         if project_id is None and milestone is not None and repo is None:
-            return {
-                "error": "project_id is required when specifying milestone without repo "
-                "(milestones can have the same name across different repos)",
-                "project": None,
-            }
+            raise ValueError(
+                "project_id is required when specifying milestone without repo "
+                "(milestones can have the same name across different repos)"
+            )
 
         # If no project_id but repo provided, try to find existing project
         if project_id is None and repo is not None:
@@ -608,22 +454,20 @@ async def upsert(
             resolved_owner_id = None  # Explicitly clear
         elif owner_id is not _UNSET:
             try:
-                resolved_owner_id = int(owner_id)  # type: ignore[arg-type]
-            except (ValueError, TypeError):
-                return {"error": f"owner_id must be an integer, got: {owner_id!r}", "project": None}
+                resolved_owner_id = int(owner_id)
+            except (ValueError, TypeError) as e:
+                raise ValueError(f"owner_id must be an integer, got: {owner_id!r}") from e
 
         # Resolve doc_url: _UNSET = skip, None = clear, str = set
-        resolved_doc_url: str | None = _UNSET  # type: ignore[assignment]
+        resolved_doc_url: str | None = _UNSET
         if doc_url is not _UNSET:
             if doc_url is not None:
-                error = validate_doc_url(doc_url)
-                if error:
-                    return {"error": error, "project": None}
+                validate_doc_url(doc_url)
             resolved_doc_url = doc_url
 
         # UPDATE path
         if project_id is not None:
-            return await update_project(
+            return update_project(
                 session,
                 user,
                 project_id,
@@ -651,92 +495,36 @@ async def upsert(
         create_owner_id = None if resolved_owner_id == 0 else resolved_owner_id
         create_doc_url = None if resolved_doc_url is _UNSET else resolved_doc_url
 
-        # Repo-level or milestone-level project path
-        if repo is not None:
-            if milestone is not None:
-                # Milestone-level project
-                return await create_milestone_project(
-                    session,
-                    user,
-                    repo,
-                    milestone,
-                    team_ids,
-                    description,
-                    parent_id,
-                    title,
-                    owner_id=create_owner_id,
-                    due_on=due_on,
-                    doc_url=create_doc_url,
-                    create_repo=create_repo,
-                    private=private,
-                )
-            else:
-                # Repo-level project (no milestone)
-                return await create_repo_project(
-                    session,
-                    user,
-                    repo,
-                    team_ids,
-                    description,
-                    state or "open",
-                    parent_id,
-                    title,
-                    owner_id=create_owner_id,
-                    due_on=due_on,
-                    doc_url=create_doc_url,
-                    create_repo=create_repo,
-                    private=private,
-                )
-
-        # Standalone project path - title is required
-        if not title:
-            return {
-                "error": "title is required for standalone projects (or provide repo)",
-                "project": None,
-            }
-        return await create_standalone_project(
-            session,
-            user,
-            title,
-            team_ids,
-            description,
-            state or "open",
-            parent_id,
-            owner_id=create_owner_id,
-            due_on=due_on,
-            doc_url=create_doc_url,
-        )
+        if repo is None and not title:
+            raise ValueError("title is required for standalone projects (or provide repo)")
+        teams = validate_teams_for_project(session, user, team_ids)
+        validate_parent_project(session, user, parent_id)
+        validate_owner(session, create_owner_id)
+        due_on_dt = parse_due_on(due_on)
+        if repo is None:
+            kind = "standalone"
+            result = create_standalone_project(
+                session, teams, cast(str, title), description, state or "open",
+                parent_id, create_owner_id, due_on_dt, create_doc_url,
+            )
+        elif milestone is None:
+            kind = "repo"
+            result = create_repo_project(
+                session, user, teams, repo, description, state or "open", parent_id,
+                title, create_owner_id, due_on_dt, create_doc_url,
+                create_repo=create_repo, private=private,
+            )
+        else:
+            kind = "milestone"
+            result = create_milestone_project(
+                session, user, teams, repo, milestone, description, parent_id,
+                title, create_owner_id, due_on_dt, create_doc_url,
+                create_repo=create_repo, private=private, create_milestone=create_milestone,
+            )
+        return _creation_result_to_dict(result, kind=kind)
 
 
-def handle_clear_repo(session: Any, project: Project, force: bool) -> dict | None:
-    """MCP-shaped wrapper for `memory.common.project.handle_clear_repo`.
-
-    Returns an error dict to short-circuit `update_project`, or None to
-    indicate the detach was applied (caller should commit).
-    """
-    try:
-        _handle_clear_repo(session, project, force)
-    except ProjectError as e:
-        return _project_error_response(e)
-    return None
-
-
-def handle_clear_milestone(
-    session: Any, project: Project, force: bool
-) -> dict | None:
-    """MCP-shaped wrapper for `memory.common.project.handle_clear_milestone`.
-
-    Returns an error dict to short-circuit `update_project`, or None to
-    indicate the demotion was applied (caller should commit).
-    """
-    try:
-        _handle_clear_milestone(session, project, force)
-    except ProjectError as e:
-        return _project_error_response(e)
-    return None
-
-
-async def update_project(
+def update_project(
     session: Any,
     user: Any,
     project_id: int,
@@ -749,7 +537,7 @@ async def update_project(
     owner_id: int | None = 0,
     due_on: str | None = None,
     clear_due_on: bool = False,
-    doc_url: str | None = _UNSET,  # type: ignore[assignment]
+    doc_url: str | None = _UNSET,
     *,
     repo: str | None = None,
     milestone: str | None = None,
@@ -774,45 +562,19 @@ async def update_project(
     project = query.first()
 
     if not project:
-        return {"error": f"Project not found: {project_id}", "project": None}
+        raise LookupError(f"Project not found: {project_id}")
     if not user_can_administer_project(session, user, project.id):
-        return {
-            "error": (
-                "Forbidden: changing a project requires lead or admin role on one "
-                "of its teams."
-            ),
-            "project": None,
-        }
+        raise PermissionError(
+            "Forbidden: changing a project requires lead or admin role on one "
+            "of its teams."
+        )
 
-    # Conflict checks for new args
-    if clear_repo and repo is not None:
-        return {
-            "error": "Cannot combine clear_repo=True with repo=...",
-            "project": None,
-        }
-    if clear_milestone and milestone is not None:
-        return {
-            "error": "Cannot combine clear_milestone=True with milestone=...",
-            "project": None,
-        }
-    # Cross-clear conflicts: `clear_X=True` + a `Y=...` change (other axis) is
-    # ambiguous and would silently drop the `Y` arg via the early-return below.
-    # Reject explicitly so callers get a clear error.
-    if clear_repo and milestone is not None:
-        return {
-            "error": "Cannot combine clear_repo=True with milestone=...",
-            "project": None,
-        }
-    if clear_milestone and repo is not None:
-        return {
-            "error": "Cannot combine clear_milestone=True with repo=...",
-            "project": None,
-        }
-
-    # `clear_repo`/`clear_milestone` early-return commits and skips the rest of
-    # the function. Reject the combination with other mutating args up front so
-    # field edits aren't silently dropped.
+    # clear_* commits and returns early, so anything else in the call would be dropped.
     if clear_repo or clear_milestone:
+        verb = "clear_repo" if clear_repo else "clear_milestone"
+        for target, value in (("repo", repo), ("milestone", milestone)):
+            if value is not None:
+                raise ValueError(f"Cannot combine {verb}=True with {target}=...")
         if (
             title is not None
             or description is not None
@@ -824,71 +586,19 @@ async def update_project(
             or due_on is not None
             or clear_due_on
             or doc_url is not _UNSET
-            or repo is not None
-            or milestone is not None
         ):
-            verb = "clear_repo" if clear_repo else "clear_milestone"
-            return {
-                "error": (
-                    f"Cannot combine {verb}=True with other field changes. "
-                    f"Run {verb} as a standalone call, then update other fields."
-                ),
-                "project": None,
-            }
+            raise ValueError(
+                f"Cannot combine {verb}=True with other field changes. "
+                f"Run {verb} as a standalone call, then update other fields."
+            )
+        # Runs before sync-on-mutate, which would fail on the GitHub link being dropped.
+        detach = handle_clear_repo if clear_repo else handle_clear_milestone
+        detach(session, project, force)
+        session.commit()
+        session.refresh(project)
+        return project_response(session, project)
 
     is_standalone = project.repo_id is None
-
-    # Detach branch — runs before sync-on-mutate (sync would fail anyway)
-    if clear_repo:
-        error = handle_clear_repo(session, project, force)
-        if error:
-            return error
-        session.commit()
-        session.refresh(project)
-        children_count = (
-            session.query(func.count(Project.id))
-            .filter(Project.parent_id == project_id)
-            .scalar()
-        ) or 0
-        return {
-            "success": True,
-            "created": False,
-            "project": project_to_dict(project, children_count=children_count),
-        }
-
-    # Demote branch — same shape as detach, runs before sync-on-mutate
-    if clear_milestone:
-        error = handle_clear_milestone(session, project, force)
-        if error:
-            return error
-        session.commit()
-        session.refresh(project)
-        children_count = (
-            session.query(func.count(Project.id))
-            .filter(Project.parent_id == project_id)
-            .scalar()
-        ) or 0
-        return {
-            "success": True,
-            "created": False,
-            "project": project_to_dict(project, children_count=children_count),
-        }
-
-    # ------------------------------------------------------------------
-    # PRE-MUTATION VALIDATION
-    # ------------------------------------------------------------------
-    # All cheap validations run BEFORE attach/promote/refresh. Validation
-    # failures after a mutation would otherwise commit partial state via
-    # `make_session`'s clean-exit commit (db/connection.py) — even though
-    # we return an error dict.
-    #
-    # Validations placed here (order roughly cheapest-first):
-    #   - title/description/state forbidden when GitHub-backed (current OR pending attach)
-    #   - parent_id existence + circular reference
-    #   - owner_id existence
-    #   - due_on parseability
-    #   - team_ids non-empty + existence + membership
-    # ------------------------------------------------------------------
 
     # `repo`/`milestone` args mean a github-backing change is being applied
     # in this call. Title/description/state edits are only valid for fully
@@ -896,106 +606,51 @@ async def update_project(
     pending_github_attach = repo is not None or milestone is not None
     if not is_standalone or pending_github_attach:
         if title is not None or description is not None or state is not None:
-            return {
-                "error": "Cannot modify title/description/state of GitHub-backed projects. "
-                "These are synced from GitHub.",
-                "project": None,
-            }
+            raise ValueError(
+                "Cannot modify title/description/state of GitHub-backed projects. "
+                "These are synced from GitHub."
+            )
 
     # Validate parent if changing
     if parent_id is not None:
         if parent_id == project_id:
-            return {"error": "Project cannot be its own parent", "project": None}
+            raise ValueError("Project cannot be its own parent")
 
-        error = validate_parent_project(session, user, parent_id)
-        if error:
-            return error
+        validate_parent_project(session, user, parent_id)
         parent = cast(Project, session.get(Project, parent_id))
 
-        # Check for circular reference. The previous loop only exited when
-        # the parent chain hit ``project_id`` (the would-be cycle through
-        # the row being updated) or reached the root. If the existing data
-        # already contained a cycle not involving ``project_id`` (e.g.
-        # A→B→C→A introduced by raw SQL, a buggy migration, or a race
-        # between two concurrent upserts), the walk would loop forever and
-        # hang an event-loop slot — repeatable into an API DoS.
-        #
-        # Track every ancestor we've seen and bail on either a repeat or a
-        # depth cap. MAX_PARENT_DEPTH is generous: real hierarchies in this
-        # app are <10 deep.
+        # Visited set and depth cap, so a cycle already in the data (one not through
+        # project_id) can't loop forever. Real hierarchies are <10 deep.
         MAX_PARENT_DEPTH = 100
         visited: set[int] = {project_id}
         current = parent
         depth = 0
         while current.parent_id is not None:
             if current.parent_id in visited:
-                return {
-                    "error": "Circular parent reference detected",
-                    "project": None,
-                }
+                raise ValueError("Circular parent reference detected")
             visited.add(cast(int, current.parent_id))
             depth += 1
             if depth >= MAX_PARENT_DEPTH:
-                return {
-                    "error": (
-                        f"Project hierarchy too deep (>{MAX_PARENT_DEPTH}); "
-                        "the parent chain may be corrupted."
-                    ),
-                    "project": None,
-                }
+                raise ValueError(
+                    f"Project hierarchy too deep (>{MAX_PARENT_DEPTH}); "
+                    "the parent chain may be corrupted."
+                )
             current = session.get(Project, current.parent_id)
             if not current:
                 break
 
     # Validate owner if changing (0 = skip)
     if owner_id not in (0, None):
-        _, error = validate_owner(session, owner_id)
-        if error:
-            return error
+        validate_owner(session, owner_id)
 
-    # Parse due_on if provided
-    due_on_dt = None
-    if due_on is not None:
-        due_on_dt, error = parse_due_on(due_on)
-        if error:
-            return error
-
-    # Handle team assignment changes
-    teams = None
-    if team_ids is not None:
-        if not team_ids:
-            return {
-                "error": "team_ids cannot be empty - projects require at least one team",
-                "project": None,
-            }
-
-        # Validate all specified teams exist
-        teams = session.query(Team).filter(Team.id.in_(team_ids)).all()
-        found_ids = {t.id for t in teams}
-        missing_ids = set(team_ids) - found_ids
-
-        if missing_ids:
-            return {
-                "error": f"Invalid team_ids: teams {missing_ids} do not exist",
-                "project": None,
-            }
-
-        if not has_admin_scope(user):
-            user_team_ids = get_user_team_ids(session, user)
-            accessible_team_ids = set(team_ids) & user_team_ids
-            if not accessible_team_ids:
-                return {
-                    "error": "You do not have access to any of the specified teams",
-                    "project": None,
-                }
+    due_on_dt = parse_due_on(due_on)
+    teams = None if team_ids is None else validate_teams_for_project(session, user, team_ids)
 
     # Validate doc_url before any mutation. (`upsert` validates the user-supplied
     # value upfront, but `update_project` may be called by non-MCP paths; keep
     # one validation site here so the function is safe in isolation.)
     if doc_url is not _UNSET and doc_url is not None:
-        error = validate_doc_url(doc_url)
-        if error:
-            return {"error": error, "project": None}
+        validate_doc_url(doc_url)
 
     # Attach / promote / rebind branch
     just_attached = False
@@ -1003,25 +658,17 @@ async def update_project(
     if repo is not None or milestone is not None:
         # milestone alone on a standalone project is an error
         if repo is None and milestone is not None and is_standalone:
-            return {
-                "error": (
-                    "Cannot set milestone on a standalone project without also "
-                    "specifying repo."
-                ),
-                "project": None,
-            }
+            raise ValueError(
+                "Cannot set milestone on a standalone project without also "
+                "specifying repo."
+            )
 
         # repo set: validate format up front so a malformed `repo=` (e.g. no
         # slash) fails with a clear error instead of falling through into the
         # already-attached comparison and producing a misleading
         # "use clear_repo" message.
         if repo is not None and "/" not in repo:
-            return {
-                "error": (
-                    f"Invalid repo path '{repo}'. Expected format: owner/name"
-                ),
-                "project": None,
-            }
+            raise ValueError(f"Invalid repo path '{repo}'. Expected format: owner/name")
 
         # repo set: validate against current attachment
         if repo is not None and not is_standalone:
@@ -1031,31 +678,19 @@ async def update_project(
                 project.repo.owner.lower() != target_owner.lower()
                 or project.repo.name.lower() != target_name.lower()
             ):
-                return {
-                    "error": (
-                        f"Project is already attached to "
-                        f"{project.repo.owner}/{project.repo.name}. "
-                        "Use clear_repo=True first to detach."
-                    ),
-                    "project": None,
-                }
+                raise ValueError(
+                    f"Project is already attached to "
+                    f"{project.repo.owner}/{project.repo.name}. "
+                    "Use clear_repo=True first to detach."
+                )
 
         # Attach if standalone
         if repo is not None and is_standalone:
-            try:
-                repo_was_just_created = handle_attach(
-                    session, user, project, repo, create_repo, private
-                )
-            except ProjectError as e:
-                return _project_error_response(e)
+            repo_was_just_created = handle_attach(session, user, project, repo, create_repo, private)
             is_standalone = False
             just_attached = True
 
-        # Promote to milestone if requested. Re-pinning to the same milestone
-        # is treated as idempotent: we run the promote path again so a fresh
-        # GitHub-side rename overlays correctly. (Old behaviour rejected
-        # re-pin based on the locally-cached title, which goes stale after a
-        # rename and produces a misleading "already pinned" error.)
+        # Re-pinning the same milestone promotes again, so a GitHub-side rename is picked up.
         if milestone is not None:
             assert project.repo is not None  # repo must be attached to promote
             try:
@@ -1065,24 +700,18 @@ async def update_project(
                     user.id,
                 )
             except ValueError as e:
-                return {
-                    "error": f"Could not get GitHub client: {e}",
-                    "project": None,
-                }
+                raise ValueError(f"Could not get GitHub client: {e}") from e
             # If we just created the repo on GitHub, skip the post-promote
             # `get_repo` round-trip — eventual consistency means it would
             # return None and falsely deactivate the freshly-created repo.
-            try:
-                handle_promote_to_milestone(
-                    session,
-                    promote_client,
-                    project,
-                    milestone,
-                    create_milestone,
-                    skip_refresh=repo_was_just_created,
-                )
-            except ProjectError as e:
-                return _project_error_response(e)
+            handle_promote_to_milestone(
+                session,
+                promote_client,
+                project,
+                milestone,
+                create_milestone,
+                skip_refresh=repo_was_just_created,
+            )
             just_attached = True
 
     # Sync-on-mutate: refresh from GitHub before applying user edits
@@ -1090,21 +719,26 @@ async def update_project(
     # (skip when just_attached, because handle_attach already refreshed)
     if not is_standalone and not just_attached:
         assert project.repo is not None  # is_standalone False ⇒ repo attached
+        owner, name, number = project.repo.owner, project.repo.name, project.number
         try:
-            client, _ = get_github_client(
-                session, f"{project.repo.owner}/{project.repo.name}", user.id
-            )
+            account, _ = github_account(session, f"{owner}/{name}", user.id)
         except ValueError as e:
-            return {
-                "error": f"Could not get GitHub client: {e}",
-                "project": None,
-            }
+            raise ValueError(f"Could not get GitHub client: {e}") from e
         try:
-            refresh_from_github(session, client, project)
-        except (RepoArchivedError, RepoMissingError) as e:
+            # Nothing is written yet, so committing first changes no outcome
+            with released(session):
+                try:
+                    client = account_client(account)
+                except ValueError as e:
+                    raise ValueError(f"Could not get GitHub client: {e}") from e
+                repo_data, milestone_data = fetch_github_state(client, owner, name, number)
+                # Pushed while nothing is written, so a refusal saves nothing
+                if number is not None and milestone_data is not None:
+                    push_due_on(account, owner, name, number, milestone_data["due_on"], due_on_dt, clear_due_on)
+            apply_github_state(project, repo_data, milestone_data)
+        except (RepoArchivedError, RepoMissingError):
             # Persist an archived repo's deactivation explicitly so periodic
-            # sync sees the inactivation. Other in-memory project mutations
-            # are discarded by the lack of commit on this error path.
+            # sync sees the inactivation; make_session rolls back the rest.
             #
             # Note: this only flips repo.active=False. The periodic sync
             # (`workers/tasks/github.py:close_open_repo_projects`) is what
@@ -1115,33 +749,21 @@ async def update_project(
             # call `close_open_repo_projects` here.
             if project.repo is not None and project.repo.active is False:
                 mark_repo_inactive(session, project.repo)
-            else:
-                session.rollback()
-            return _project_error_response(e)
-        except ProjectError as e:
-            session.rollback()
-            return _project_error_response(e)
+            raise
 
-    # Sync due_on to GitHub for milestone-backed projects BEFORE local changes
-    # This ensures that if GitHub fails, we don't leave the local database inconsistent
-    if not is_standalone and project.repo and project.number:
-        # Determine if due_on is being changed
-        new_due_on_value: datetime | None = None
-        due_on_changed = False
-        if clear_due_on:
-            if project.due_on is not None:
-                due_on_changed = True
-                new_due_on_value = None
-        elif due_on_dt is not None:
-            if project.due_on != due_on_dt:
-                due_on_changed = True
-                new_due_on_value = due_on_dt
+    # Attach and promote have already called GitHub in this transaction, and
+    # their writes must roll back with a refused push, so it can't be released.
+    if just_attached and project.repo is not None and project.number is not None:
+        push_due_on(
+            project.repo.account, project.repo.owner, project.repo.name, project.number,
+            project.due_on, due_on_dt, clear_due_on,
+        )
 
-        if due_on_changed:
-            try:
-                sync_milestone_due_date(project, new_due_on_value)
-            except ProjectError as e:
-                return _project_error_response(e)
+    # A milestone's due date is a day: GitHub stores midnight Pacific, so the
+    # same day sent at another time is no change, and keeps the stored time.
+    milestone_backed = not is_standalone and project.repo and project.number
+    if milestone_backed and due_on_dt is not None and same_day(project.due_on, due_on_dt):
+        due_on_dt = None
 
     # Apply updates
     if clear_parent:
@@ -1162,8 +784,6 @@ async def update_project(
         project.due_on = due_on_dt
 
     # Doc URL: _UNSET = skip, None = clear, str = set.
-    # Validation already ran upfront (see PRE-MUTATION VALIDATION above) and
-    # in `upsert`. Just apply the value here.
     if doc_url is not _UNSET:
         project.doc_url = doc_url
 
@@ -1182,27 +802,31 @@ async def update_project(
 
     session.commit()
     session.refresh(project)
+    return project_response(session, project, include_teams=team_ids is not None)
 
-    # Count children
-    children_count = (
-        session.query(func.count(Project.id))
-        .filter(Project.parent_id == project_id)
-        .scalar()
-    ) or 0
-
-    return {
-        "success": True,
-        "created": False,
-        "project": project_to_dict(
-            project, include_teams=team_ids is not None, children_count=children_count
-        ),
-    }
+def linked_to_project(session: Any, project_id: int) -> dict[str, int]:
+    """Rows of other tables that deleting the project would unlink (their
+    ON DELETE SET NULL references), counted per table."""
+    references = [
+        fk.parent
+        for table in Base.metadata.sorted_tables
+        if table is not Project.__table__
+        for fk in table.foreign_keys
+        if fk.column.table is Project.__table__ and fk.ondelete == "SET NULL"
+    ]
+    counts = Counter[str]()
+    for column in references:
+        counts[column.table.name] += session.execute(
+            select(func.count()).select_from(column.table).where(column == project_id)
+        ).scalar_one()
+    return {name: count for name, count in counts.items() if count}
 
 
 @projects_mcp.tool()
 @visible_when(require_scopes(SCOPE_PROJECTS_WRITE))
 async def delete(
     project_id: int,
+    force: bool = False,
 ) -> dict:
     """
     Delete a standalone project.
@@ -1213,18 +837,26 @@ async def delete(
     GitHub-backed projects cannot be deleted (they are synced from GitHub).
     Children of deleted projects will have their parent_id set to NULL.
 
+    A project that still holds items or sources (emails, notes, accounts,
+    channels, journal entries...) is refused, with their counts under `linked`.
+    Move them to another project first. With force=True they are unlinked
+    instead: they lose the project, so its teams can no longer see them (only
+    admins and their creators can), and the sources keep ingesting without one.
+
     Args:
         project_id: The project ID to delete
+        force: Delete even though items or sources still belong to the project
 
     Returns:
-        Deletion status, or error if not found/accessible/GitHub-backed
+        Deletion status, or error if not found/accessible/GitHub-backed/in use
     """
+    refuse_in_run()
     logger.info(f"MCP: Deleting project: {project_id}")
 
     with make_session() as session:
         user = get_mcp_current_user(session)
         if not user:
-            return {"error": "Not authenticated"}
+            raise PermissionError("Not authenticated")
 
         # Fetch project with access check
         query = filter_projects_query(
@@ -1233,12 +865,10 @@ async def delete(
         project = query.first()
 
         if not project:
-            return {"error": f"Project not found: {project_id}"}
+            raise LookupError(f"Project not found: {project_id}")
 
         if project.repo_id is not None:
-            return {
-                "error": "Cannot delete GitHub-backed projects. Close them in GitHub instead."
-            }
+            raise ValueError("Cannot delete GitHub-backed projects. Close them in GitHub instead.")
 
         # Authority check: read access via team membership is necessary but
         # not sufficient for delete. Require lead/admin on a current team
@@ -1250,15 +880,42 @@ async def delete(
                 getattr(user, "id", "?"),
                 project_id,
             )
-            return {
-                "error": (
-                    "Forbidden: deleting a project requires lead or admin role "
-                    "on at least one of its teams."
-                )
-            }
+            raise PermissionError(
+                "Forbidden: deleting a project requires lead or admin role on at least one of its teams."
+            )
+
+        linked = linked_to_project(session, project_id)
+        if linked and not force:
+            counts = ", ".join(f"{table}: {count}" for table, count in sorted(linked.items()))
+            raise ValueError(
+                f"Project {project_id} still holds content ({counts}); move it to another "
+                "project first, or pass force=True to unlink it"
+            )
 
         # Children will have parent_id set to NULL via ON DELETE SET NULL
         session.delete(project)
         session.commit()
 
         return {"success": True, "deleted_id": project_id}
+
+
+def push_due_on(
+    account: GithubAccount | None,
+    owner: str,
+    name: str,
+    number: int,
+    current: datetime | None,
+    due_on: datetime | None,
+    clear_due_on: bool,
+) -> None:
+    """Send GitHub the milestone's new due date, if this upsert changes it."""
+    if clear_due_on:
+        if current is not None:
+            sync_milestone_due_date(account, owner, name, number, None)
+        return
+    if due_on is not None and not same_day(current, due_on):
+        sync_milestone_due_date(account, owner, name, number, due_on)
+
+
+def same_day(stored: datetime | None, sent: datetime) -> bool:
+    return stored is not None and stored.astimezone(timezone.utc).date() == sent.astimezone(timezone.utc).date()

@@ -1,8 +1,10 @@
 import { useMCP } from '@/hooks/useMCP'
 import { useEffect, useRef, useState } from 'react'
 import { DynamicFilters } from './DynamicFilters'
+import { shownFilterNames } from './filterFields'
 import { CollectionMetadata } from '@/types/mcp'
-import { Button, Card, Checkbox, Disclosure, Field, Input, MultiSelect, Notice } from '@/components/shared/ui'
+import { Link } from 'react-router-dom'
+import { Button, Card, Checkbox, Disclosure, Field, Hint, Input, MultiSelect, Notice } from '@/components/shared/ui'
 
 type Filter = {
     tags?: string[]
@@ -49,10 +51,14 @@ const createFlags = (items: string[], defaultValue = false, selected: string[] =
 const getSelectedItems = (items: Record<string, boolean>): string[] =>
     Object.entries(items).filter(([_, selected]) => selected).map(([key]) => key)
 
-const cleanFilters = (filters: Record<string, any>): Record<string, any> =>
+const cleanFilters = (filters: Record<string, any>, shown: Set<string>): Record<string, any> =>
     Object.entries(filters)
-        .filter(([_, value]) => value !== null && value !== '' && value !== undefined)
+        .filter(([key, value]) => shown.has(key) && value !== null && value !== '' && value !== undefined)
         .reduce((acc, [key, value]) => ({ ...acc, [key]: value }), {})
+
+const keyHint = (why: string) => (
+    <Hint>{why}: add one in <Link className="underline" to="/keys">LLM keys</Link>.</Hint>
+)
 
 export const SearchForm = ({ isLoading, onSearch, urlQuery = '' }: SearchFormProps) => {
     const [query, setQuery] = useState(urlQuery)
@@ -113,7 +119,7 @@ export const SearchForm = ({ isLoading, onSearch, urlQuery = '' }: SearchFormPro
             filters: {
                 tags: getSelectedItems(tags),
                 exclude_tags: getSelectedItems(excludeTags),
-                ...cleanFilters(dynamicFilters)
+                ...cleanFilters(dynamicFilters, shownFilterNames(schemas, getSelectedItems(modalities)))
             },
         })
     }
@@ -162,6 +168,7 @@ export const SearchForm = ({ isLoading, onSearch, urlQuery = '' }: SearchFormPro
                 <div className="flex flex-col gap-2">
                     <Checkbox checked={previews} onChange={(e) => setPreviews(e.target.checked)} label="Include content previews" />
                     <Checkbox checked={useScores} disabled={!scoresAvailable} onChange={(e) => setUseScores(e.target.checked)} label="Score results with an LLM before returning" />
+                    {!scoresAvailable && keyHint('Scoring needs an LLM key')}
                 </div>
 
                 <Disclosure summary="Search enhancements">
@@ -173,6 +180,7 @@ export const SearchForm = ({ isLoading, onSearch, urlQuery = '' }: SearchFormPro
                                 disabled={!availableEnhancements[key]}
                                 onChange={(e) => setEnhancements(prev => ({ ...prev, [key]: e.target.checked }))} />
                         ))}
+                        {Object.values(availableEnhancements).some(on => !on) && keyHint('Greyed-out enhancements are off on this server or need an LLM key')}
                     </div>
                 </Disclosure>
 

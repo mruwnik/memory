@@ -211,10 +211,9 @@ describe('useDiscord channels (MCP-backed list)', () => {
     expect(body.params.arguments).toEqual({ ...expected, fields: CHANNEL_FIELDS })
   })
 
-  it('listChannels returns [] when the MCP payload lacks a channels key', async () => {
+  it('listChannels fails on a result with no channels', async () => {
     mockFetch(async () => mcpResponse({ unexpected: true }))
-    const channels = await setup().listChannels()
-    expect(channels).toEqual([])
+    await expect(setup().listChannels()).rejects.toThrow('Could not load channels')
   })
 
   it('listChannels treats a missing channels array as empty', async () => {

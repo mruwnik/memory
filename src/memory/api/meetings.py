@@ -8,6 +8,7 @@ from sqlalchemy.orm import Session as DBSession
 
 from memory.api.auth import require_rest_access
 from memory.common.celery_app import PROCESS_MEETING
+from memory.common.dates import as_utc
 from memory.common.db.connection import get_session
 from memory.common.db.models import User, JobType
 from memory.common.jobs import dispatch_job
@@ -80,7 +81,8 @@ def create_meeting(
         task_kwargs={
             "transcript": data.transcript,
             "title": data.title,
-            "meeting_date": data.meeting_date.isoformat() if data.meeting_date else None,
+            # A time without an offset is on the user's wall clock.
+            "meeting_date": as_utc(data.meeting_date, user.timezone).isoformat() if data.meeting_date else None,
             "duration_minutes": data.duration_minutes,
             "attendee_names": data.attendees or [],
             "source_tool": data.source_tool,

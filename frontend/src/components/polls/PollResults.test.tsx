@@ -25,6 +25,9 @@ function makePoll(overrides: Partial<Poll> = {}): Poll {
     datetime_start: '2024-01-15T09:00:00.000Z',
     datetime_end: '2024-01-15T11:00:00.000Z',
     slot_duration_minutes: 60,
+    window_timezone: null,
+    window_start_hour: null,
+    window_end_hour: null,
     response_count: 0,
     created_at: '2024-01-01T00:00:00.000Z',
     closes_at: null,
@@ -309,7 +312,7 @@ describe('PollResults - finalize modal', () => {
     const { user } = renderResults()
     await screen.findByRole('link', { name: 'Edit poll' })
     await user.click(screen.getByRole('button', { name: 'Finalize poll' }))
-    expect(screen.getByText('Select a time to schedule the meeting:')).toBeInTheDocument()
+    expect(within(screen.getByRole('group', { name: 'Time to schedule' })).getByRole('radio')).toBeInTheDocument()
     const finalizeBtn = screen.getByRole('button', { name: 'Finalize' })
     expect(finalizeBtn).toBeDisabled()
     await user.click(screen.getByRole('radio'))

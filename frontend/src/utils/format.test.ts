@@ -1,5 +1,5 @@
-import { describe, it, expect } from 'vitest'
-import { formatBytes, formatCost } from './format'
+import { beforeEach, describe, it, expect, vi } from 'vitest'
+import { formatBytes, formatCost, localDate } from './format'
 
 describe('formatCost', () => {
   it.each([
@@ -24,5 +24,16 @@ describe('formatBytes', () => {
     [3 * 1024 ** 5, '3072.0 TB'],
   ])('formats %d as %s', (bytes, expected) => {
     expect(formatBytes(bytes)).toBe(expected)
+  })
+})
+
+describe('localDate', () => {
+  beforeEach(() => {
+    vi.stubEnv('TZ', 'America/Los_Angeles')
+  })
+
+  it('gives the local day, not the UTC one', () => {
+    // 20:00 on 9 December in Los Angeles is already the 10th in UTC.
+    expect(localDate(new Date(Date.UTC(2026, 11, 10, 4)))).toBe('2026-12-09')
   })
 })

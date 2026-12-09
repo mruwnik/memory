@@ -1,13 +1,47 @@
 """Tests for user management API endpoints."""
 
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
+from threading import Barrier
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from fastapi.testclient import TestClient
+from sqlalchemy import event
+from sqlalchemy.orm import Session
 
-from memory.api.users import check_single_user
-from memory.common.db.models import Subscription, APIKey, APIKeyType, HumanUser, Person, UserSession
-from memory.common.db.models.users import verify_password
+from memory.api.auth import get_current_user
+from memory.api.MCP.oauth_provider import make_token_from_data
+from memory.api.users import APIKeyCreate, check_single_user, create_user_api_key
+from memory.common.db.models import (
+    APIKey,
+    APIKeyType,
+    ArticleFeed,
+    BeeperAccount,
+    EmailAccount,
+    ExternalMCPServer,
+    HumanUser,
+    Person,
+    Subscription,
+    User,
+    UserSession,
+)
+from memory.common.db.models.slack import SlackApp, SlackUserCredentials, SlackWorkspace
+from memory.common.db.models.sources import (
+    CalendarAccount,
+    GithubAccount,
+    GoogleAccount,
+    TranscriptAccount,
+)
+from memory.common.db.models.users import (
+    BotUser,
+    OAuthClientInformation,
+    OAuthRefreshToken,
+    hash_password,
+    hash_token,
+    verify_password,
+)
+from memory.common.db.models.watchlist import WatchedMarket
 from memory.common.modules import MODULES, MULTI_USER
 
 ALL_MODULES = frozenset(MODULES)
@@ -80,6 +114,18 @@ def test_create_my_api_key_with_expiration(client: TestClient, admin_user, db_se
     assert response.status_code == 200
     data = response.json()
     assert data["expires_at"] is not None
+
+
+@pytest.mark.parametrize("days", [-1, 0, 10**9])
+def test_a_key_must_expire_within_ten_years_and_not_before_tomorrow(
+    client: TestClient, admin_user, db_session, days
+):
+    response = client.post(
+        f"/api/users/{admin_user.id}/api-keys",
+        json={"name": "Expiring Key", "expires_in_days": days, "revoke_existing": True},
+    )
+
+    assert response.status_code == 422
 
 
 def test_create_my_api_key_invalid_type(client: TestClient, admin_user, db_session):
@@ -669,6 +715,33 @@ def test_update_user_rejects_unknown_timezone(client: TestClient, admin_user, db
     assert admin_user.timezone == "UTC"
 
 
+@pytest.mark.parametrize("email", ["", "n/a", "two@example.com three@example.com"])
+def test_update_user_rejects_what_is_not_an_email_address(client: TestClient, admin_user, db_session, email):
+    target = HumanUser.create_with_password(email="keep@example.com", name="Keep", password="pass12345")
+    db_session.add(target)
+    db_session.commit()
+
+    response = client.patch(f"/api/users/{target.id}", json={"email": email})
+
+    assert response.status_code == 422
+    db_session.refresh(target)
+    assert target.email == "keep@example.com"
+
+
+def test_admin_edits_a_user_whose_stored_email_is_no_public_address(client: TestClient, admin_user, db_session):
+    target = HumanUser.create_with_password(email="admin@localhost", name="Local", password="pass12345")
+    db_session.add(target)
+    db_session.commit()
+
+    response = client.patch(
+        f"/api/users/{target.id}", json={"name": "Local2", "email": "admin@localhost", "scopes": ["read"]}
+    )
+
+    assert response.status_code == 200
+    db_session.refresh(target)
+    assert (target.name, target.email) == ("Local2", "admin@localhost")
+
+
 def test_admin_sets_another_users_timezone(client: TestClient, admin_user, db_session):
     target = HumanUser.create_with_password(email="tz_target@example.com", name="TZ", password="pass12345")
     db_session.add(target)
@@ -785,19 +858,21 @@ def test_revoke_rejects_a_key_of_another_user_under_own_id(
     assert key.revoked is False
 
 
-def test_rotate_api_keys_revokes_only_target_users_keys(client, admin_user, someone_elses_key, db_session):
-    old = client.post(f"/api/users/{admin_user.id}/api-keys", json={"name": "Old"}).json()
+def test_rotating_a_key_revokes_only_that_users_keys_of_its_name(
+    client, admin_user, someone_elses_key, db_session
+):
+    # A worker's or a subscription's own key must survive regenerating the default one
+    old = client.post(f"/api/users/{admin_user.id}/api-keys", json={"name": "Default API Key"}).json()
+    worker = client.post(f"/api/users/{admin_user.id}/api-keys", json={"name": "Worker"}).json()
     response = client.post(
         f"/api/users/{admin_user.id}/api-keys",
-        json={"name": "Replacement", "revoke_existing": True},
+        json={"name": "Default API Key", "revoke_existing": True},
     )
     assert response.status_code == 200
     replacement = response.json()
     assert replacement["key"]
-    assert replacement["revoked"] is False
     db_session.expire_all()
-    assert db_session.get(APIKey, old["id"]).revoked is True
-    assert db_session.get(APIKey, replacement["id"]).revoked is False
+    assert [db_session.get(APIKey, k["id"]).revoked for k in (old, worker, replacement)] == [True, False, False]
     assert someone_elses_key.revoked is False
 
 
@@ -812,10 +887,7 @@ def test_regular_user_cannot_rotate_someone_elses_keys(regular_client, someone_e
 
 @pytest.mark.transactional_db
 def test_rotation_rolls_back_revocation_when_insert_fails(db_session, admin_user):
-    from sqlalchemy import event
-    from memory.api.users import APIKeyCreate, create_user_api_key
-
-    old = APIKey.create(user_id=admin_user.id, name="Old")
+    old = APIKey.create(user_id=admin_user.id, name="Default API Key")
     db_session.add(old)
     db_session.commit()
     old_id = old.id
@@ -827,7 +899,9 @@ def test_rotation_rolls_back_revocation_when_insert_fails(db_session, admin_user
     event.listen(APIKey, "before_insert", reject_insert)
     try:
         with pytest.raises(RuntimeError, match="Insert failed"):
-            create_user_api_key(user_id, APIKeyCreate(revoke_existing=True), admin_user, db_session)
+            create_user_api_key(
+                user_id, APIKeyCreate(name="Default API Key", revoke_existing=True), admin_user, db_session
+            )
     finally:
         event.remove(APIKey, "before_insert", reject_insert)
         db_session.rollback()
@@ -837,12 +911,6 @@ def test_rotation_rolls_back_revocation_when_insert_fails(db_session, admin_user
 
 @pytest.mark.transactional_db
 def test_concurrent_rotations_leave_one_live_key(db_session, db_engine, admin_user):
-    from concurrent.futures import ThreadPoolExecutor
-    from threading import Barrier
-    from sqlalchemy.orm import Session
-    from memory.api.users import APIKeyCreate, create_user_api_key
-    from memory.common.db.models import User
-
     user_id = admin_user.id
     barrier = Barrier(2)
 
@@ -866,10 +934,6 @@ def test_concurrent_rotations_leave_one_live_key(db_session, db_engine, admin_us
 
 @pytest.mark.parametrize("loaded", [False, True])
 def test_delete_user_with_owned_sources(client, db_session, regular_user, loaded):
-    from memory.common.db.models import ArticleFeed, EmailAccount, User
-    from memory.common.db.models.watchlist import WatchedMarket
-    from memory.common.db.models.sources import CalendarAccount, GithubAccount, GoogleAccount, TranscriptAccount
-
     user_id = regular_user.id
     mail = EmailAccount(user_id=user_id, name="Mail", email_address="delete@example.com")
     feed = ArticleFeed(user_id=user_id, url="https://example.com/delete-feed")
@@ -906,8 +970,6 @@ def test_delete_user_with_owned_sources(client, db_session, regular_user, loaded
 
 
 def test_delete_user_with_oauth_refresh_tokens(client, db_session, regular_user):
-    from memory.common.db.models.users import OAuthClientInformation, OAuthRefreshToken, User
-
     user_id = regular_user.id
     oauth_client = OAuthClientInformation(
         client_id="delete-user-client", client_id_issued_at=datetime.now().timestamp(),
@@ -934,3 +996,130 @@ def test_delete_user_with_oauth_refresh_tokens(client, db_session, regular_user)
     assert db_session.get(OAuthRefreshToken, token_id) is None
     assert db_session.get(UserSession, session_id) is None
     assert db_session.get(OAuthClientInformation, "delete-user-client") is not None
+
+
+def password_change_setup(db_session, user):
+    user.password_hash = hash_password("oldpass123")
+    db_session.add(OAuthClientInformation(
+        client_id="test-client", client_secret="s", client_id_issued_at=0,
+        redirect_uris=["http://localhost/cb"], token_endpoint_auth_method="client_secret_post",
+        grant_types=["authorization_code"], response_types=["code"], scope="read", client_name="c",
+    ))
+    current = UserSession(token="current-tab", user_id=user.id, expires_at=datetime.now() + timedelta(days=1))
+    other = UserSession(token="stolen-cookie", user_id=user.id, expires_at=datetime.now() + timedelta(days=1))
+    key = APIKey.create(user_id=user.id, name="integration")
+    db_session.add_all([current, other, key])
+    db_session.commit()
+    oauth = make_token_from_data(db_session, None, user.id, "test-client", ["read"])
+    bystander = HumanUser(name="Bystander", email="bystander@example.com", password_hash="x")
+    db_session.add(bystander)
+    db_session.flush()
+    db_session.add(UserSession(token="bystander-tab", user_id=bystander.id, expires_at=datetime.now() + timedelta(days=1)))
+    bystander_oauth = make_token_from_data(db_session, None, bystander.id, "test-client", ["read"])
+    db_session.commit()
+    return oauth, key, bystander, bystander_oauth
+
+
+def refresh_token_row(db_session, token):
+    return db_session.query(OAuthRefreshToken).filter(
+        OAuthRefreshToken.token_hash == hash_token(token.refresh_token)
+    ).one()
+
+
+def change_password(client, current_password):
+    return client.post(
+        "/api/users/me/change-password",
+        json={"current_password": current_password, "new_password": "N3w-passw0rd-long"},
+        headers={"Authorization": "Bearer current-tab"},
+    )
+
+
+def test_change_password_rotates_and_ends_every_other_session(client, db_session, user):
+    oauth, key, bystander, bystander_oauth = password_change_setup(db_session, user)
+
+    response = change_password(client, "oldpass123")
+
+    db_session.expire_all()
+    sessions = {s.id for s in db_session.query(UserSession).filter(UserSession.user_id == user.id)}
+    bystander_sessions = db_session.query(UserSession).filter(UserSession.user_id == bystander.id).count()
+    assert response.json() == {"status": "password_changed"}
+    assert verify_password("N3w-passw0rd-long", user.password_hash)
+    assert sessions == {hash_token("current-tab")}
+    assert refresh_token_row(db_session, oauth).revoked is True
+    assert db_session.get(APIKey, key.id) is not None
+    assert (bystander_sessions, refresh_token_row(db_session, bystander_oauth).revoked) == (2, False)
+
+
+def test_change_password_with_the_wrong_password_changes_nothing(client, db_session, user):
+    password_change_setup(db_session, user)
+
+    response = change_password(client, "guess")
+
+    db_session.expire_all()
+    sessions = db_session.query(UserSession).filter(UserSession.user_id == user.id).count()
+    assert (response.status_code, response.json()["detail"]) == (400, "Current password is incorrect")
+    assert verify_password("oldpass123", user.password_hash)
+    assert sessions == 3
+
+
+def test_change_password_refuses_bots(client, db_session, user):
+    bot = BotUser(name="bot", email="bot@example.com")
+    db_session.add(bot)
+    db_session.commit()
+    client.app.dependency_overrides[get_current_user] = lambda: bot
+
+    response = change_password(client, "anything")
+
+    assert (response.status_code, response.json()["detail"]) == (
+        400, "Only human users can change passwords"
+    )
+
+
+@pytest.mark.parametrize(
+    "failures, all_revoked",
+    [
+        ({}, True),
+        ({"revoke_google_token": {"side_effect": RuntimeError("provider down")}}, False),
+        ({"revoke": {"return_value": False}}, False),
+    ],
+)
+def test_deleting_a_user_revokes_their_grants_after_the_delete(
+    client, db_session, regular_user, failures, all_revoked
+):
+    user_id = regular_user.id
+    app = SlackApp(client_id="revoke-app", name="app", created_by_user_id=user_id)
+    db_session.add_all([app, SlackWorkspace(id="TREV", name="w", owner_id=user_id)])
+    db_session.flush()
+    slack = SlackUserCredentials(slack_app_id=app.id, workspace_id="TREV", user_id=user_id, scopes=[], slack_user_id="U1")
+    slack.access_token = "xoxp-1"
+    google = GoogleAccount(user_id=user_id, name="Google", email="revoke@gmail.com", refresh_token="g-refresh")
+    github = GithubAccount(user_id=user_id, name="GitHub", auth_type="pat")
+    beeper = BeeperAccount(created_by_user_id=user_id, server_url="http://beeper.test", homeserver="beeper.com")
+    beeper.token = "b-token"
+    server = ExternalMCPServer(
+        user_id=user_id, name="mcp", url="https://mcp.test", transport="http", auth_type="oauth", status="connected"
+    )
+    db_session.add_all([slack, google, github, beeper, server])
+    db_session.commit()
+    server_id = server.id
+
+    stubs = {
+        "revoke_tokens": MagicMock(return_value=True),
+        "revoke_google_token": MagicMock(return_value=True),
+        "hook_removal": MagicMock(return_value=lambda: True),
+        "matrix_logout": AsyncMock(),
+        "revoke": AsyncMock(return_value=True),
+    }
+    for name, failure in failures.items():
+        stubs[name].configure_mock(**failure)
+    with patch.multiple("memory.api.users", **stubs):
+        response = client.delete(f"/api/users/{user_id}")
+
+    assert (response.status_code, response.json()["grants_revoked"]) == (200, all_revoked)
+    db_session.expire_all()
+    assert db_session.get(User, user_id) is None
+    assert len(stubs["revoke_tokens"].call_args.args[0]) == 1
+    stubs["revoke_google_token"].assert_called_once_with("g-refresh")
+    assert stubs["hook_removal"].call_args.args[1:] == ([],)  # no webhook secret: no hooks of ours
+    stubs["matrix_logout"].assert_awaited_once_with("beeper.com", "b-token")
+    assert stubs["revoke"].await_args.args[0].id == server_id

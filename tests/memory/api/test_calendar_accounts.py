@@ -7,7 +7,7 @@ from unittest.mock import patch, MagicMock
 from fastapi import HTTPException
 
 from memory.api.calendar_accounts import _validate_caldav_credential
-from memory.common.db.models import HumanUser
+from memory.common.db.models import HumanUser, Project
 from memory.common.db.models.sources import CalendarAccount, GoogleAccount
 
 
@@ -290,6 +290,42 @@ def test_get_account_not_found(client, db_session, user):
 # ====== PATCH /calendar-accounts/{account_id} tests ======
 
 
+@pytest.mark.parametrize(
+    "field, value", [("days_back", -1), ("days_back", 3651), ("sync_future_days", 10**7)]
+)
+def test_create_account_refuses_an_unbounded_sync_window(client, db_session, user, field, value):
+    payload = {
+        "name": "My CalDAV",
+        "calendar_type": "caldav",
+        "caldav_url": "https://caldav.example.com/dav",
+        "caldav_username": "testuser",
+        "caldav_password": "testpass",
+        field: value,
+    }
+
+    response = client.post("/calendar-accounts", json=payload)
+
+    assert response.status_code == 422
+    assert db_session.query(CalendarAccount).count() == 0
+
+
+@pytest.mark.parametrize("field, value", [("days_back", -1), ("sync_future_days", 3651)])
+def test_update_account_refuses_an_unbounded_sync_window(client, db_session, user, field, value):
+    account = CalendarAccount(
+        name="Window",
+        calendar_type="caldav",
+        caldav_url="https://cal.example.com",
+        caldav_username="user",
+        caldav_password="pass",
+    )
+    db_session.add(account)
+    db_session.commit()
+
+    response = client.patch(f"/calendar-accounts/{account.id}", json={field: value})
+
+    assert response.status_code == 422
+
+
 def test_update_account_name(client, db_session, user):
     """Update account name succeeds."""
     account = CalendarAccount(
@@ -361,6 +397,26 @@ def test_update_account_fields(client, db_session, user, field, value):
     # Verify in database
     db_session.refresh(account)
     assert getattr(account, field) == value
+
+
+@pytest.mark.parametrize("body, keeps_project", [({"project_id": None}, False), ({"name": "Renamed"}, True)])
+def test_update_account_null_clears_project_and_omitted_keeps_it(client, db_session, user, body, keeps_project):
+    account = CalendarAccount(
+        name="Work",
+        calendar_type="caldav",
+        caldav_url="https://cal.example.com",
+        caldav_username="user",
+        caldav_password="pass",
+        project=Project(title="Acme", state="open"),
+    )
+    db_session.add(account)
+    db_session.commit()
+
+    response = client.patch(f"/calendar-accounts/{account.id}", json=body)
+
+    assert response.status_code == 200
+    db_session.refresh(account)
+    assert (account.project_id is not None) is keeps_project
 
 
 def test_update_account_google_account_id(client, db_session, user):

@@ -1,6 +1,6 @@
 import { useCallback } from 'react'
 import { useAuth } from './useAuth'
-import { apiError } from './apiError'
+import { apiJson } from './apiError'
 
 export type AccountKind = 'discord' | 'slack' | 'github' | 'email'
 /** A Discord link code can be phished, so it never makes a record a suggestion. */
@@ -52,11 +52,8 @@ export interface DiscordLinkCode {
 export const useIdentity = () => {
   const { apiCall } = useAuth()
 
-  const request = useCallback(async (path: string, method = 'GET', body?: unknown) => {
-    const response = await apiCall(`/auth/me/identity${path}`, { method, ...(body === undefined ? {} : { body: JSON.stringify(body) }) })
-    if (!response.ok) throw await apiError(response, 'Identity request failed')
-    return response.json()
-  }, [apiCall])
+  const request = useCallback(<T,>(path: string, method = 'GET', body?: unknown) =>
+    apiJson<T>(apiCall, `/auth/me/identity${path}`, 'Identity request failed', { method, body }), [apiCall])
 
   const getIdentity = useCallback((): Promise<Identity> => request(''), [request])
   const claimPerson = useCallback((personId: number): Promise<Identity> => request('/claim', 'POST', { person_id: personId }), [request])

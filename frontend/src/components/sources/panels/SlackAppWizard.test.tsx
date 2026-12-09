@@ -27,7 +27,7 @@ vi.mock('../../../hooks/useAuth', () => ({
   useAuth: () => ({ user: { id: 42, name: 'Tester', email: 't@e.com' } }),
 }))
 
-import { MESSAGE_HINT_AFTER_MS, POLL_INTERVAL_MS, SlackAppWizard } from './SlackAppWizard'
+import { MESSAGE_HINT_AFTER_MS, POLL_INTERVAL_MS, URL_HINT_AFTER_MS, SlackAppWizard } from './SlackAppWizard'
 import type { SlackAppResponse } from '../../../hooks/useSlackWizard'
 
 const app = (over: Partial<SlackAppResponse> = {}): SlackAppResponse => ({
@@ -351,7 +351,7 @@ describe('SlackAppWizard - Slack-compatible server', () => {
     ['test-message', proxied({ setup_state: 'signing_verified' }), true, /Post a message/],
   ])('the %s step sends the user to the server that issued the client ID, not to Slack', async (_step, initialApp, connected, shown) => {
     renderWithUser(<SlackAppWizard initialApp={initialApp} initialAppConnected={connected} onCancel={vi.fn()} />)
-    expect(await screen.findByText(shown)).toBeInTheDocument()
+    expect((await screen.findAllByText(shown))[0]).toBeInTheDocument()
     expect(screen.getByRole('dialog').textContent).not.toMatch(SLACK_INSTRUCTIONS)
   })
 
@@ -534,5 +534,121 @@ describe('SlackAppWizard - going back', () => {
     expect(await screen.findByText(nonce.events_url)).toBeInTheDocument()
     await user.click(screen.getByRole('button', { name: 'Continue' }))
     expect(await screen.findByText('Step 6 of 7')).toBeInTheDocument()
+  })
+})
+
+const oauthApp = app({ client_secret_configured: true })
+const eventsApp = app({ client_secret_configured: true, signing_secret_configured: true })
+
+const broadcast = (data: unknown) => {
+  const channel = new BroadcastChannel('slack-oauth-42')
+  channel.postMessage(data)
+  channel.close()
+}
+
+describe('SlackAppWizard - OAuth outcomes', () => {
+  it('shows why authorization failed and keeps Authorize available', async () => {
+    renderWithUser(<SlackAppWizard initialApp={oauthApp} initialAppConnected={false} onCancel={vi.fn()} />)
+    await screen.findByText(nonce.callback_url)
+
+    broadcast({ type: 'oauth-failed', reason: 'OAuth error: access_denied' })
+
+    expect(await screen.findByText('OAuth error: access_denied')).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Authorize workspace' })).toBeEnabled()
+    expect(screen.getByText('Step 3 of 7')).toBeInTheDocument()
+  })
+
+  it('says so when the app can\'t be reloaded after OAuth completes', async () => {
+    getApp.mockRejectedValue(new Error('Failed to load app'))
+    renderWithUser(<SlackAppWizard initialApp={oauthApp} initialAppConnected={false} onCancel={vi.fn()} />)
+    await screen.findByText(nonce.callback_url)
+
+    broadcast({ type: 'oauth-complete' })
+
+    expect(await screen.findByText('Failed to load app')).toBeInTheDocument()
+  })
+
+  it('advances past OAuth from the status poll when the completion message was missed', async () => {
+    vi.useFakeTimers()
+    getWizardStatus.mockResolvedValue({ setup_state: 'draft', has_credentials: true })
+    getApp.mockResolvedValue(oauthApp)
+    renderWithUser(<SlackAppWizard initialApp={oauthApp} initialAppConnected={false} onCancel={vi.fn()} />)
+
+    await vi.advanceTimersByTimeAsync(POLL_INTERVAL_MS)
+
+    await vi.waitFor(() => expect(screen.getByText('Step 4 of 7')).toBeInTheDocument())
+  })
+})
+
+describe('SlackAppWizard - focus', () => {
+  it('moves focus to the new step when the old step\'s buttons go away', async () => {
+    const { user } = renderWithUser(<SlackAppWizard initialApp={app()} onCancel={vi.fn()} />)
+    await user.type(document.querySelector('input[type="password"]') as HTMLInputElement, 'sec')
+    await user.click(screen.getByRole('button', { name: 'Save and continue' }))
+
+    await waitFor(() => expect(screen.getByText('Step 3 of 7')).toHaveFocus())
+  })
+})
+
+describe('SlackAppWizard - resumed URLs', () => {
+  it.each([
+    ['oauth', oauthApp, false, nonce.callback_url],
+    ['events-url', eventsApp, true, nonce.events_url],
+  ])('a failed URL request on the %s step offers Retry, Back and Cancel', async (_step, initialApp, connected, url) => {
+    issueWizardNonce.mockRejectedValueOnce(new Error('Failed to issue nonce'))
+    const { user } = renderWithUser(<SlackAppWizard initialApp={initialApp} initialAppConnected={connected} onCancel={vi.fn()} />)
+
+    expect(await screen.findByText('Failed to issue nonce')).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Back' })).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Cancel' })).toBeInTheDocument()
+    await user.click(screen.getByRole('button', { name: 'Retry' }))
+    expect(await screen.findByText(url)).toBeInTheDocument()
+  })
+
+  it('keeps a failed URL request on screen while the status poll succeeds', async () => {
+    vi.useFakeTimers()
+    issueWizardNonce.mockRejectedValueOnce(new Error('Failed to issue nonce'))
+    renderWithUser(<SlackAppWizard initialApp={eventsApp} onCancel={vi.fn()} />)
+
+    await vi.advanceTimersByTimeAsync(POLL_INTERVAL_MS * 2)
+
+    expect(getWizardStatus).toHaveBeenCalled()
+    expect(screen.getByText('Failed to issue nonce')).toBeInTheDocument()
+  })
+})
+
+describe('SlackAppWizard - events URL freshness', () => {
+  const fresh = { ...nonce, nonce: 'n2', events_url: 'https://app.example.com/slack/events/5?n=2' }
+
+  it('gets a new events URL on request', async () => {
+    const { user } = renderWithUser(<SlackAppWizard initialApp={eventsApp} onCancel={vi.fn()} />)
+    await screen.findByText(nonce.events_url)
+    issueWizardNonce.mockResolvedValueOnce(fresh)
+
+    await user.click(screen.getByRole('button', { name: 'Get a new URL' }))
+
+    expect(await screen.findByText(fresh.events_url)).toBeInTheDocument()
+  })
+
+  it('hands out a new events URL each time the step is entered', async () => {
+    const { user } = renderWithUser(<SlackAppWizard initialApp={eventsApp} onCancel={vi.fn()} />)
+    await screen.findByText(nonce.events_url)
+    issueWizardNonce.mockResolvedValueOnce(fresh)
+
+    await user.click(screen.getByRole('button', { name: 'Back' }))
+    await user.click(await screen.findByRole('button', { name: 'Save and continue' }))
+
+    expect(await screen.findByText(fresh.events_url)).toBeInTheDocument()
+  })
+
+  it('suggests a new URL when Slack has not verified it after a while', async () => {
+    vi.useFakeTimers()
+    renderWithUser(<SlackAppWizard initialApp={eventsApp} onCancel={vi.fn()} />)
+    await vi.advanceTimersByTimeAsync(0)
+    expect(screen.queryByText(/didn't respond/)).not.toBeInTheDocument()
+
+    await vi.advanceTimersByTimeAsync(URL_HINT_AFTER_MS)
+
+    expect(screen.getByText(/didn't respond/)).toBeInTheDocument()
   })
 })

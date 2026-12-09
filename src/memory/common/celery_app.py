@@ -4,14 +4,21 @@ from collections.abc import Callable
 from typing import Any, Protocol, TypeVar, overload
 
 from celery import Celery
+from celery.app import trace
 from celery.result import EagerResult
 from celery.schedules import crontab
 from kombu.utils.url import safequote
 
 from memory.common import settings
+from memory.common.db.models.events import CAUSING_RUN
+from memory.common.one_line_logs import keep_records_on_one_line
 from memory.common.redis_pool import get_redis
 
 logger = logging.getLogger(__name__)
+
+# Task results carry titles, subjects and error text; the success line keeps
+# to the task, its id and runtime.
+trace.LOG_SUCCESS = "Task %(name)s[%(id)s] succeeded in %(runtime)ss"
 
 # A line per HTTP request (qdrant, LLM and sync APIs) and per task receipt would
 # fill the size-capped container logs in hours; "succeeded"/failure lines
@@ -73,6 +80,7 @@ MARK_SLACK_MESSAGE_DELETED = f"{SLACK_ROOT}.mark_slack_message_deleted"
 UPDATE_SLACK_REACTIONS = f"{SLACK_ROOT}.update_slack_reactions"
 UPDATE_SLACK_CHANNEL = f"{SLACK_ROOT}.update_slack_channel"
 REWIND_SLACK_CURSORS = f"{SLACK_ROOT}.rewind_slack_cursors"
+REFRESH_EDITED_SLACK_TEXT = f"{SLACK_ROOT}.refresh_edited_slack_text"
 
 SYNC_NOTE = f"{NOTES_ROOT}.sync_note"
 WRITE_NOTE_FILE = f"{NOTES_ROOT}.write_note_file_when_free"
@@ -104,7 +112,6 @@ REINGEST_ITEM = f"{MAINTENANCE_ROOT}.reingest_item"
 REINGEST_EMPTY_SOURCE_ITEMS = f"{MAINTENANCE_ROOT}.reingest_empty_source_items"
 REINGEST_ALL_EMPTY_SOURCE_ITEMS = f"{MAINTENANCE_ROOT}.reingest_all_empty_source_items"
 PROCESS_RAW_ITEMS = f"{MAINTENANCE_ROOT}.process_raw_items"
-PROCESS_RAW_ITEM = f"{MAINTENANCE_ROOT}.process_raw_item"
 LINK_USER_PEOPLE = f"{MAINTENANCE_ROOT}.link_user_people"
 UPDATE_METADATA_FOR_SOURCE_ITEMS = (
     f"{MAINTENANCE_ROOT}.update_metadata_for_source_items"
@@ -119,6 +126,7 @@ RUN_CLOCK = f"{MAINTENANCE_ROOT}.run_clock"
 NOTIFY_FINISHED_RUNS = f"{MAINTENANCE_ROOT}.notify_finished_runs"
 CLEANUP_OLD_CLAUDE_SESSIONS = f"{MAINTENANCE_ROOT}.cleanup_old_claude_sessions"
 CLEANUP_OLD_TASK_RESULTS = f"{MAINTENANCE_ROOT}.cleanup_old_task_results"
+CLEAN_INCOMING_UPLOADS = f"{MAINTENANCE_ROOT}.clean_incoming_uploads"
 CLEANUP_OLD_PENDING_JOBS = f"{MAINTENANCE_ROOT}.cleanup_old_pending_jobs"
 PURGE_OLD_USAGE = f"{MAINTENANCE_ROOT}.purge_old_usage"
 SYNC_WEBPAGE = f"{BLOGS_ROOT}.sync_webpage"
@@ -190,6 +198,8 @@ SWEEP_WORKER_RUNS = f"{AGENTS_ROOT}.sweep_worker_runs"
 UPDATE_SOURCE_ACCESS_CONTROL = f"{MAINTENANCE_ROOT}.update_source_access_control"
 RECONCILE_ACCESS_CONTROL = f"{MAINTENANCE_ROOT}.reconcile_access_control"
 CLEAN_MAIL_HEADERS = f"{MAINTENANCE_ROOT}.clean_mail_headers"
+REPARSE_MAIL_BODIES = f"{MAINTENANCE_ROOT}.reparse_mail_bodies"
+LINK_MAIL_SENDERS = f"{MAINTENANCE_ROOT}.link_mail_senders"
 BACKFILL_SEARCH_VECTORS = f"{MAINTENANCE_ROOT}.backfill_search_vectors"
 DELETE_ORPHANED_SOURCE_ITEMS = f"{MAINTENANCE_ROOT}.delete_orphaned_source_items"
 
@@ -536,6 +546,10 @@ def build_beat_schedule() -> dict:
             "task": CLEANUP_OLD_TASK_RESULTS,
             "schedule": crontab(hour="4", minute="50"),
         },
+        "clean-incoming-uploads": {
+            "task": CLEAN_INCOMING_UPLOADS,
+            "schedule": crontab(hour="4", minute="55"),
+        },
         "clean-chunk-images": {
             "task": CLEAN_CHUNK_IMAGES,
             "schedule": crontab(hour="4", minute="35"),
@@ -595,7 +609,7 @@ def build_beat_schedule() -> dict:
     return schedule
 
 
-@app.on_after_configure.connect  # type: ignore[attr-defined]
+@app.on_after_configure.connect  # pyright: ignore[reportOptionalMemberAccess]
 def setup_on_configure(sender, **_):
     from memory.common import qdrant
 
@@ -609,9 +623,48 @@ def setup_on_configure(sender, **_):
 # network calls, signal-handler registration); running those in the
 # API container at uvicorn startup violated the "imports should be free
 # of side effects" principle and made the API/worker boundary leaky.
-from celery.signals import beat_init, worker_init  # noqa: E402
+from celery.signals import (  # noqa: E402
+    after_setup_logger,
+    after_setup_task_logger,
+    beat_init,
+    before_task_publish,
+    task_postrun,
+    task_prerun,
+    worker_init,
+)
 
 _CUSTOM_TASKS_LOADED = False
+
+
+# A run's writes reach the routing through the tasks they send, so the run goes with them.
+CAUSING_RUN_HEADER = "caused_by_run"
+CAUSING_RUN_TOKEN = "causing_run_token"
+
+
+@before_task_publish.connect
+def carry_causing_run(headers: dict | None = None, **_):
+    if headers is not None and (run := CAUSING_RUN.get()):
+        headers[CAUSING_RUN_HEADER] = run
+
+
+@task_prerun.connect
+def take_causing_run(task: Any = None, **_):
+    # An eagerly applied task carries no header and keeps its caller's run.
+    if task is None or not (run := getattr(task.request, CAUSING_RUN_HEADER, None)):
+        return
+    setattr(task.request, CAUSING_RUN_TOKEN, CAUSING_RUN.set(run))
+
+
+@task_postrun.connect
+def drop_causing_run(task: Any = None, **_):
+    if task is not None and (token := getattr(task.request, CAUSING_RUN_TOKEN, None)):
+        CAUSING_RUN.reset(token)
+
+
+@after_setup_logger.connect
+@after_setup_task_logger.connect
+def keep_worker_records_on_one_line(logger: logging.Logger, **_):
+    keep_records_on_one_line(logger)
 
 
 @worker_init.connect

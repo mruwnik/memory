@@ -65,7 +65,7 @@ const NewKeyForm = ({ user, onCreated, onCancel }: { user: User; onCreated: (key
         <MultiSelect options={scopeOptions} value={scopes} onChange={setScopes} placeholder="All your scopes" />
       </Field>
       <Field label="Expires after (days)" hint="Leave empty for a key that doesn't expire.">
-        <Input type="number" min={1} value={expiresInDays} onChange={(e) => setExpiresInDays(e.target.value)} />
+        <Input type="number" min={1} max={3650} value={expiresInDays} onChange={(e) => setExpiresInDays(e.target.value)} />
       </Field>
       <FormActions>
         <Button onClick={onCancel}>Cancel</Button>

@@ -5,8 +5,7 @@ from dataclasses import dataclass, field
 from typing import Generator, cast
 from urllib.parse import parse_qs, urlencode, urlparse, urlunparse
 
-from bs4 import BeautifulSoup
-
+from memory.common.one_line_logs import log_url
 from memory.parsers.blogs import is_substack
 from memory.parsers.feeds import (
     DanluuParser,
@@ -16,7 +15,7 @@ from memory.parsers.feeds import (
     RiftersParser,
     SubstackAPIParser,
 )
-from memory.parsers.html import extract_url, fetch_html, get_base_url
+from memory.parsers.html import extract_url, fetch_html, get_base_url, make_soup
 
 logger = logging.getLogger(__name__)
 
@@ -46,10 +45,10 @@ class ArchiveFetcher:
 
         while current_url and page_count < self.max_pages:
             if current_url in visited_urls:
-                logger.warning(f"Already visited {current_url}, stopping")
+                logger.warning(f"Already visited {log_url(current_url)}, stopping")
                 break
 
-            logger.info(f"Fetching page {page_count + 1}: {current_url}")
+            logger.info(f"Fetching page {page_count + 1}: {log_url(current_url)}")
             visited_urls.add(current_url)
 
             try:
@@ -118,7 +117,7 @@ class HTMLArchiveFetcher(ArchiveFetcher):
     def _find_next_page(self, parser: FeedParser, current_page: int = 0) -> str | None:
         if not parser.content:
             return None
-        soup = BeautifulSoup(parser.content, "html.parser")
+        soup = make_soup(parser.content)
         selectors = ",".join(self.next_page_selectors)
         return extract_url(soup, selectors, parser.url)
 
@@ -146,7 +145,7 @@ class ACOUPArchiveFetcher(HTMLArchiveFetcher):
     def _find_next_page(self, parser: FeedParser, current_page: int = 0) -> str | None:
         if not parser.content:
             return None
-        soup = BeautifulSoup(parser.content, "html.parser")
+        soup = make_soup(parser.content)
         urls = reversed([i.attrs.get("href") for i in soup.select(".widget_archive a")])
         urls = (cast(str, u) for u in urls if u)
         for url in urls:
@@ -244,7 +243,7 @@ def get_archive_fetcher(url: str) -> ArchiveFetcher | None:
                 return HTMLArchiveFetcher(fetcher, url)
 
     html = fetch_html(url)
-    soup = BeautifulSoup(html, "html.parser")
+    soup = make_soup(cast(str, html))
     if is_substack(soup):
         return SubstackArchiveFetcher(SubstackAPIParser, url)
 

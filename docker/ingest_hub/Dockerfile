@@ -11,10 +11,13 @@ RUN apt-get update && apt-get install -y \
 COPY requirements ./requirements/
 COPY setup.py ./
 RUN mkdir src
-RUN pip install -e ".[ingesters]"
+RUN pip install --require-hashes --no-deps -r requirements/lock/build.txt && \
+    pip install --require-hashes --no-deps --no-build-isolation --only-binary :all: --no-binary ebooklib -r requirements/lock/ingesters.txt && \
+    pip install --no-index --no-build-isolation -e ".[ingesters]" && \
+    pip check
 
 COPY src/ ./src/
-RUN pip install -e ".[ingesters]"
+RUN pip install --no-index --no-build-isolation -e ".[ingesters]"
 
 # Create and copy entrypoint script
 COPY docker/workers/entry.sh ./entry.sh
@@ -22,9 +25,12 @@ RUN chmod +x entry.sh
 
 # Create storage directory
 RUN mkdir -p /app/memory_files
+# Bots with a custom API URL must never reach the stack's own container networks.
+ENV MCP_BLOCK_CONTAINER_NETWORKS=1
 
 # Appliance checkouts are written root-only, and supervisord reads this as kb.
 COPY --chmod=0644 docker/ingest_hub/supervisor.conf /etc/supervisor/conf.d/supervisor.conf
+COPY --chmod=0644 docker/ingest_hub/exit_on_fatal.py ./exit_on_fatal.py
 COPY docker/ingest_hub/entry.sh ./supervisord_entry.sh
 RUN chmod +x supervisord_entry.sh
 

@@ -17,6 +17,7 @@ from celery.exceptions import Retry, TaskPredicate
 from sqlalchemy import or_
 from memory.common import embedding, qdrant
 from memory.common.access_control import apply_access_filter_to_query, uploader_access_filter
+from memory.common.db.connection import DBSession
 from memory.common.db.models import SourceItem, Chunk, item_event
 from memory.common.db.models.events import CAUSING_EVENT, caused_by_event
 from memory.common.discord import job_id_of, notify_task_failure
@@ -30,8 +31,7 @@ from memory.common.metrics import record_metric
 
 logger = logging.getLogger(__name__)
 
-# TypeVar for model classes (any SQLAlchemy model)
-T = TypeVar("T")
+T = TypeVar("T", bound=SourceItem)
 
 
 def chunk_ids_by_collection(chunks: Iterable[Chunk]) -> dict[str, list[str]]:
@@ -58,7 +58,7 @@ def delete_chunk_vectors(chunks: Iterable[Chunk]) -> None:
     delete_vectors(chunk_ids_by_collection(chunks))
 
 
-def clear_item_chunks(item: SourceItem, session) -> int:
+def clear_item_chunks(item: SourceItem, session: DBSession) -> int:
     """
     Delete all chunks for a source item from both Qdrant and PostgreSQL.
 
@@ -68,15 +68,16 @@ def clear_item_chunks(item: SourceItem, session) -> int:
 
     Returns:
         Number of chunks deleted
+
+    Raises:
+        IOError: Qdrant refused the delete. The rows stay, as dropping them
+            would orphan their vectors as duplicate search results.
     """
     if not item.chunks:
         return 0
 
     count = len(item.chunks)
-    try:
-        delete_chunk_vectors(item.chunks)
-    except IOError:
-        logger.exception("Error deleting chunks from Qdrant for item %s", item.id)
+    delete_chunk_vectors(item.chunks)
 
     # Delete from PostgreSQL. Iterate a snapshot — `item.chunks` is the
     # backing collection of the relationship, and the delete-orphan cascade
@@ -108,7 +109,7 @@ TASK_LOGGED_PARAMS: dict[str, list[str]] = {
 
 
 def find_readable_upload(
-    session,
+    session: DBSession,
     model: type[T],
     content_sha256: bytes,
     creator_id: int | None,
@@ -124,7 +125,7 @@ def find_readable_upload(
     hashes = [content_sha256]
     if creator_id is not None:
         hashes.append(hashlib.sha256(content_sha256 + f":{creator_id}".encode()).digest())
-    candidates = session.query(model).filter(model.sha256.in_(hashes))  # type: ignore[attr-defined]
+    candidates = session.query(model).filter(model.sha256.in_(hashes))
     access_filter = uploader_access_filter(session, creator_id, creator_scopes)
     readable = apply_access_filter_to_query(candidates, access_filter).first()
     if readable is not None:
@@ -132,9 +133,9 @@ def find_readable_upload(
     hidden_own = (
         session.query(model)
         .filter(
-            model.sha256 == content_sha256,  # type: ignore[attr-defined]
-            model.sensitivity == "hidden",  # type: ignore[attr-defined]
-            model.creator_id == creator_id,  # type: ignore[attr-defined]
+            model.sha256 == content_sha256,
+            model.sensitivity == "hidden",
+            model.creator_id == creator_id,
         )
         .first()
     )
@@ -152,7 +153,7 @@ def find_readable_upload(
 
 
 def check_content_exists(
-    session,
+    session: DBSession,
     model_class: type[T],
     **kwargs: Any,
 ) -> T | None:
@@ -230,7 +231,7 @@ def embed_source_item(
     """
     # Check if content should be embedded (e.g., not too short)
     if not source_item.should_embed:
-        source_item.embed_status = "SKIPPED"  # type: ignore
+        source_item.embed_status = "SKIPPED"
         logger.debug(
             f"Skipping embedding for {type(source_item).__name__}: "
             f"{getattr(source_item, 'title', 'unknown')} (should_embed=False)"
@@ -258,7 +259,7 @@ def embed_source_item(
         logger.warning(f"No chunks generated for {type(source_item).__name__} {source_item.id}")
         return 0
     source_item.chunks = chunks
-    source_item.embed_status = "QUEUED"  # type: ignore
+    source_item.embed_status = "QUEUED"
     return len(chunks)
 
 
@@ -392,7 +393,7 @@ def create_task_result(
 
 def process_content_item(
     item: SourceItem,
-    session,
+    session: DBSession,
     changes: list[str] | None = None,
     backfill: bool = False,
     actors: dict[str, list[str]] | None = None,
@@ -437,23 +438,34 @@ def process_content_item(
     if changes != []:
         session.add(item_event(session, item, changes, backfill, actors))
 
+    # An edited item keeps its old chunks until new ones replace them, so a failed
+    # re-embed leaves it searchable on its old text.
+    old_vectors = chunk_ids_by_collection(item.chunks)
     # Embedding API calls can outlast Postgres' idle_in_transaction_session_timeout,
     # which would kill the connection under the item, so commit before them.
     chunks_count = embed_source_item(item, session.commit)
     session.flush()
 
-    if not chunks_count:
-        # Reflect actual embed_status in task result
-        status = "skipped" if item.embed_status == "SKIPPED" else "failed"
+    if not chunks_count and item.embed_status != "SKIPPED":
         session.commit()
-        return create_task_result(item, status, content_length=getattr(item, "size", 0))
+        return create_task_result(item, "failed", content_length=getattr(item, "size", 0))
+
+    if not chunks_count:
+        # Unlike a failure this is the item's new state, and the edit may have
+        # removed text that the old chunks, or a summary of it still in a batch,
+        # would keep searchable.
+        item.chunks = []
+        item.summary_requests = []
+        session.commit()
+        drop_vectors(item, old_vectors)
+        return create_task_result(item, "skipped", content_length=getattr(item, "size", 0))
 
     # Commit DB changes first to ensure chunks are persisted.
     # This prevents orphaned vectors if we push to Qdrant but DB commit fails.
     # Status stays QUEUED to indicate processing is in progress but vectors
     # haven't been pushed to Qdrant yet. If process crashes here, items remain
     # QUEUED and can be retried.
-    item.embed_status = "QUEUED"  # type: ignore
+    item.embed_status = "QUEUED"
 
     # Keep chunks in memory before commit - after commit, SQLAlchemy expires
     # the relationship and reloads from DB, losing the transient vector attribute
@@ -472,8 +484,17 @@ def process_content_item(
         item.embed_failed(error_name(e))
         logger.exception("Failed to push embeddings to Qdrant")
     session.commit()
-
+    drop_vectors(item, old_vectors)
     return create_task_result(item, status, content_length=getattr(item, "size", 0))
+
+
+def drop_vectors(item: SourceItem, vectors: dict[str, list[str]]) -> None:
+    """Delete vectors whose chunk rows were already committed away; left alone
+    they would take search slots until the daily sweep."""
+    try:
+        delete_vectors(vectors)
+    except IOError:
+        logger.warning("Could not delete the old vectors of item %s", item.id)
 
 
 def extract_task_params(

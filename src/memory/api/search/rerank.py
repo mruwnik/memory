@@ -5,13 +5,13 @@ Reranking improves search precision by using a cross-encoder model that
 sees query and document together, rather than comparing embeddings separately.
 """
 
-import asyncio
 import logging
 from collections.abc import Sequence
 
 import voyageai
 
 from memory.common import embedding, settings
+from memory.api.search.embeddings import run_search_io
 from memory.api.search.types import chunk_score
 from memory.common.db.models import Chunk
 
@@ -112,10 +112,10 @@ async def rerank_chunks(
         return merge_no_content_chunks([], no_content_chunks)
 
     try:
-        vo = voyageai.Client(  # type: ignore[reportPrivateImportUsage]
+        vo = voyageai.Client(  # pyright: ignore[reportPrivateImportUsage]
             api_key=embedding.voyage_api_key(), timeout=rerank_timeout(len(documents))
         )
-        result = await asyncio.to_thread(
+        result = await run_search_io(
             vo.rerank,
             query=query,
             documents=documents,

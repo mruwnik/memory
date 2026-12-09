@@ -1,6 +1,6 @@
 """Tests for the deadlines MCP server."""
 
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta, timezone
 
 import pytest
 
@@ -16,8 +16,8 @@ from memory.api.MCP.servers.deadlines import (
     list_upcoming,
     upsert,
 )
+from memory.common import dates
 from memory.common.content_processing import create_content_hash
-from memory.common.db import connection as db_connection
 from memory.common.db.models import Deadline, Person, SourceItem, Team
 from memory.common.db.models.sources import Project, project_teams, team_members
 from tests.conftest import in_block, mcp_auth_context, unwrapped
@@ -50,16 +50,6 @@ class _Shim:
 
 create = _Shim(_create)
 update = _Shim(_update)
-
-
-@pytest.fixture(autouse=True)
-def reset_db_cache():
-    """Reset the cached database engine between tests."""
-    db_connection._engine = None
-    db_connection._session_factory = None
-    yield
-    db_connection._engine = None
-    db_connection._session_factory = None
 
 
 @pytest.fixture
@@ -231,10 +221,9 @@ async def test_fetch_returns_deadline(
 
 
 @pytest.mark.asyncio
-async def test_fetch_missing_returns_error(db_session, admin_session):
-    with mcp_auth_context(admin_session.token):
-        result = await get_fn(fetch)(deadline_id=99999)
-    assert "error" in result
+async def test_fetch_missing_raises(db_session, admin_session):
+    with mcp_auth_context(admin_session.token), pytest.raises(LookupError, match="not found"):
+        await get_fn(fetch)(deadline_id=99999)
 
 
 @pytest.mark.asyncio
@@ -348,6 +337,31 @@ async def test_list_upcoming_excludes_past(
     assert "past" not in titles_no_past
     assert "future" in titles_no_past
     assert "past" in titles_with_past
+
+
+@pytest.mark.parametrize(
+    "tz, now, today",
+    [
+        # 17:00 on 8 December in Los Angeles is already the 9th in UTC.
+        ("America/Los_Angeles", datetime(2026, 12, 9, 1, tzinfo=timezone.utc), "2026-12-08"),
+        # 08:00 on 9 December in Tokyo is still the 8th in UTC.
+        ("Asia/Tokyo", datetime(2026, 12, 8, 23, tzinfo=timezone.utc), "2026-12-09"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_list_upcoming_starts_from_the_users_today(
+    db_session, admin_user, admin_session, monkeypatch, tz, now, today
+):
+    admin_user.timezone = tz
+    db_session.commit()
+    monkeypatch.setattr(dates, "now_utc", lambda: now)
+    day = date.fromisoformat(today)
+    with mcp_auth_context(admin_session.token):
+        await get_fn(create)(title="yesterday", date=(day - timedelta(days=1)).isoformat())
+        await get_fn(create)(title="today", date=today)
+        result = unwrapped(await get_fn(list_upcoming)(days=1))["deadlines"]
+
+    assert [d["title"] for d in result] == ["today"]
 
 
 @pytest.mark.asyncio

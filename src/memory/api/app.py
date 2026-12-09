@@ -32,6 +32,7 @@ from memory.api.auth import (
     router as auth_router,
 )
 from memory.api.body_limit import BodySizeLimitMiddleware
+from memory.api.large_bodies import LargeBodySlotMiddleware
 from memory.api.identity import router as identity_router
 from memory.api.google_drive import router as google_drive_router
 from memory.api.request_limits import RequestRateLimitMiddleware
@@ -70,20 +71,37 @@ from memory.api.ingest import router as ingest_router
 from memory.api.MCP.base import mcp
 from memory.api.web_ui import WebUIMiddleware
 from memory.api.safety import validate_disable_auth_safety
+from memory.common.one_line_logs import keep_records_on_one_line
 
 logger = logging.getLogger(__name__)
 # Celery's record format, so tools/ops/logs.sh finds the api's errors the same way.
 logging.basicConfig(format="[%(asctime)s: %(levelname)s/%(name)s] %(message)s")
+# uvicorn set up its own loggers before importing the app.
+for name in ("", "uvicorn", "uvicorn.access"):
+    keep_records_on_one_line(logging.getLogger(name))
 
 
-def is_passing_health_check(record: logging.LogRecord) -> bool:
-    """uvicorn access records carry (client, method, path, http_version, status)."""
+def redact_access_record(record: logging.LogRecord) -> bool:
+    """Keep only the first segment of an access record's path, and drop passing health checks.
+
+    uvicorn access records carry (client, method, path, http_version, status). Paths and
+    queries hold OAuth codes and states, poll share slugs and ids; the first segment is
+    always a fixed route prefix, which is enough to tell the API, MCP and web UI apart.
+    """
     args = record.args
-    return isinstance(args, tuple) and len(args) == 5 and args[2] == "/health" and args[4] == 200
+    if not (isinstance(args, tuple) and len(args) == 5):
+        return True
+    client, method, path, http_version, status = args
+    head, more, _ = str(path).split("?")[0].lstrip("/").partition("/")
+    prefix = f"/{head}"
+    # The container healthcheck polls /health every 15s; only failures are worth a line.
+    if prefix == "/health" and not more and status == 200:
+        return False
+    record.args = (client, method, prefix + ("/…" if more else ""), http_version, status)
+    return True
 
 
-# The container healthcheck polls /health every 15s; only failures are worth a line.
-logging.getLogger("uvicorn.access").addFilter(lambda r: not is_passing_health_check(r))
+logging.getLogger("uvicorn.access").addFilter(redact_access_record)
 
 
 # Refuse to boot when DISABLE_AUTH is set in a production-shaped
@@ -271,6 +289,8 @@ async def validation_exception_handler(request: Request, exc: RequestValidationE
     )
 
 
+# Inside auth, so only authenticated uploads (or /ingest/upload's token check) take a slot.
+app.add_middleware(LargeBodySlotMiddleware)
 app.add_middleware(AuthenticationMiddleware)
 # Outside auth, so no route buffers more than its cap before credentials are checked.
 app.add_middleware(BodySizeLimitMiddleware)
@@ -278,15 +298,7 @@ app.add_middleware(BodySizeLimitMiddleware)
 # any body is counted or credential looked up.
 app.add_middleware(RequestRateLimitMiddleware)
 app.add_middleware(WebUIMiddleware, router=app.router)
-# Configure CORS with specific origin to prevent CSRF attacks.
-# allow_credentials=True requires specific origins, not wildcards.
-#
-# `http://localhost:5173` is the Vite dev server. It used to be hard-coded
-# into the production allow-list, which lets any locally-running attacker
-# JS (a different `npm run dev`, a malicious VS Code preview, a DNS-rebound
-# site) make credentialed cross-origin requests against prod and read
-# the response body. Gate it on `ALLOW_LOCALHOST_CORS=true` so dev
-# workflows still work but production environments default closed.
+# allow_credentials=True requires specific origins, not wildcards; dev origins: see ALLOW_LOCALHOST_CORS.
 _cors_origins: list[str] = [settings.SERVER_URL]
 if settings.ALLOW_LOCALHOST_CORS:
     _cors_origins.extend(settings.LOCALHOST_CORS_ORIGINS)
@@ -388,7 +400,7 @@ async def serve_report(
     file_path = validate_path_within_directory(settings.REPORT_STORAGE_DIR, path)
 
     if not file_path.is_file():
-        raise HTTPException(status_code=404, detail="Report not found")
+        raise HTTPException(status_code=404, detail="File not found")
 
     # Per-report access control - require a DB record for every served file.
     # Report.filename is FILE_STORAGE_DIR-relative (matches every other
@@ -396,13 +408,14 @@ async def serve_report(
     try:
         filename = paths.to_db_filename(file_path)
     except ValueError:
-        raise HTTPException(status_code=404, detail="Report not found")
+        raise HTTPException(status_code=404, detail="File not found")
     report = db.query(Report).filter(Report.filename == filename).one_or_none()
     if not report:
-        raise HTTPException(status_code=404, detail="Report not found")
+        raise HTTPException(status_code=404, detail="File not found")
     project_roles = get_user_project_roles(db, user) if not has_admin_scope(user) else {}
+    # Answered like a missing report, so names can't be probed.
     if not user_can_access(user, report, project_roles):
-        raise HTTPException(status_code=403, detail="Access denied")
+        raise HTTPException(status_code=404, detail="File not found")
 
     mime_type = guess_mime_type(file_path)
     if download or mime_type not in ("text/html", "application/xhtml+xml"):
@@ -462,8 +475,6 @@ async def serve_file(
         get_accessible_source_item_by_filename(db, user, relative)
     except FileNotFoundError:
         raise HTTPException(status_code=404, detail="File not found")
-    except PermissionError:
-        raise HTTPException(status_code=403, detail="Access denied")
 
     return stored_file_response(file_path, download)
 

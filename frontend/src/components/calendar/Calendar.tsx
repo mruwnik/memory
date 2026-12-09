@@ -566,17 +566,6 @@ const Calendar = () => {
                     </div>
                   )}
 
-                  {selectedAttendee.person.tags && selectedAttendee.person.tags.length > 0 && (
-                    <div>
-                      <div className="text-xs text-slate-500 mb-1">Tags</div>
-                      <div className="flex flex-wrap gap-1">
-                        {selectedAttendee.person.tags.map((tag, i) => (
-                          <Badge key={i} tone="primary">{tag}</Badge>
-                        ))}
-                      </div>
-                    </div>
-                  )}
-
                 </div>
               ) : (
                 <div className="text-center py-4">

@@ -7,17 +7,17 @@ from datetime import datetime
 from typing import Any
 
 from fastmcp import FastMCP
-from sqlalchemy import desc, or_
+from sqlalchemy import desc
 from sqlalchemy.orm import joinedload
 from fastmcp.server.dependencies import get_access_token
 
 from memory.agents.subscription_input import new_tag, preamble, untrusted
 from memory.api.MCP.access import (
     build_mcp_user_access_filter,
-    fetch_user_by_token,
     get_mcp_current_user,
+    user_id_for_token,
 )
-from memory.api.MCP.visibility import READ_ONLY, require_scopes, visible_when
+from memory.api.MCP.visibility import READ_ONLY, require_scopes, user_has, visible_when
 from memory.common import discord as discord_client
 from memory.common import settings
 from memory.common.access_control import UserProxy, apply_access_filter_to_query, has_admin_scope
@@ -97,7 +97,7 @@ def fetch_channels(
         servers = fetch_servers(session, user_id=None if has_admin_scope(caller) else caller.id)
         match = next((s for s in servers if server in (str(s.id), s.name)), None)
         if match is None:
-            return {"untrusted": preamble(tag), "channels": [], "count": 0, "error": f"Server '{server}' not found"}
+            raise LookupError(f"Server '{server}' not found")
         query = query.filter(DiscordChannel.server_id == match.id)
     if not include_dms:
         query = query.filter(DiscordChannel.channel_type.notin_(DM_CHANNEL_TYPES))
@@ -108,22 +108,9 @@ def fetch_channels(
     return {"untrusted": preamble(tag), "channels": channels, "count": len(channels)}
 
 
-async def has_discord_bots(user_info: dict, session: DBSession | None) -> bool:
-    """Visibility checker: only show Discord tools if user has authorized bots."""
-    token = user_info.get("token")
-    if not token:
-        return False
-
-    def _check() -> bool:
-        # Create our own session to avoid threading issues with passed session
-        with make_session() as local_session:
-            user = fetch_user_by_token(local_session, token)
-            if not user:
-                return False
-            # Check if user has any authorized Discord bots
-            return len(user.discord_bots) > 0
-
-    return await asyncio.to_thread(_check)
+has_discord_bots = user_has(
+    lambda session, user_id: session.query(DiscordBot.id).filter_by(created_by_user_id=user_id).first() is not None
+)
 
 
 def _get_user_and_bots(session: DBSession) -> tuple[int, list[DiscordBot]]:
@@ -132,11 +119,11 @@ def _get_user_and_bots(session: DBSession) -> tuple[int, list[DiscordBot]]:
     if not access_token:
         raise ValueError("Not authenticated")
 
-    user = fetch_user_by_token(session, access_token.token)
-    if not user:
+    user_id = user_id_for_token(session, access_token.token)
+    if user_id is None:
         raise ValueError("User not found")
 
-    return user.id, list(user.discord_bots)
+    return user_id, get_user_bots(session, user_id)
 
 
 def _get_default_bot(session: DBSession) -> DiscordBot:
@@ -185,8 +172,8 @@ def channel_senders(session: DBSession, channel: DiscordChannel) -> list[int]:
     A server channel takes the caller's bots verified in its server; a
     serverless channel (a DM) takes its own bot, if the caller owns it.
     """
-    user_id, _ = _get_user_and_bots(session)
-    own = [bot.id for bot in get_user_bots(session, user_id)]
+    _, bots = _get_user_and_bots(session)
+    own = [bot.id for bot in bots]
     if channel.server_id is None and channel.bot_id is None:
         return own
     if channel.server_id is None:
@@ -266,9 +253,8 @@ def resolve_discord_user(
         discord_id = _to_snowflake(user_id)
         return str(discord_id) if caller_can_see_discord_user(session, caller, discord_id) else None
 
-    matches = session.query(DiscordUser.id).filter(
-        or_(DiscordUser.username == username, DiscordUser.display_name == username)
-    )
+    # Usernames are unique on Discord; display names are anyone's to choose.
+    matches = session.query(DiscordUser.id).filter(DiscordUser.username == username)
     return next(
         (str(m.id) for m in matches if caller_can_see_discord_user(session, caller, m.id)),
         None,

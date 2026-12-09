@@ -170,7 +170,7 @@ async def test_on_call_tool_user_info_error(mock_context):
 
     with patch("memory.api.MCP.metrics_middleware.record_metric") as mock_record:
         # Should not raise despite user info error
-        result = await middleware.on_call_tool(mock_context, call_next)  # type: ignore[arg-type]
+        result = await middleware.on_call_tool(mock_context, call_next)
 
         assert result is mock_result
         mock_record.assert_called_once()

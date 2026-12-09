@@ -103,7 +103,7 @@ def test_serve_report_rejects_paths_outside_reports_dir(
 
 
 def test_serve_report_access_denied(client: TestClient, db_session):
-    """Report with restricted access returns 403 for unauthorized user."""
+    """A report the caller can't read answers like a missing one, so names can't be probed."""
     html_file = settings.REPORT_STORAGE_DIR / "restricted.html"
     html_file.write_text("<h1>Secret</h1>")
 
@@ -125,8 +125,11 @@ def test_serve_report_access_denied(client: TestClient, db_session):
         patch("memory.api.app.get_user_project_roles", return_value={}),
     ):
         response = client.get("/reports/restricted.html")
+    missing = client.get("/reports/no-such-report.html")
 
-    assert response.status_code == 403
+    assert (response.status_code, response.json()) == (missing.status_code, missing.json()) == (
+        404, {"detail": "File not found"}
+    )
 
 
 def add_report_file(db_session, name: str, body: bytes):

@@ -1,6 +1,6 @@
 import { describe, it, expect, vi } from 'vitest'
-import { renderWithUser, screen } from '@/test/utils'
-import { AccessSelects, ProjectField, ScheduleButton, SyncScheduleFields } from './shared'
+import { renderWithUser, screen, waitFor } from '@/test/utils'
+import { AccessSelects, CollectSelect, ProjectField, ScheduleButton, SyncScheduleFields, useBusy } from './shared'
 
 const projects = [{ id: 3, title: 'Alpha', repo_path: 'o/alpha' }]
 
@@ -12,6 +12,14 @@ describe('ProjectField', () => {
     renderWithUser(<ProjectField hint="h" value={undefined} projects={projects} onChange={() => {}} />, { modules })
     expect(screen.queryAllByLabelText('Project')).toHaveLength(count)
   })
+
+  it.each([
+    [3, 'Alpha (o/alpha)'],
+    [42, 'Project #42'],
+  ])('shows project %i as selected even when it is not among the options', (value, shown) => {
+    renderWithUser(<ProjectField hint="h" value={value} projects={projects} onChange={() => {}} />, { modules: new Set(['teams']) })
+    expect(screen.getByRole('option', { selected: true })).toHaveTextContent(shown)
+  })
 })
 
 describe('AccessSelects', () => {
@@ -20,11 +28,62 @@ describe('AccessSelects', () => {
     ['off', new Set<string>(), 0],
   ])('keeps sensitivity and gates the project select while teams is %s', (_state, modules, count) => {
     renderWithUser(
-      <AccessSelects projectId={undefined} sensitivity="basic" projects={projects} disabled={false} onChange={() => {}} />,
+      <AccessSelects projectId={undefined} sensitivity="basic" projects={projects} onChange={() => {}} />,
       { modules },
     )
     expect(screen.getByLabelText('Sensitivity')).toBeInTheDocument()
     expect(screen.queryAllByLabelText('Project')).toHaveLength(count)
+  })
+})
+
+describe('inline row selects', () => {
+  it('saves only the value the user settles on', async () => {
+    const onChange = vi.fn()
+    const { user } = renderWithUser(<AccessSelects projectId={undefined} sensitivity="basic" projects={projects} onChange={onChange} />)
+    const select = screen.getByLabelText('Sensitivity')
+    await user.selectOptions(select, 'internal')
+    await user.selectOptions(select, 'confidential')
+    expect(onChange).not.toHaveBeenCalled()
+    expect(select).toHaveValue('confidential')
+
+    await waitFor(() => expect(onChange).toHaveBeenCalled())
+    expect(onChange.mock.calls).toEqual([[{ sensitivity: 'confidential' }]])
+  })
+
+  it('saves at once when focus leaves', async () => {
+    const onChange = vi.fn()
+    const { user } = renderWithUser(<CollectSelect value={null} inherited onChange={onChange} />)
+    await user.selectOptions(screen.getByLabelText('Collect messages'), 'skip')
+    await user.tab()
+    expect(onChange.mock.calls).toEqual([[false]])
+  })
+
+  // Channel and chat rows save through useBusy, which must pass a failure on.
+  const BusyRow = ({ save }: { save: () => Promise<unknown> }) => {
+    const [busy, run] = useBusy(save)
+    return <CollectSelect value={null} inherited busy={busy} onChange={run} />
+  }
+
+  const direct = (save: () => Promise<unknown>) => <CollectSelect value={null} inherited onChange={save} />
+  const throughUseBusy = (save: () => Promise<unknown>) => <BusyRow save={save} />
+
+  it.each([
+    ['rejects', () => Promise.reject(new Error('refused')), direct],
+    ['resolves false', () => Promise.resolve(false), direct],
+    ['resolves false through useBusy', () => Promise.resolve(false), throughUseBusy],
+  ])('shows the saved value again when the save %s', async (_how, save, row) => {
+    const { user } = renderWithUser(row(save))
+    const select = screen.getByLabelText('Collect messages')
+    await user.selectOptions(select, 'skip')
+    await user.tab()
+    await waitFor(() => expect(select).toHaveValue('inherit'))
+  })
+
+  it('stays usable while a save is in flight', () => {
+    renderWithUser(<CollectSelect value={null} inherited busy onChange={vi.fn()} />)
+    const select = screen.getByLabelText('Collect messages')
+    expect(select).toBeEnabled()
+    expect(select).toHaveAttribute('aria-busy', 'true')
   })
 })
 

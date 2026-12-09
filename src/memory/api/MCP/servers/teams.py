@@ -8,8 +8,10 @@ from typing import Any
 from fastmcp import FastMCP
 from sqlalchemy import Text, cast, or_, select
 from sqlalchemy.dialects.postgresql import ARRAY as PG_ARRAY
+from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.orm import Session, scoped_session, selectinload
 
+from memory.agents.mcp_client import refuse_in_run
 from memory.api.MCP.access import get_mcp_current_user
 from memory.api.MCP.audit import audit_call
 from memory.api.MCP.visibility import READ_ONLY, require_scopes, visible_when
@@ -26,7 +28,7 @@ from memory.common.db.models import (
     Project,
     Team,
 )
-from memory.common.people import find_or_create_person, find_person
+from memory.common.people import find_person
 from memory.common.db.models.sources import (
     GithubRepo,
     team_members,
@@ -47,6 +49,14 @@ def resolve_person(
     if isinstance(identifier, int) or (isinstance(identifier, str) and identifier.isdigit()):
         return session.query(Person).filter(Person.id == int(identifier)).first()
     return find_person(session, str(identifier))
+
+
+def team_roles(session: Session | scoped_session[Session], team_id: int) -> dict[int, str]:
+    """Each member's role in the team, by person id."""
+    rows = session.execute(
+        select(team_members.c.person_id, team_members.c.role).where(team_members.c.team_id == team_id)
+    )
+    return {row.person_id: row.role for row in rows}
 
 
 def team_to_dict(
@@ -99,6 +109,12 @@ def team_to_dict(
     return result
 
 
+def find_team(query: Any, team: str | int) -> Team | None:
+    """The team with this id, else this slug: a slug may be all digits too."""
+    found = query.filter(Team.id == int(team)).first() if str(team).isdigit() else None
+    return found or query.filter(Team.slug == str(team)).first()
+
+
 def person_summary(person: Person) -> dict[str, Any]:
     """Brief person summary for team membership responses."""
     return {
@@ -106,6 +122,7 @@ def person_summary(person: Person) -> dict[str, Any]:
         "identifier": person.identifier,
         "display_name": person.display_name,
         "contributor_status": person.contributor_status,
+        "has_account": person.user_id is not None,
     }
 
 
@@ -207,6 +224,7 @@ async def upsert(
     owner: str | int | None = _UNSET,
     members: list[str] | None = None,
     is_active: bool | None = None,
+    create_only: bool = False,
 ) -> dict:
     """
     Create or update a team.
@@ -217,21 +235,28 @@ async def upsert(
               that belongs to a team with a different name is refused.
         description: Optional description of the team's purpose
         tags: Tags for categorization (e.g., ["engineering", "core"])
-        owner: Person responsible for this team - can be person identifier or ID.
-               Set to null to clear the owner.
-        members: If provided, set team to exactly these members.
-                 Pass [] to remove all members. Pass None to leave unchanged.
+        owner: Person responsible for this team: their id, identifier, email, name
+               or alias. Set to null to clear the owner.
+        members: If provided, set team to exactly these members, as new members
+                 with role "member". Each entry is a person's id, identifier, email,
+                 name or alias; if any matches no one, nothing changes (create people
+                 with people_upsert first). Pass [] to remove all members, None to
+                 leave them unchanged.
         is_active: Active status (set to false to archive team)
+        create_only: Fail instead of updating when a team with the slug exists
 
-    If a team with the slug exists it is updated, otherwise created.
+    If a team with the slug exists it is updated, otherwise created. A non-admin
+    who creates a team leads it (added if `members` leaves them out), which is
+    what lets them change it later; they need a person record linked to their account.
 
     Returns:
         Dict with team data and membership changes
     """
+    refuse_in_run()
     derived_slug = not slug
     slug = slug or make_slug(name)
     if not slug:
-        return {"error": "Can't derive a slug from this name: pass `slug` explicitly"}
+        raise ValueError("Can't derive a slug from this name: pass `slug` explicitly")
 
     logger.info(f"MCP: Upserting team: {slug}")
 
@@ -246,7 +271,7 @@ async def upsert(
     with make_session() as session:
         user = get_mcp_current_user(session)
         if not user:
-            return {"error": "Not authenticated"}
+            raise PermissionError("Not authenticated")
 
         # For existing teams, require lead/admin to prevent arbitrary modification.
         # (Creating a new team is allowed for any teams:write user.)
@@ -254,16 +279,25 @@ async def upsert(
         if not existing_team and derived_slug:
             existing_team = find_team_by_unfolded_slug(session, name)
             slug = existing_team.slug if existing_team else slug
+        if existing_team and create_only:
+            raise ValueError(f"A team with the slug '{existing_team.slug}' already exists")
         if existing_team and derived_slug and not same_team_name(existing_team.name, name):
-            return {
-                "error": f"The slug '{slug}' derived from this name belongs to a team with "
+            raise ValueError(
+                f"The slug '{slug}' derived from this name belongs to a team with "
                 "another name: pass `slug` explicitly to create a new team, or that "
                 "team's slug to update it"
-            }
+            )
+        caller_role = None
+        creator = None
         if existing_team:
             caller_role = get_caller_team_role(session, user, existing_team.id)
             if caller_role not in ("lead", "admin"):
-                return {"error": "Only team leads and admins can modify an existing team"}
+                raise PermissionError("Only team leads and admins can modify an existing team")
+        elif not has_admin_scope(user):
+            # A non-admin can only reach a team through its membership, so they must lead it.
+            creator = session.query(Person).filter(Person.user_id == user.id).first()
+            if creator is None:
+                raise ValueError("Your account has no person record to lead the team: ask an admin to link one")
 
         # Resolve owner: _UNSET = skip, None = clear, str/int = resolve person
         owner_id: int | None = 0  # 0 = skip
@@ -271,10 +305,9 @@ async def upsert(
             owner_id = None  # Explicitly clear
         elif owner is not _UNSET:
             owner_person = resolve_person(session, owner)
-            if owner_person:
-                owner_id = owner_person.id
-            else:
-                result["warnings"].append(f"Owner not found: {owner}")
+            if not owner_person:
+                raise LookupError(f"Owner not found: {owner}")
+            owner_id = owner_person.id
 
         team, action = upsert_team_record(session, slug, name, description, tags, is_active, owner_id)
         result["action"] = action
@@ -291,7 +324,12 @@ async def upsert(
                 .first()
             )
             if team:
-                result["membership_changes"] = set_team_members(session, team, members, user.id)
+                # Its OutrankedRemoval/UnknownMembers propagate, so make_session
+                # rolls back the team record changes too.
+                result["membership_changes"] = set_team_members(session, team, members, caller_role)
+
+        if creator is not None:
+            make_lead(session, team_id, creator.id)
 
         session.commit()
 
@@ -308,45 +346,47 @@ async def upsert(
     return result
 
 
+class OutrankedRemoval(ValueError):
+    pass
+
+
+class UnknownMembers(ValueError):
+    pass
+
+
 def set_team_members(
     session: Session | scoped_session[Session],
     team: Team,
     member_identifiers: list[str],
-    creator_id: int | None,
+    caller_role: str | None,
 ) -> dict[str, Any]:
     """Set team to exactly these members.
 
-    Returns dict with added/removed counts and any warnings.
+    Raises, before changing membership, UnknownMembers if an identifier matches no
+    Person, and OutrankedRemoval if that would remove a member whose role outranks
+    ``caller_role``. Returns dict with added/removed counts and any warnings.
     """
     current_member_list = list(team.members)
     current_member_ids = {p.id for p in current_member_list}
 
-    # Resolve target identifiers to Person records (using fuzzy matching)
-    target_people: dict[int, Person] = {}  # person_id -> Person
-    result: dict[str, Any] = {
-        "added": [],
-        "removed": [],
-        "created_people": [],
-        "warnings": [],
-    }
-    for identifier in member_identifiers:
-        person, was_created = find_or_create_person(
-            session, name=identifier, create_if_missing=True, creator_id=creator_id
+    resolved = {identifier: resolve_person(session, identifier) for identifier in member_identifiers}
+    if unknown := [identifier for identifier, person in resolved.items() if person is None]:
+        raise UnknownMembers(
+            f"No person matches {', '.join(unknown)}: use a person's id, identifier, email, "
+            "name or alias (people_upsert creates new people)"
         )
-        if not person:
-            result["warnings"].append(f"Could not find or create person for '{identifier}'")
-            continue
-        if was_created:
-            result["created_people"].append(identifier)
-        else:
-            logger.info(
-                "Fuzzy matched '%s' -> person '%s' (id=%s)",
-                identifier, person.identifier, person.id,
-            )
-        target_people[person.id] = person
+    target_people = {person.id: person for person in resolved.values() if person is not None}
+    result: dict[str, Any] = {"added": [], "removed": [], "warnings": []}
 
     to_add_ids = set(target_people) - current_member_ids
     to_remove_ids = current_member_ids - set(target_people)
+
+    roles = team_roles(session, team.id)
+    if outranked := [
+        p.identifier for p in current_member_list
+        if p.id in to_remove_ids and outranks(roles.get(p.id), caller_role)
+    ]:
+        raise OutrankedRemoval(f"Can't remove {', '.join(outranked)}: their team role outranks yours")
 
     for person in current_member_list:
         if person.id in to_remove_ids:
@@ -383,12 +423,12 @@ async def fetch(
         include_projects: Whether to include project list (default: false)
 
     Returns:
-        Team data with optional member and project lists, or error if not found/accessible
+        Team data with optional member and project lists, raising LookupError if not found/accessible
     """
     with make_session() as session:
         user = get_mcp_current_user(session)
         if not user:
-            return {"error": "Not authenticated"}
+            raise PermissionError("Not authenticated")
 
         query = session.query(Team).options(
             selectinload(Team.members),
@@ -401,22 +441,12 @@ async def fetch(
         if include_projects:
             query = query.options(selectinload(Team.projects))
 
-        if isinstance(team, int) or (isinstance(team, str) and team.isdigit()):
-            team_obj = query.filter(Team.id == int(team)).first()
-        else:
-            team_obj = query.filter(Team.slug == team).first()
+        team_obj = find_team(query, team)
 
         if not team_obj:
-            return {"error": f"Team not found: {team}"}
+            raise LookupError(f"Team not found: {team}")
 
-        # Fetch member roles from junction table if including members
-        member_roles: dict[int, str] | None = None
-        if include_members:
-            role_query = session.execute(
-                select(team_members.c.person_id, team_members.c.role)
-                .where(team_members.c.team_id == team_obj.id)
-            )
-            member_roles = {row.person_id: row.role for row in role_query}
+        member_roles = team_roles(session, team_obj.id) if include_members else None
 
         return {
             "team": team_to_dict(
@@ -452,7 +482,7 @@ async def list_all(
     with make_session() as session:
         user = get_mcp_current_user(session)
         if not user:
-            return {"error": "Not authenticated"}
+            raise PermissionError("Not authenticated")
 
         query = session.query(Team).options(
             selectinload(Team.members),
@@ -504,58 +534,52 @@ async def team_add_member(
         person: Person identifier or ID
         role: Team role - "member", "lead", or "admin" (default: "member")
 
+    A person already in the team keeps their role: to change it, remove them and
+    add them again with the new one.
+
     Returns:
-        Result, or error if team not found/accessible
+        Result; raises LookupError if the team is not found/accessible
     """
+    refuse_in_run()
     logger.info(f"MCP: Adding {person} to team {team}")
 
     if role not in ("member", "lead", "admin"):
-        return {"error": f"Invalid role: {role}. Must be 'member', 'lead', or 'admin'"}
+        raise ValueError(f"Invalid role: {role}. Must be 'member', 'lead', or 'admin'")
 
     with make_session() as session:
         user = get_mcp_current_user(session)
         if not user:
-            return {"error": "Not authenticated"}
+            raise PermissionError("Not authenticated")
 
         # Find team with access control
         query = filter_teams_query(session, user, session.query(Team).options(selectinload(Team.members)))
 
-        if isinstance(team, int) or (isinstance(team, str) and team.isdigit()):
-            team_obj = query.filter(Team.id == int(team)).first()
-        else:
-            team_obj = query.filter(Team.slug == team).first()
+        team_obj = find_team(query, team)
 
         if not team_obj:
-            return {"error": f"Team not found: {team}"}
+            raise LookupError(f"Team not found: {team}")
 
         # Find person
         person_obj = resolve_person(session, person)
 
         if not person_obj:
-            return {"error": f"Person not found: {person}"}
+            raise LookupError(f"Person not found: {person}")
 
         # Verify caller has lead/admin role in the team — members cannot add others.
         # Admins (has_admin_scope) are implicitly "admin" and always pass.
         caller_role = get_caller_team_role(session, user, team_obj.id)
         if caller_role not in ("lead", "admin"):
-            return {"error": "Only team leads and admins can add members"}
+            raise PermissionError("Only team leads and admins can add members")
 
-        # Verify caller cannot assign a role higher than their own.
-        caller_rank = _ROLE_RANK.get(caller_role, -1)
-        target_rank = _ROLE_RANK.get(role, -1)
-        if target_rank > caller_rank:
-            return {
-                "error": (
-                    f"Cannot assign role '{role}' — "
-                    f"your team role is '{caller_role}'"
-                )
-            }
+        if outranks(role, caller_role):
+            raise PermissionError(f"Cannot assign role '{role}' — your team role is '{caller_role}'")
 
         # Check if already a member
         if person_obj in team_obj.members:
             return {
                 "success": True,
-                "message": f"{person_obj.identifier} is already a member of {team_obj.slug}",
+                "message": f"{person_obj.identifier} is already a member of {team_obj.slug}; "
+                "their role is unchanged",
                 "already_member": True,
             }
 
@@ -593,36 +617,34 @@ async def team_remove_member(
         person: Person identifier or ID
 
     Returns:
-        Result, or error if team not found/accessible
+        Result; raises LookupError if the team is not found/accessible
     """
+    refuse_in_run()
     logger.info(f"MCP: Removing {person} from team {team}")
 
     with make_session() as session:
         user = get_mcp_current_user(session)
         if not user:
-            return {"error": "Not authenticated"}
+            raise PermissionError("Not authenticated")
 
         # Find team with access control
         query = filter_teams_query(session, user, session.query(Team).options(selectinload(Team.members)))
 
-        if isinstance(team, int) or (isinstance(team, str) and team.isdigit()):
-            team_obj = query.filter(Team.id == int(team)).first()
-        else:
-            team_obj = query.filter(Team.slug == team).first()
+        team_obj = find_team(query, team)
 
         if not team_obj:
-            return {"error": f"Team not found: {team}"}
+            raise LookupError(f"Team not found: {team}")
 
         # Verify caller has lead/admin role before removing members.
         caller_role = get_caller_team_role(session, user, team_obj.id)
         if caller_role not in ("lead", "admin"):
-            return {"error": "Only team leads and admins can remove members"}
+            raise PermissionError("Only team leads and admins can remove members")
 
         # Find person
         person_obj = resolve_person(session, person)
 
         if not person_obj:
-            return {"error": f"Person not found: {person}"}
+            raise LookupError(f"Person not found: {person}")
 
         # Check if member
         if person_obj not in team_obj.members:
@@ -631,6 +653,14 @@ async def team_remove_member(
                 "message": f"{person_obj.identifier} is not a member of {team_obj.slug}",
                 "was_not_member": True,
             }
+
+        target_role = session.execute(
+            select(team_members.c.role).where(
+                team_members.c.team_id == team_obj.id, team_members.c.person_id == person_obj.id
+            )
+        ).scalar_one()
+        if outranks(target_role, caller_role):
+            raise PermissionError(f"Can't remove a team {target_role} — your team role is '{caller_role}'")
 
         # Remove from team
         team_obj.members.remove(person_obj)
@@ -662,23 +692,28 @@ async def project_list_access(
     project: int | str,
 ) -> dict:
     """
-    List all people who can access a project (through team membership).
+    List the people a project's teams give access to it.
+
+    Only team membership is counted: users with the admin scope (who see every
+    project), and people who see single items because they created them or are
+    linked to them, are not listed. A person grants access only through a user
+    account, so each carries `has_account`; one without can read nothing.
 
     Args:
         project: Project ID or slug
 
     Returns:
-        Teams with their members, and aggregate list of all people with access,
-        or error if project not found/accessible
+        Teams with their members, and aggregate list of the people on them,
+        raising LookupError if the project is not found/accessible
     """
     with make_session() as session:
         user = get_mcp_current_user(session)
         if not user:
-            return {"error": "Not authenticated"}
+            raise PermissionError("Not authenticated")
 
         project_obj = find_project_with_access(session, user, project)
         if not project_obj:
-            return {"error": f"Project not found: {project}"}
+            raise LookupError(f"Project not found: {project}")
 
         # Collect all people with access
         people_with_access: dict[int, Person] = {}
@@ -707,6 +742,18 @@ async def project_list_access(
 
 # Role ordering for privilege checks — higher index = higher privilege.
 _ROLE_RANK = {"member": 0, "lead": 1, "admin": 2}
+
+
+def outranks(role: str | None, other: str | None) -> bool:
+    return _ROLE_RANK.get(role or "", -1) > _ROLE_RANK.get(other or "", -1)
+
+
+def make_lead(session: Session | scoped_session[Session], team_id: int, person_id: int) -> None:
+    session.execute(
+        pg_insert(team_members)
+        .values(team_id=team_id, person_id=person_id, role="lead")
+        .on_conflict_do_update(index_elements=["team_id", "person_id"], set_={"role": "lead"})
+    )
 
 
 def get_caller_team_role(

@@ -1,8 +1,8 @@
-import { useCallback } from 'react'
+import { useMemo } from 'react'
 import { useAuth } from './useAuth'
 import type { SlackAppSetupState } from './useSlackWizard'
 import type { LLMKeyChoice, LLMKeyView, PushHealth, SyncStatus } from './useSources'
-import { apiError } from './apiError'
+import { apiError, apiJson, apiSend, JsonRequest } from './apiError'
 
 // Types for Slack Workspaces
 export interface SlackWorkspaceApp extends PushHealth {
@@ -73,104 +73,29 @@ export interface SlackChannelUpdate {
   sensitivity?: 'public' | 'basic' | 'internal' | 'confidential'
 }
 
-// Types for Slack Users
-export interface SlackUser {
-  id: string
-  workspace_id: string
-  username: string
-  display_name: string | null
-  real_name: string | null
-  email: string | null
-  is_bot: boolean
-  system_user_id: number | null
-  person_id: number | null
-  person_identifier: string | null
-}
-
 export const useSlack = () => {
   const { apiCall } = useAuth()
+  return useMemo(() => {
+    const json = <T,>(path: string, fallback: string, request?: JsonRequest) => apiJson<T>(apiCall, path, fallback, request)
+    const send = (path: string, fallback: string, request?: JsonRequest) => apiSend(apiCall, path, fallback, request)
+    return {
+      // Workspace Operations
+      listWorkspaces: (userId?: number) => json<SlackWorkspace[]>('/slack/workspaces', 'Failed to fetch Slack workspaces', { userId }),
+      getWorkspace: (workspaceId: string) => json<SlackWorkspace>(`/slack/workspaces/${workspaceId}`, 'Failed to fetch workspace'),
+      updateWorkspace: (workspaceId: string, data: SlackWorkspaceUpdate) => json<SlackWorkspace>(`/slack/workspaces/${workspaceId}`, 'Failed to update workspace', { method: 'PATCH', body: data }),
+      deleteWorkspace: (workspaceId: string) => send(`/slack/workspaces/${workspaceId}`, 'Failed to disconnect workspace', { method: 'DELETE' }),
+      triggerSync: (workspaceId: string) => json<{ status: string }>(`/slack/workspaces/${workspaceId}/sync`, 'Failed to trigger sync', { method: 'POST' }),
 
-  // === Workspace Operations ===
-
-  const listWorkspaces = useCallback(async (userId?: number): Promise<SlackWorkspace[]> => {
-    const params = userId !== undefined ? `?user_id=${userId}` : ''
-    const response = await apiCall(`/slack/workspaces${params}`)
-    if (!response.ok) throw await apiError(response, 'Failed to fetch Slack workspaces')
-    return response.json()
+      // Channel Operations
+      listChannels: async (workspaceId: string, channelType?: string): Promise<SlackChannel[]> => {
+        const url = channelType
+          ? `/slack/workspaces/${workspaceId}/channels?channel_type=${channelType}`
+          : `/slack/workspaces/${workspaceId}/channels`
+        const response = await apiCall(url)
+        if (!response.ok) throw await apiError(response, 'Failed to fetch channels')
+        return response.json()
+      },
+      updateChannel: (channelId: string, data: SlackChannelUpdate) => json<SlackChannel>(`/slack/channels/${channelId}`, 'Failed to update channel', { method: 'PATCH', body: data }),
+    }
   }, [apiCall])
-
-  const getWorkspace = useCallback(async (workspaceId: string): Promise<SlackWorkspace> => {
-    const response = await apiCall(`/slack/workspaces/${workspaceId}`)
-    if (!response.ok) throw await apiError(response, 'Failed to fetch workspace')
-    return response.json()
-  }, [apiCall])
-
-  const updateWorkspace = useCallback(async (workspaceId: string, data: SlackWorkspaceUpdate): Promise<SlackWorkspace> => {
-    const response = await apiCall(`/slack/workspaces/${workspaceId}`, {
-      method: 'PATCH',
-      body: JSON.stringify(data),
-    })
-    if (!response.ok) throw await apiError(response, 'Failed to update workspace')
-    return response.json()
-  }, [apiCall])
-
-  const deleteWorkspace = useCallback(async (workspaceId: string): Promise<void> => {
-    const response = await apiCall(`/slack/workspaces/${workspaceId}`, {
-      method: 'DELETE',
-    })
-    if (!response.ok) throw await apiError(response, 'Failed to disconnect workspace')
-  }, [apiCall])
-
-  const triggerSync = useCallback(async (workspaceId: string): Promise<{ status: string }> => {
-    const response = await apiCall(`/slack/workspaces/${workspaceId}/sync`, {
-      method: 'POST',
-    })
-    if (!response.ok) throw await apiError(response, 'Failed to trigger sync')
-    return response.json()
-  }, [apiCall])
-
-  // === Channel Operations ===
-
-  const listChannels = useCallback(async (workspaceId: string, channelType?: string): Promise<SlackChannel[]> => {
-    const url = channelType
-      ? `/slack/workspaces/${workspaceId}/channels?channel_type=${channelType}`
-      : `/slack/workspaces/${workspaceId}/channels`
-    const response = await apiCall(url)
-    if (!response.ok) throw await apiError(response, 'Failed to fetch channels')
-    return response.json()
-  }, [apiCall])
-
-  const updateChannel = useCallback(async (channelId: string, data: SlackChannelUpdate): Promise<SlackChannel> => {
-    const response = await apiCall(`/slack/channels/${channelId}`, {
-      method: 'PATCH',
-      body: JSON.stringify(data),
-    })
-    if (!response.ok) throw await apiError(response, 'Failed to update channel')
-    return response.json()
-  }, [apiCall])
-
-  // === User Operations ===
-
-  const listUsers = useCallback(async (workspaceId: string, search?: string): Promise<SlackUser[]> => {
-    const params = new URLSearchParams()
-    if (search) params.set('search', search)
-    const url = `/slack/workspaces/${workspaceId}/users?${params.toString()}`
-    const response = await apiCall(url)
-    if (!response.ok) throw await apiError(response, 'Failed to fetch users')
-    return response.json()
-  }, [apiCall])
-
-  return {
-    // Workspaces
-    listWorkspaces,
-    getWorkspace,
-    updateWorkspace,
-    deleteWorkspace,
-    triggerSync,
-    // Channels
-    listChannels,
-    updateChannel,
-    // Users
-    listUsers,
-  }
 }

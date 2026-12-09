@@ -1,6 +1,6 @@
 import { useCallback } from 'react'
 import { useAuth } from './useAuth'
-import { apiError } from './apiError'
+import { apiJson } from './apiError'
 
 export interface BeatScheduleEntry {
   key: string
@@ -45,17 +45,9 @@ export interface TaskActivity {
 export const useCelery = () => {
   const { apiCall } = useAuth()
 
-  const getBeatSchedule = useCallback(async (): Promise<BeatScheduleEntry[]> => {
-    const response = await apiCall('/api/celery/beat-schedule')
-    if (!response.ok) throw await apiError(response, 'Failed to fetch beat schedule')
-    return response.json()
-  }, [apiCall])
+  const getBeatSchedule = useCallback(() => apiJson<BeatScheduleEntry[]>(apiCall, '/api/celery/beat-schedule', 'Failed to fetch beat schedule'), [apiCall])
 
-  const getTaskActivity = useCallback(async (hours: number = 24): Promise<TaskActivity> => {
-    const response = await apiCall(`/api/celery/task-activity?hours=${hours}`)
-    if (!response.ok) throw await apiError(response, 'Failed to fetch task activity')
-    return response.json()
-  }, [apiCall])
+  const getTaskActivity = useCallback((hours: number = 24) => apiJson<TaskActivity>(apiCall, `/api/celery/task-activity?hours=${hours}`, 'Failed to fetch task activity'), [apiCall])
 
   return { getBeatSchedule, getTaskActivity }
 }

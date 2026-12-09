@@ -1,0 +1,2 @@
+# Builds the sdists in the locks and the editable install, offline (pip --no-build-isolation).
+setuptools

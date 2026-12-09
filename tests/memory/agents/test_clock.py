@@ -69,6 +69,7 @@ def sent(monkeypatch):
 def told(monkeypatch):
     notices = []
     monkeypatch.setattr(clock, "tell_owner", lambda db, owner, subject, message: notices.append(subject))
+    monkeypatch.setattr(subscriptions, "tell_owner", lambda db, owner, subject, message: notices.append(subject))
     return notices
 
 
@@ -126,6 +127,23 @@ def test_check_cron_allows_whenever_it_runs(monkeypatch, hour, minute, cron):
 @pytest.mark.parametrize("cron", ["0,5 9 * * *", "0,59 0,23 * * *", "0,5 9 * * 1"])
 def test_check_cron_refuses_a_short_gap_whenever_it_runs(monkeypatch, hour, minute, cron):
     monkeypatch.setattr(clock, "utcnow", lambda: utc(2026, 11, 7, hour, minute))
+
+    with pytest.raises(ValueError, match="cron interval too short"):
+        clock.check_cron(cron)
+
+
+@pytest.mark.parametrize(
+    "cron, now",
+    [
+        # Saved in the last minute of the block, so the next occurrence is a month away.
+        ("* 0 15 * *", utc(2026, 12, 15, 0, 58, 30)),
+        ("* * 15 * *", utc(2026, 12, 15, 23, 58, 30)),
+        # 23:55 on Dec 31, then 00:00 on Jan 1.
+        ("0,55 0,23 1,31 1,12 *", utc(2026, 2, 3, 12, 0)),
+    ],
+)
+def test_check_cron_refuses_a_short_gap_outside_the_week_after_saving(monkeypatch, cron, now):
+    monkeypatch.setattr(clock, "utcnow", lambda: now)
 
     with pytest.raises(ValueError, match="cron interval too short"):
         clock.check_cron(cron)
@@ -284,7 +302,7 @@ def test_a_recurring_message_failing_three_times_running_trips(db_session, regul
 
     db_session.refresh(subscription)
     assert (statuses, subscription.enabled, subscription.state["failures"]) == (["failed"] * 3, False, 3)
-    assert told == [f"Schedule paused: {subscription.name}"]
+    assert told == [f"Subscription paused: {subscription.name}"]
 
 
 def test_a_send_resets_the_failure_count(db_session, regular_user, monkeypatch):
@@ -322,7 +340,7 @@ def test_a_revoked_key_fails_the_tick_and_trips_the_subscription_once(db_session
     assert (sent, subscription.enabled, "tripped" in subscription.state) == ([], False, True)
     assert first.result["status"] == "failed"
     assert second.result == {"status": "skipped:disabled"}
-    assert told == [f"Schedule paused: {subscription.name}"]
+    assert told == [f"Subscription paused: {subscription.name}"]
 
 
 def test_a_failed_timer_tells_its_owner(db_session, regular_user, monkeypatch, told):
@@ -439,22 +457,85 @@ def test_a_handoff_is_resent_after_its_grace(db_session, regular_user, no_celery
     assert (event.attempts, handoffs(no_celery_dispatch, SEND_TIME_NOTIFY)) == (2, [[event.id]])
 
 
-def test_a_handoff_never_delivered_fails_and_tells_its_owner_before_it_is_late(db_session, regular_user):
-    event = timer(db_session, regular_user, NOW, handler={"agent": "echo"})
+def run_clock_at(db, at, notices):
+    for due in clock.due_events(db, at):
+        clock.deliver(db, due, at, notices)
+    db.commit()
+
+
+def test_a_reminder_handoff_never_delivered_fails_and_tells_its_owner(db_session, regular_user):
+    event = timer(db_session, regular_user, NOW)
     notices = clock.Notices()
 
     for step in range(clock.MAX_DISPATCHES + 1):
-        at = NOW + step * clock.MAX_RESEND_WAIT
-        for due in clock.due_events(db_session, at):
-            clock.deliver(db_session, due, at, notices)
-        db_session.commit()
+        run_clock_at(db_session, NOW + step * clock.MAX_RESEND_WAIT, notices)
 
     db_session.refresh(event)
-    assert clock.MAX_DISPATCHES * clock.MAX_RESEND_WAIT < clock.MAX_LATENESS
     assert (event.result, notices.failed_timers) == (
         {"status": "failed", "error": "it was handed off but never delivered"},
         [(regular_user.id, event.id, "it was handed off but never delivered")],
     )
+
+
+def agent_tick(db, user, fire_at):
+    definition = AgentDefinition(user_id=user.id, name="d", spec={"system_prompt": "x"})
+    db.add(definition)
+    db.commit()
+    subscription = cron_subscription(db, user, handler={"agent": definition.id}, next_at=fire_at + timedelta(days=1))
+    return tick(db, subscription, fire_at)
+
+
+@pytest.mark.parametrize(
+    "make_event, notice",
+    [
+        (lambda db, user: timer(db, user, NOW, handler={"agent": "echo"}), "Timer failed"),
+        (lambda db, user: agent_tick(db, user, NOW), "Schedule missed a run: cron-0"),
+    ],
+)
+def test_an_agent_handoff_waits_out_a_backlog_until_it_is_late_and_its_owner_hears_it_was_dropped(
+    db_session, regular_user, told, make_event, notice
+):
+    # A backlogged agents queue is still delivering: only lateness gives up on it.
+    event = make_event(db_session, regular_user)
+    notices = clock.Notices()
+
+    at = NOW
+    while at <= NOW + clock.MAX_LATENESS + clock.MAX_RESEND_WAIT:
+        run_clock_at(db_session, at, notices)
+        at += timedelta(minutes=10)
+    notices.tell(db_session)
+
+    db_session.refresh(event)
+    assert (event.result["status"], event.attempts > clock.MAX_DISPATCHES, told) == (
+        clock.SKIPPED_LATE, True, [notice],
+    )
+
+
+def test_a_schedule_dropping_ticks_to_a_backlog_tells_its_owner_once(db_session, regular_user, told):
+    first = agent_tick(db_session, regular_user, NOW)
+    second = tick(db_session, db_session.get(Subscription, first.subscription_id), NOW + timedelta(minutes=1))
+    for event in (first, second):
+        event.attempts, event.dispatched_at = 1, NOW
+    db_session.commit()
+
+    for at in (NOW + clock.MAX_LATENESS + timedelta(minutes=30), NOW + clock.MAX_LATENESS + timedelta(minutes=31)):
+        notices = clock.Notices()
+        run_clock_at(db_session, at, notices)
+        notices.tell(db_session)
+
+    assert told == ["Schedule missed a run: cron-0"]
+
+
+def test_a_late_tick_never_handed_off_is_dropped_quietly(db_session, regular_user, told):
+    # The clock itself was down: the next tick runs as normal.
+    event = agent_tick(db_session, regular_user, NOW)
+    notices = clock.Notices()
+
+    run_clock_at(db_session, NOW + clock.MAX_LATENESS + timedelta(minutes=1), notices)
+    notices.tell(db_session)
+
+    db_session.refresh(event)
+    assert (event.result["status"], told) == (clock.SKIPPED_LATE, [])
 
 
 def test_a_lost_tick_handoff_fails_the_tick_without_tripping(db_session, regular_user, no_celery_dispatch, told):
@@ -469,8 +550,8 @@ def test_a_lost_tick_handoff_fails_the_tick_without_tripping(db_session, regular
 
     db_session.refresh(event)
     db_session.refresh(subscription)
-    assert (event.result["status"], subscription.enabled, subscription.state, told) == (
-        "failed", True, {"failures": 2}, [],
+    assert (event.result["status"], subscription.enabled, subscription.state["failures"], told) == (
+        "failed", True, 2, [f"Schedule missed a run: {subscription.name}"],
     )
 
 

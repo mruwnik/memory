@@ -18,6 +18,8 @@ export default function ServersPage() {
   const { listServers, upsertServer } = useAgents()
   const [servers, setServers] = useState<ExternalServer[] | null>(null)
   const [adding, setAdding] = useState(false)
+  // The first submit creates the server even when connecting fails; a retry from the same form updates that one.
+  const [createdId, setCreatedId] = useState<number | undefined>()
   const [error, setError] = useState<string | null>(null)
   const navigate = useNavigate()
 
@@ -38,12 +40,16 @@ export default function ServersPage() {
       onRetry={load}
     >
       {adding && (
-        <Modal title="Add MCP server" onClose={() => setAdding(false)}>
+        <Modal title="Add MCP server" onClose={() => { setAdding(false); setCreatedId(undefined) }}>
           <ServerForm onSubmit={async values => {
-            const result = await upsertServer(values)
+            const result = await upsertServer({ ...values, serverId: createdId })
             // OAuth and failed setups keep the modal open to say what to do next.
-            if (!result.authorize_url && !result.error) navigate(`/agents/servers/${result.server.id}`)
-            else load()
+            if (!result.authorize_url && !result.error) {
+              navigate(`/agents/servers/${result.server.id}`)
+              return result
+            }
+            setCreatedId(result.server.id)
+            load()
             return result
           }} />
         </Modal>

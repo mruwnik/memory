@@ -23,6 +23,7 @@ from memory.api.auth import require_rest_access
 from memory.common import settings
 from memory.common.dates import parse_iso_datetime
 from memory.common.db.connection import make_session
+from memory.common.db.upsert import get_or_insert, insert_missing
 from memory.common.db.models import CodingProject, Session, TelemetryEvent, User
 from memory.common.session_transcripts import _append_to_index_locked, _stored_uuids_locked
 
@@ -143,29 +144,19 @@ def extract_tool_calls_from_message(message: dict[str, Any]) -> list[ToolCall]:
 def get_or_create_project(
     db_session, user_id: int, directory: str, source: str | None = None
 ) -> CodingProject:
-    """Get or create a project for the given directory."""
+    """Get or create a project for the given directory. Concurrent first batches
+    for a new directory both find the row one of them made."""
+    created = insert_missing(db_session, CodingProject, user_id=user_id, directory=directory, source=source)
     project = (
         db_session.query(CodingProject)
-        .filter(
-            CodingProject.user_id == user_id,
-            CodingProject.directory == directory,
-        )
-        .first()
+        .filter(CodingProject.user_id == user_id, CodingProject.directory == directory)
+        .one()
     )
-
-    if not project:
-        project = CodingProject(
-            user_id=user_id,
-            directory=directory,
-            source=source,
-        )
-        db_session.add(project)
-        db_session.flush()
-    else:
-        project.last_accessed_at = datetime.now(timezone.utc)
-        if source and not project.source:
-            project.source = source
-
+    if created:
+        return project
+    project.last_accessed_at = datetime.now(timezone.utc)
+    if source and not project.source:
+        project.source = source
     return project
 
 
@@ -179,20 +170,8 @@ def get_or_create_session(
     tool_version: str | None = None,
     source: str | None = None,
 ) -> Session:
-    """Get or create a session."""
-    session = db_session.query(Session).filter(Session.id == session_uuid).first()
-
-    if session:
-        # Verify ownership before allowing event injection.
-        # A user who knows another user's session UUID could otherwise corrupt
-        # their transcript by sending events for that session.
-        if session.user_id != user_id:
-            raise HTTPException(
-                status_code=403,
-                detail="Not authorized for this session",
-            )
-        return session
-
+    """Get or create a session. Concurrent first batches for a new session both
+    find the row one of them made."""
     parent_session_id = None
     if parent_session_uuid:
         try:
@@ -200,11 +179,11 @@ def get_or_create_session(
         except ValueError:
             pass
 
-    # Determine transcript path (relative to SESSIONS_STORAGE_DIR)
     project_id = project and project.id
-    transcript_path = f"{project_id}/{session_uuid}.jsonl"
-
-    session = Session(
+    session, _ = get_or_insert(
+        db_session,
+        Session,
+        session_uuid,
         id=session_uuid,
         user_id=user_id,
         coding_project_id=project_id,
@@ -212,11 +191,13 @@ def get_or_create_session(
         git_branch=git_branch,
         tool_version=tool_version,
         source=source,
-        transcript_path=transcript_path,
+        # Relative to SESSIONS_STORAGE_DIR.
+        transcript_path=f"{project_id}/{session_uuid}.jsonl",
     )
-    db_session.add(session)
-    db_session.flush()
-
+    # A user who knows another user's session UUID could otherwise corrupt
+    # their transcript by sending events for that session.
+    if session.user_id != user_id:
+        raise HTTPException(status_code=403, detail="Not authorized for this session")
     return session
 
 
@@ -339,6 +320,9 @@ def save_events(user_id, session_id, parent_id, cwd, source, events) -> int:
             tool_version=first_event.version if first_event else None,
             source=source,
         )
+        # Before the transcript grows: a resend skips events already in it, so
+        # appended events whose session row then failed to commit would be orphaned.
+        db_session.commit()
 
         accepted = append_events_to_transcript(session, events)
 

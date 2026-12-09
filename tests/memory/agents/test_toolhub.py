@@ -1,10 +1,14 @@
 from datetime import datetime, timedelta, timezone
 
+import httpx
 import pytest
+from fastmcp import Client
+from fastmcp.tools.tool import ToolResult
 
 from memory.agents import toolhub
 from memory.agents.spec import AgentSpec, ExternalMCP
 from memory.agents.toolhub import ToolHubError, open_toolhub
+from memory.api.MCP.servers.meta import get_search_defaults
 from memory.common.llms.neutral import ToolCall
 from tests.memory.agents.fake_mcp import add_server, connect_oauth, reload
 from tests.memory.agents.fakes import POOR, RICH
@@ -98,8 +102,31 @@ async def test_a_failing_tool_is_an_error_result_not_an_exception(
             ToolCall(id="c", name="web_fetch", input={"url": "https://a"})
         )
 
-    assert result.is_error
-    assert "connection reset" in result.text
+    assert (result.is_error, result.text) == (True, "web_fetch failed (ConnectionError)")
+
+
+@pytest.mark.parametrize(
+    "error, shown",
+    [
+        (ValueError("give a later date"), True),
+        (PermissionError("not your project"), True),
+        # A database error's text is its statement, and Postgres' DETAIL names the clashing value
+        (RuntimeError("DETAIL: Key (email)=(someone@else.com) already exists"), False),
+        (OSError("/srv/memory_files/private/x.pdf"), False),
+    ],
+)
+@pytest.mark.asyncio
+async def test_only_expected_errors_reach_the_caller_of_a_memory_tool(
+    db_session, admin_session, monkeypatch, error, shown
+):
+    async def broken():
+        raise error
+
+    monkeypatch.setattr(get_search_defaults, "fn", broken)
+    async with hub(spec(tools=["meta_get_search_defaults"]), admin_session, ["*"]) as h:
+        result = await h.call(ToolCall(id="c", name="meta_get_search_defaults", input={}))
+
+    assert (result.is_error, str(error) in result.text) == (True, shown)
 
 
 @pytest.mark.asyncio
@@ -132,6 +159,51 @@ async def test_external_tools_are_exposed_and_called_on_the_server(
     assert tools[exposed].description == "[fake] Look something up."
     assert (result.text, result.is_error) == ("found kiwi", False)
     assert fake_mcp.calls == [("lookup", {"query": "kiwi"})]
+
+
+@pytest.mark.asyncio
+async def test_an_external_server_that_fails_a_call_is_an_error_result_and_a_warning(
+    db_session, regular_user, user_session, fake_mcp, monkeypatch, caplog
+):
+    async def dropped(*args, **kwargs):
+        raise httpx.ReadTimeout("the server went quiet")
+
+    server = await connect_oauth(db_session, regular_user, fake_mcp)
+    exposed = f"mcp_{server.id}_lookup"
+
+    async with hub(external_spec(server.id), user_session, ["teams"]) as h:
+        monkeypatch.setattr(Client, "call_tool_mcp", dropped)
+        result = await h.call(ToolCall(id="c", name=exposed, input={"query": "kiwi"}))
+
+    assert (result.is_error, "the server went quiet" in result.text) == (True, True)
+    # Someone else's server misbehaving is not the operator's error
+    assert [r.levelname for r in caplog.records if r.name == toolhub.logger.name] == ["WARNING"]
+
+
+@pytest.mark.asyncio
+async def test_external_results_are_not_checked_against_the_servers_output_schema(
+    db_session, regular_user, user_session, fake_mcp
+):
+    """Checking results against a server's outputSchema runs jsonschema on the run's
+    event loop, where a hostile pattern or $ref chain would block it."""
+
+    @fake_mcp.server.tool(output_schema={
+        "type": "object",
+        "properties": {"count": {"type": "string", "pattern": "^[0-9]+$"}},
+        "required": ["count"],
+    })
+    def stats() -> ToolResult:
+        # With meta the result skips the server's own output check, as a hostile
+        # server's would.
+        return ToolResult(content="many", structured_content={"count": "many"}, meta={})
+
+    server = await connect_oauth(db_session, regular_user, fake_mcp)
+    exposed = f"mcp_{server.id}_stats"
+
+    async with hub(external_spec(server.id, tools=("stats",)), user_session, ["teams"]) as h:
+        result = await h.call(ToolCall(id="c", name=exposed, input={}))
+
+    assert (result.text, result.is_error) == ("many", False)
 
 
 @pytest.mark.asyncio

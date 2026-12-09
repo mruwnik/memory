@@ -1,5 +1,5 @@
 import { describe, it, expect, vi } from 'vitest'
-import { render, screen } from '@/test/utils'
+import { render, screen, within } from '@/test/utils'
 
 vi.mock('recharts', () => {
   const Passthrough = ({ children }: { children?: React.ReactNode }) => <div>{children}</div>
@@ -109,5 +109,15 @@ describe('TokenUsageChart', () => {
     const data = makeResponse([{ timestamp: '2026-05-29T00:00:00Z', source: 'a', sum: null }])
     render(<TokenUsageChart data={data} />)
     expect(readData()[0].a).toBe(0)
+  })
+})
+
+describe('TokenUsageChart for screen readers', () => {
+  it('names the chart and lists its values in a table', () => {
+    render(<TokenUsageChart data={makeResponse([{ source: 'cli', sum: 1500 }])} />)
+    expect(screen.getByRole('img', { name: /Tokens over time/ })).toBeInTheDocument()
+    const table = screen.getByRole('table')
+    expect(within(table).getByRole('columnheader', { name: 'cli' })).toBeInTheDocument()
+    expect(within(table).getByText('1,500')).toBeInTheDocument()
   })
 })

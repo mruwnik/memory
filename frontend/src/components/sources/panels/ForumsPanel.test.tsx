@@ -35,6 +35,10 @@ const summary = (overrides = {}) => ({
   },
 })
 
+const comics = (value: boolean) => ({
+  json: { restart_pending: false, self_restart: false, settings: [{ key: 'sync_comics', kind: 'bool', value, source: value ? 'ui' : 'default', locked: false }] },
+})
+
 const form = (name: string) => within(screen.getByRole('form', { name }))
 const numberInput = (formName: string, labelText: string): HTMLInputElement =>
   form(formName).getByLabelText(labelText) as HTMLInputElement
@@ -46,7 +50,7 @@ beforeEach(() => {
 
 describe('ForumsPanel', () => {
   it('summarises what has been synced and how syncing is set up', async () => {
-    mockFetchRoutes({ '/forums/summary': summary(), '/auth/me': admin, __default: { json: {} } })
+    mockFetchRoutes({ '/forums/summary': summary(), '/auth/me': admin, '/api/settings': comics(false), __default: { json: {} } })
     renderWithUser(<ForumsPanel />)
 
     expect(await screen.findByText((24123).toLocaleString())).toBeInTheDocument()
@@ -58,7 +62,7 @@ describe('ForumsPanel', () => {
   })
 
   it('shows why the last sync failed', async () => {
-    mockFetchRoutes({ '/forums/summary': summary({ sync_error: 'LW down' }), '/auth/me': admin, __default: { json: {} } })
+    mockFetchRoutes({ '/forums/summary': summary({ sync_error: 'LW down' }), '/auth/me': admin, '/api/settings': comics(false), __default: { json: {} } })
     renderWithUser(<ForumsPanel />)
     expect(await screen.findByText('Last sync failed: LW down')).toBeInTheDocument()
   })
@@ -84,7 +88,7 @@ describe('ForumsPanel', () => {
   })
 
   it('refuses a sync interval under an hour', async () => {
-    mockFetchRoutes({ '/forums/summary': summary(), '/auth/me': admin, __default: { json: {} } })
+    mockFetchRoutes({ '/forums/summary': summary(), '/auth/me': admin, '/api/settings': comics(false), __default: { json: {} } })
     const { user } = renderWithUser(<ForumsPanel />)
     await screen.findByRole('form', { name: 'Scheduled sync settings' })
 
@@ -104,7 +108,7 @@ describe('ForumsPanel', () => {
   })
 
   it('posts a manual sync with the edited settings and shows the success banner', async () => {
-    const mock = mockFetchRoutes({ '/forums/sync': { json: { task_id: 'abc', status: 'queued' } }, '/forums/summary': summary(), '/auth/me': admin, __default: { json: {} } })
+    const mock = mockFetchRoutes({ '/forums/sync': { json: { task_id: 'abc', status: 'queued' } }, '/forums/summary': summary(), '/auth/me': admin, '/api/settings': comics(false), __default: { json: {} } })
     const { user } = renderWithUser(<ForumsPanel />)
     await screen.findByRole('form', { name: 'Sync now' })
 
@@ -121,15 +125,48 @@ describe('ForumsPanel', () => {
   })
 
   it('shows the server error detail when the manual sync fails', async () => {
-    mockFetchRoutes({ '/forums/sync': { status: 500, json: { detail: 'rate limited' } }, '/forums/summary': summary(), '/auth/me': admin, __default: { json: {} } })
+    mockFetchRoutes({ '/forums/sync': { status: 500, json: { detail: 'rate limited' } }, '/forums/summary': summary(), '/auth/me': admin, '/api/settings': comics(false), __default: { json: {} } })
     const { user } = renderWithUser(<ForumsPanel />)
     await user.click(await screen.findByRole('button', { name: 'Sync LessWrong' }))
     await waitFor(() => expect(screen.getByText('rate limited')).toBeInTheDocument())
   })
 
+  it.each([
+    [{ status: 422, json: { detail: [{ loc: ['body', 'limit'], msg: 'Input should be less than or equal to 100' }] } }, /less than or equal to 100/],
+    [{ status: 502, text: '<html>Bad gateway</html>' }, /Sync failed \(502\)/],
+  ])('reports a refused manual sync in words', async (response, message) => {
+    mockFetchRoutes({ '/forums/sync': response, '/forums/summary': summary(), '/auth/me': admin, '/api/settings': comics(false), __default: { json: {} } })
+    const { user } = renderWithUser(<ForumsPanel />)
+    await user.click(await screen.findByRole('button', { name: 'Sync LessWrong' }))
+    expect(await screen.findByText(message)).toBeInTheDocument()
+    expect(screen.queryByText(/object Object/)).not.toBeInTheDocument()
+  })
+
   it('shows a retryable error when the summary fails to load', async () => {
-    mockFetchRoutes({ '/forums/summary': { status: 500, json: { detail: 'db down' } }, '/auth/me': admin, __default: { json: {} } })
+    mockFetchRoutes({ '/forums/summary': { status: 500, json: { detail: 'db down' } }, '/auth/me': admin, '/api/settings': comics(false), __default: { json: {} } })
     renderWithUser(<ForumsPanel />)
     expect(await screen.findByText('db down')).toBeInTheDocument()
+  })
+
+  it('lets an admin turn the comics sync on', async () => {
+    const fetchMock = mockFetchRoutes({ '/forums/summary': summary(), '/auth/me': admin, '/api/settings': comics(false), __default: { json: {} } })
+    const { user } = renderWithUser(<ForumsPanel />)
+
+    const toggle = await screen.findByRole('checkbox', { name: /Sync xkcd and SMBC comics/ })
+    expect(toggle).not.toBeChecked()
+    await user.click(toggle)
+
+    await waitFor(() => {
+      const patch = fetchMock.mock.calls.find(([url, init]) => String(url).includes('/api/settings') && (init as RequestInit)?.method === 'PATCH')
+      expect(JSON.parse((patch![1] as RequestInit).body as string)).toEqual({ values: { sync_comics: true } })
+    })
+  })
+
+  it('shows an error instead of the comics toggle when the settings response is malformed', async () => {
+    mockFetchRoutes({ '/forums/summary': summary(), '/auth/me': admin, '/api/settings': { json: {} }, __default: { json: {} } })
+    renderWithUser(<ForumsPanel />)
+
+    expect(await screen.findByText('Failed to load the comics setting')).toBeInTheDocument()
+    expect(screen.queryByRole('checkbox', { name: /Sync xkcd and SMBC comics/ })).not.toBeInTheDocument()
   })
 })

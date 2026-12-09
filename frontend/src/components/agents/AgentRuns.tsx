@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
+import { useSearchParams } from 'react-router-dom'
 import { useAgents, type AgentRun, type RunStatus } from '@/hooks/useAgents'
 import { formatRelativeTime } from '@/components/sources/shared'
 import { runTitle, STATUS_LABELS, StatusBadge, TRIGGER_LABELS, workerStatus } from './StatusBadge'
@@ -14,9 +15,14 @@ const FILTERS: { value: RunStatus | 'all'; label: string }[] = [
 
 export default function AgentRuns() {
   const { listRuns, listDefinitions } = useAgents()
-  const [status, setStatus] = useState<RunStatus | 'all'>('all')
+  // In the URL, so coming back from a run keeps the filter.
+  const [params, setParams] = useSearchParams()
+  const status = FILTERS.find(f => f.value === params.get('status'))?.value ?? 'all'
+  const setStatus = (next: RunStatus | 'all') => setParams(next === 'all' ? {} : { status: next }, { replace: true })
   const [runs, setRuns] = useState<AgentRun[] | null>(null)
-  const [agentNames, setAgentNames] = useState<Map<number, string>>(new Map())
+  const [refreshing, setRefreshing] = useState(false)
+  // null until loaded, so a missing name then means the agent was deleted.
+  const [agentNames, setAgentNames] = useState<Map<number, string> | null>(null)
   const [error, setError] = useState<string | null>(null)
   const [more, setMore] = useState(false)
   const [loadingMore, setLoadingMore] = useState(false)
@@ -31,6 +37,7 @@ export default function AgentRuns() {
     setError(null)
     setMoreError(null)
     setLoadingMore(false)
+    setRefreshing(true)
     listRuns({ status: filter, limit: LIMIT })
       .then(page => {
         if (mine !== generation.current) return
@@ -38,6 +45,7 @@ export default function AgentRuns() {
         setMore(page.length === LIMIT)
       })
       .catch(e => { if (mine === generation.current) setError(e.message) })
+      .finally(() => { if (mine === generation.current) setRefreshing(false) })
   }, [listRuns, filter])
 
   const loadMore = () => {
@@ -76,19 +84,19 @@ export default function AgentRuns() {
       title="Agent runs"
       actions={<ButtonLink to="/agents/runs/new" variant="primary">New ad-hoc run</ButtonLink>}
     >
-      <Toolbar actions={<RefreshButton onClick={load} />}>
+      <Toolbar actions={<RefreshButton onClick={load} loading={refreshing} />}>
         <ToggleGroup label="Filter by status" options={FILTERS} value={status} onChange={setStatus} />
       </Toolbar>
       {error && <ErrorState message={error} onRetry={load} />}
       {runs === null && !error && <LoadingState message="Loading runs..." />}
       {runs?.length === 0 && <EmptyState message="No runs" />}
       {!!runs?.length && (
-        <List>
+        <List aria-busy={refreshing}>
           {runs.map(r => (
             <Row
               key={r.id}
               to={`/agents/runs/${r.id}`}
-              title={<>{r.starred && <span aria-label="Starred">★ </span>}{runTitle(r, r.definition_id === null ? null : agentNames.get(r.definition_id))}</>}
+              title={<>{r.starred && <span aria-label="Starred">★ </span>}{runTitle(r, r.definition_id === null || agentNames === null ? null : agentNames.get(r.definition_id) ?? `Deleted agent (#${r.definition_id})`)}</>}
               badges={<StatusBadge status={r.status} />}
               meta={[
                 r.model && <span className="font-mono">{r.model}</span>,

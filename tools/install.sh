@@ -71,8 +71,13 @@ backup_choice_supplied() {
 }
 
 # Generate a random password/secret
+# No pipeline: without pipefail a failed openssl would yield an empty secret.
 generate_secret() {
-    openssl rand -base64 32 | tr -d '/+=' | head -c 32
+    local secret
+    secret=$(openssl rand -base64 48) || return 1
+    secret=${secret//[\/+=$'\n']/}
+    [ ${#secret} -ge 32 ] || return 1
+    printf '%s' "${secret:0:32}"
 }
 
 # Read a value from .env file
@@ -181,6 +186,11 @@ else
     fi
 fi
 
+if ! generate_secret > /dev/null; then
+    error "openssl couldn't generate random secrets; install openssl and run this again" >&2
+    exit 1
+fi
+
 # Create directories
 info "Creating directories..."
 (umask 077 && mkdir -p "$SECRETS_DIR")
@@ -198,7 +208,8 @@ info "Checking auto-generated secrets..."
 if secret_exists "postgres_password.txt"; then
     success "PostgreSQL password already exists"
 else
-    write_secret "postgres_password.txt" "${POSTGRES_PASSWORD:-$(generate_secret)}"
+    secret=${POSTGRES_PASSWORD:-$(generate_secret)}
+    write_secret "postgres_password.txt" "$secret"
     success "Generated PostgreSQL password"
 fi
 
@@ -206,7 +217,8 @@ fi
 if [ -n "$(get_env_value 'REDIS_PASSWORD')" ]; then
     success "Redis password already configured"
 else
-    set_env_value "REDIS_PASSWORD" "${REDIS_PASSWORD:-$(generate_secret)}"
+    secret=${REDIS_PASSWORD:-$(generate_secret)}
+    set_env_value "REDIS_PASSWORD" "$secret"
     success "Generated Redis password"
 fi
 
@@ -214,7 +226,8 @@ fi
 if secret_exists "secrets_encryption_key.txt"; then
     success "Secrets encryption key already exists"
 else
-    write_secret "secrets_encryption_key.txt" "$(generate_secret)"
+    secret=$(generate_secret)
+    write_secret "secrets_encryption_key.txt" "$secret"
     success "Generated secrets encryption key"
 fi
 
@@ -359,7 +372,8 @@ enable_backups() {
     set_env_value "S3_BACKUP_PREFIX" "$prefix"
     set_env_value "S3_BACKUP_REGION" "$region"
     if [ -z "$(get_env_value 'BACKUP_ENCRYPTION_KEY')" ]; then
-        set_env_value "BACKUP_ENCRYPTION_KEY" "${BACKUP_ENCRYPTION_KEY:-$(generate_secret)}"
+        secret=${BACKUP_ENCRYPTION_KEY:-$(generate_secret)}
+        set_env_value "BACKUP_ENCRYPTION_KEY" "$secret"
         warn "BACKUP_ENCRYPTION_KEY is in .env: keep a copy elsewhere, backups can't be decrypted without it"
     fi
     info "The workers also need AWS credentials (AWS_ACCESS_KEY_ID/AWS_SECRET_ACCESS_KEY or an instance role)"

@@ -19,8 +19,9 @@ from memory.common.celery_app import RUN_AGENT
 from memory.common.db.models import AgentRun, APIKey, HumanUser, LLMProviderKey
 from memory.workers.tasks.maintenance import sweep_agent_runs
 from tests.conftest import mcp_auth_context
+from tests.data.agent_runs import call_as_run
+from tests.data.oauth import THIRD_PARTY, oauth_token, web_ui_redirect
 from tests.memory.agents.conftest import work_session
-from tests.memory.agents.test_child_runs import call_as_run
 
 BASE = {"system_prompt": "check this", "model": "anthropic/m", "reasoning": "high"}
 WORKERS = {"placement": "runner_only"}
@@ -597,7 +598,11 @@ async def test_submit_rejects(db_session, regular_user, worker_session, kwargs, 
 async def test_a_report_records_what_the_worker_posted(
     db_session, regular_user, worker_session, outcome
 ):
-    posted = [{"source": "slack", "external_id": "C1:1.5"}, {"source": "discord", "external_id": "99"}]
+    posted = [
+        {"source": "slack", "external_id": "C1:1.5"},
+        {"source": "discord", "external_id": "99"},
+        {"item_id": 42},
+    ]
     run_id = submit_run(db_session, regular_user)
 
     with mcp_auth_context(worker_session.token):
@@ -821,6 +826,50 @@ def test_a_fallback_the_server_cant_take_fails_the_run(
     no_celery_dispatch.assert_not_called()
 
 
+def kill_key(db, user, run_id: str, dead: dict) -> None:
+    """Start the run through an API key, then revoke or expire that key."""
+    key = APIKey.create(user_id=user.id, name="script", scopes=["*"])
+    db.add(key)
+    db.flush()
+    db.get(AgentRun, run_id).api_key_id = key.id
+    for field, value in dead.items():
+        setattr(key, field, value)
+    db.commit()
+
+
+DEAD_KEYS = [{"revoked": True}, {"expires_at": datetime(2026, 1, 1, tzinfo=timezone.utc)}]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("dead", DEAD_KEYS)
+async def test_a_worker_never_claims_a_run_whose_key_is_dead(db_session, regular_user, worker_session, dead):
+    run_id = submit_run(db_session, regular_user)
+    kill_key(db_session, regular_user, run_id, dead)
+
+    with mcp_auth_context(worker_session.token):
+        claimed = await claim()
+
+    found = stored(db_session, run_id)
+    assert (claimed["run"], found.status, found.error) == (
+        None, "failed", f"the API key that started this run ({found.api_key_id}) is no longer valid",
+    )
+
+
+@pytest.mark.parametrize("dead", DEAD_KEYS)
+def test_a_fallback_never_hands_the_server_a_run_whose_key_is_dead(
+    db_session, regular_user, fake_providers, no_celery_dispatch, dead
+):
+    run_id = submit_run(db_session, regular_user, placement="runner_first", fallback_after=10)
+    backdate(db_session, run_id, minutes=20)
+    kill_key(db_session, regular_user, run_id, dead)
+
+    work.sweep_worker_runs()
+
+    found = stored(db_session, run_id)
+    assert (found.status, "no longer valid" in (found.error or "")) == ("failed", True)
+    no_celery_dispatch.assert_not_called()
+
+
 @pytest.mark.parametrize(
     "spec,age_days,status",
     [
@@ -863,9 +912,9 @@ def test_sweep_releases_lapsed_leases(db_session, regular_user):
     ],
 )
 async def test_agent_run_may_override_the_placement_at_top_level(
-    db_session, regular_user, user_session, fake_providers, no_celery_dispatch, overrides, expected
+    db_session, regular_user, fake_providers, no_celery_dispatch, overrides, expected
 ):
-    with mcp_auth_context(user_session.token):
+    with mcp_auth_context(web_ui_token(db_session, regular_user)):
         started = await agent.run.fn(input="hi", agent=BASE, **overrides)
 
     found = stored(db_session, started["run_id"])
@@ -879,3 +928,119 @@ async def test_system_agents_stay_on_the_server(
     with mcp_auth_context(user_session.token):
         with pytest.raises(ValueError, match="system agents run on the server"):
             await agent.run.fn(input="hi", agent="system:summarise", placement="runner_only")
+
+
+def key_token(db, user, scopes) -> str:
+    key = APIKey.create(user_id=user.id, name="script", scopes=scopes)
+    db.add(key)
+    db.commit()
+    return key.key
+
+
+def web_ui_token(db, user, refreshed: bool = False) -> str:
+    return oauth_token(db, user, web_ui_redirect(), refreshed)
+
+
+ON_WORKERS = [
+    {"placement": "runner_only"},
+    {"placement": "runner_first"},
+    {"placement": "server_first", "fallback_after": 30},
+]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("placement", ON_WORKERS)
+async def test_a_narrowed_key_cannot_put_its_own_spec_on_workers(
+    db_session, regular_user, fake_providers, no_celery_dispatch, placement
+):
+    with mcp_auth_context(key_token(db_session, regular_user, ["agents"])):
+        with pytest.raises(ValueError, match="workers"):
+            await agent.upsert.fn(name="w", spec=BASE | placement)
+        with pytest.raises(ValueError, match="workers"):
+            await agent.run.fn(input="hi", agent=BASE | placement)
+        with pytest.raises(ValueError, match="workers"):
+            await agent.run.fn(input="hi", agent=BASE, **placement)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "make_token",
+    [
+        lambda db, user: web_ui_token(db, user),
+        lambda db, user: web_ui_token(db, user, refreshed=True),
+        lambda db, user: oauth_token(db, user, THIRD_PARTY, refreshed=False),
+        lambda db, user: oauth_token(db, user, THIRD_PARTY, refreshed=True),
+        lambda db, user: key_token(db, user, None),
+        lambda db, user: key_token(db, user, ["*"]),
+    ],
+    ids=["web-ui", "web-ui-refreshed", "connector", "connector-refreshed", "key-unscoped", "key-all-scopes"],
+)
+async def test_a_credential_with_all_its_accounts_scopes_may_put_specs_on_workers(
+    db_session, regular_user, fake_providers, no_celery_dispatch, make_token
+):
+    with mcp_auth_context(make_token(db_session, regular_user)):
+        await agent.upsert.fn(name="w", spec=BASE | WORKERS)
+        started = await agent.run.fn(input="hi", agent=BASE | WORKERS)
+
+    assert stored(db_session, started["run_id"]).executor == "workers"
+
+
+@pytest.mark.asyncio
+async def test_a_narrowed_key_may_run_a_saved_worker_definition(
+    db_session, regular_user, fake_providers, no_celery_dispatch
+):
+    with mcp_auth_context(web_ui_token(db_session, regular_user)):
+        saved = await agent.upsert.fn(name="w", spec=BASE | WORKERS)
+    token = key_token(db_session, regular_user, ["agents"])
+    with mcp_auth_context(token):
+        started = await agent.run.fn(input="hi", agent=saved["id"])
+
+    assert stored(db_session, started["run_id"]).executor == "workers"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("lease_token", ["l\xe9ase", "\ud800"])
+async def test_a_non_ascii_lease_token_is_refused(db_session, regular_user, worker_session, lease_token):
+    run_id = submit_run(db_session, regular_user)
+
+    with mcp_auth_context(worker_session.token):
+        await claim()
+        with pytest.raises(ValueError, match="lease token does not match"):
+            await submit(run_id, lease_token, result="x")
+
+
+def test_a_fallback_whose_stored_spec_no_longer_validates_fails_only_that_run(
+    db_session, regular_user, fake_providers, no_celery_dispatch
+):
+    stale_id = submit_run(db_session, regular_user, placement="runner_first", fallback_after=10)
+    fine_id = submit_run(db_session, regular_user, placement="runner_first", fallback_after=10)
+    backdate(db_session, stale_id, minutes=20)
+    backdate(db_session, fine_id, minutes=20)
+    stale = db_session.get(AgentRun, stale_id)
+    stale.spec = stale.spec | {"retired_field": 1}
+    db_session.commit()
+
+    work.sweep_worker_runs()
+
+    found = stored(db_session, stale_id)
+    assert (found.status, stored(db_session, fine_id).executor) == ("failed", "server")
+    assert "its spec no longer validates: retired_field" in (found.error or "")
+
+
+def test_a_failing_sweep_step_does_not_skip_retention_expiry(
+    db_session, regular_user, fake_providers, no_celery_dispatch, monkeypatch
+):
+    waiting_id = submit_run(db_session, regular_user, placement="runner_first", fallback_after=10)
+    expired_id = submit_run(db_session, regular_user)
+    backdate(db_session, waiting_id, minutes=20)
+    backdate(db_session, expired_id, days=15)
+
+    def broken(db, run):
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(work, "fall_back_to_server", broken)
+    work.sweep_worker_runs()
+
+    assert (stored(db_session, waiting_id).status, stored(db_session, expired_id).status) == (
+        "pending", "failed",
+    )

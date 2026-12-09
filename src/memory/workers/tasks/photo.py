@@ -12,7 +12,8 @@ from memory.common import paths, settings
 from memory.common.images import open_image
 from memory.common.celery_app import SYNC_PHOTO, REPROCESS_PHOTO, app
 from memory.common.db.connection import DBSession, make_session
-from memory.common.db.models import Photo
+from memory.common.dates import as_utc
+from memory.common.db.models import Photo, User
 from memory.common import jobs as job_utils
 from memory.common.content_processing import (
     find_readable_upload,
@@ -44,18 +45,33 @@ def extract_exif_data(image_path: Path) -> dict:
                     tag = TAGS.get(tag_id, tag_id)
                     exif_data[tag] = value
     except Exception as e:
-        logger.warning(f"Failed to extract EXIF from {image_path}: {e}")
+        logger.warning(f"Failed to extract EXIF from a photo: {type(e).__name__}")
     return exif_data
 
 
-def parse_exif_datetime(exif_data: dict) -> datetime | None:
-    """Parse EXIF datetime fields."""
-    for field in ["DateTimeOriginal", "DateTime", "DateTimeDigitized"]:
-        if field in exif_data:
-            try:
-                return datetime.strptime(exif_data[field], "%Y:%m:%d %H:%M:%S")
-            except (ValueError, TypeError):
-                continue
+EXIF_TIMES = {
+    "DateTimeOriginal": "OffsetTimeOriginal",
+    "DateTime": "OffsetTime",
+    "DateTimeDigitized": "OffsetTimeDigitized",
+}
+
+
+def parse_exif_datetime(exif_data: dict, zone: str) -> datetime | None:
+    """When the photo was taken, in UTC.
+
+    EXIF times are the camera's wall clock. The matching offset tag says where
+    that was; without one the wall clock is read in the owner's ``zone``.
+    """
+    for field, offset_field in EXIF_TIMES.items():
+        try:
+            taken = datetime.strptime(exif_data[field], "%Y:%m:%d %H:%M:%S")
+        except (KeyError, ValueError, TypeError):
+            continue
+        try:
+            offset = datetime.strptime(str(exif_data.get(offset_field)).strip(), "%z").tzinfo
+        except ValueError:
+            offset = None
+        return as_utc(taken.replace(tzinfo=offset), zone)
     return None
 
 
@@ -138,11 +154,13 @@ def execute_photo_processing(
     try:
         result = process_content_item(photo, session)
 
-        if job_id:
+        if job_id and result.get("status") == "failed":
+            job_utils.fail_job(session, job_id, "The photo could not be read or embedded")
+        elif job_id:
             job_utils.complete_job(session, job_id, result_id=photo.id, result_type="Photo")
 
         session.commit()
-        logger.info(f"Successfully processed photo: {photo.filename}")
+        logger.info(f"Successfully processed photo {photo.id}")
 
         return PhotoProcessingResult(
             status=str(result.get("status", "")),
@@ -182,8 +200,6 @@ def validate_and_parse_photo(file_path: str) -> tuple[Path, bytes, dict, bytes]:
     if not path.exists():
         raise FileNotFoundError(f"Photo file not found: {path}")
 
-    logger.info(f"Validating and parsing photo: {path}")
-
     content = path.read_bytes()
     exif_data = extract_exif_data(path)
     sha256 = hashlib.sha256(content).digest()
@@ -199,6 +215,7 @@ def create_photo_from_file(
     sha256: bytes,
     creator_id: int | None = None,
     project_id: int | None = None,
+    zone: str = "UTC",
 ) -> Photo:
     """Create a Photo model from file data.
 
@@ -206,7 +223,7 @@ def create_photo_from_file(
     avoid hashing the photo bytes twice. Pass the value returned from
     ``validate_and_parse_photo``.
     """
-    taken_at = parse_exif_datetime(exif_data)
+    taken_at = parse_exif_datetime(exif_data, zone)
     camera = get_camera_info(exif_data)
     lat, lon = get_gps_coordinates(exif_data)
 
@@ -218,8 +235,6 @@ def create_photo_from_file(
         ".png": "image/png",
         ".gif": "image/gif",
         ".webp": "image/webp",
-        ".heic": "image/heic",
-        ".heif": "image/heif",
     }
     mime_type = mime_types.get(suffix, "image/jpeg")
 
@@ -271,36 +286,39 @@ def sync_photo(
     Returns:
         PhotoProcessingResult with status and photo_id
     """
-    logger.info(f"Processing new photo from {file_path} (job_id={job_id})")
+    logger.info(f"Processing new photo (job_id={job_id})")
 
     tags = tags or []
-    path, content, exif_data, sha256 = validate_and_parse_photo(file_path)
+    with job_utils.fail_job_on_error(job_id):
+        path, content, exif_data, sha256 = validate_and_parse_photo(file_path)
 
-    with make_session() as session:
-        if job_id:
-            job_utils.start_job(session, job_id)
-            session.commit()
-
-        existing, sha256 = find_readable_upload(session, Photo, sha256, creator_id, creator_scopes)
-        if existing:
-            logger.info(f"Photo already exists: {existing.filename}")
+        with make_session() as session:
             if job_id:
-                job_utils.complete_job(
-                    session, job_id, result_id=existing.id, result_type="Photo"
-                )
+                job_utils.start_job(session, job_id)
                 session.commit()
-            return {"status": "already_exists", "photo_id": existing.id}
 
-        # Create new photo record (reuse the hash already computed in
-        # validate_and_parse_photo to avoid hashing photo bytes twice).
-        photo = create_photo_from_file(
-            path, content, exif_data, tags, sha256,
-            creator_id=creator_id, project_id=project_id,
-        )
-        session.add(photo)
-        session.flush()
+            existing, sha256 = find_readable_upload(session, Photo, sha256, creator_id, creator_scopes)
+            if existing:
+                logger.info(f"Photo already exists: {existing.id}")
+                if job_id:
+                    job_utils.complete_job(
+                        session, job_id, result_id=existing.id, result_type="Photo"
+                    )
+                    session.commit()
+                return {"status": "already_exists", "photo_id": existing.id}
 
-        return execute_photo_processing(session, photo, job_id=job_id)
+            # Create new photo record (reuse the hash already computed in
+            # validate_and_parse_photo to avoid hashing photo bytes twice).
+            owner = session.get(User, creator_id) if creator_id else None
+            photo = create_photo_from_file(
+                path, content, exif_data, tags, sha256,
+                creator_id=creator_id, project_id=project_id,
+                zone=owner.timezone if owner else "UTC",
+            )
+            session.add(photo)
+            session.flush()
+
+            return execute_photo_processing(session, photo, job_id=job_id)
 
 
 @app.task(name=REPROCESS_PHOTO)

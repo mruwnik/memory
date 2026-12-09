@@ -31,6 +31,8 @@ from memory.common.email_sender import (
     _build_mime_message,
 )
 from memory.parsers.email import parse_email_message
+from memory.workers.email import list_gmail_message_ids
+from memory.workers.tasks.maintenance import reingest_item
 from memory.workers.tasks.email import (
     FAILURE_HOLD_LIMIT,
     FIRST_SYNC_HOLD_LIMIT,
@@ -51,9 +53,10 @@ from memory.workers.tasks.email import (
     sync_imap_messages,
 )
 from tests.conftest import item_events
+from tests.data.mime import nested
 from tests.providers.email_provider import MockEmailProvider
 from tests.providers.gmail_provider import FakeGmailService
-from sqlalchemy.exc import OperationalError, PendingRollbackError
+from sqlalchemy.exc import IntegrityError, OperationalError, PendingRollbackError
 from memory.common.redis_lock import Lock
 
 
@@ -191,6 +194,7 @@ def test_process_email_with_nul_characters(
     assert all("\x00" not in chunk.content for chunk in mail_message.chunks)
 
 
+@pytest.mark.stores_items("mail_message", "email_attachment")
 def test_process_email_with_attachment(db_session, test_email_account, qdrant):
     """Test processing a message with an attachment."""
     mail_message_id = run_process_message(
@@ -221,6 +225,10 @@ def test_process_email_with_attachment(db_session, test_email_account, qdrant):
     )
 
     assert attachments == [(None, "This is a test attachment", "text/plain")]
+    # Subscriptions match on an event's item, so each attachment needs its own.
+    attachment_id = db_session.query(EmailAttachment.id).filter(EmailAttachment.mail_message_id == mail_message.id).scalar()
+    events = db_session.query(Event.item_id, Event.action).filter(Event.kind == "item")
+    assert sorted(events) == sorted([(mail_message.id, "added"), (attachment_id, "added")])
 
 
 def test_stored_email_inherits_account_access_before_embedding(
@@ -256,6 +264,78 @@ def test_stored_email_inherits_account_access_before_embedding(
     assert {(p["project_id"], p["sensitivity"], p["creator_id"]) for p in payloads} == {
         (project.id, "internal", test_user.id)
     }
+
+
+def test_storing_an_email_holds_no_transaction_while_embedding(
+    db_session, test_email_account, qdrant, mock_voyage_client
+):
+    # Postgres kills a connection idle in a transaction for a minute, and one
+    # long attachment's chunking and embedding can take that long.
+    in_transaction = []
+    embed = mock_voyage_client.embed
+
+    def recording(chunks, *args, **kwargs):
+        in_transaction.append(db_session.in_transaction())
+        return embed(chunks, *args, **kwargs)
+
+    mock_voyage_client.embed = mock_voyage_client.multimodal_embed = recording
+    with patch("memory.workers.tasks.email.make_session", lambda: contextlib.nullcontext(db_session)):
+        result = store_email_message(test_email_account.id, "304", "INBOX", EMAIL_WITH_ATTACHMENT_RAW)
+
+    assert result["status"] == "processed"
+    assert result["attachments_count"] == 1
+    assert set(in_transaction) == {False}
+
+
+def losing_a_race(mail_stored: bool):
+    """vectorize_email as it fails for the second of two workers to commit: a
+    unique sha256 is violated after the rival's copy of this mail, or only of
+    an attachment both carry, was committed. The test session is shared, so
+    committing this mail stands in for the rival's copy."""
+
+    def racing(mail, commit):
+        if mail_stored:
+            commit()
+        raise IntegrityError("INSERT", {}, Exception("duplicate key value"))
+
+    return patch("memory.workers.tasks.email.vectorize_email", racing)
+
+
+def test_a_unique_violation_on_mail_another_worker_stored_counts_as_stored(
+    db_session, test_email_account, qdrant
+):
+    with losing_a_race(mail_stored=True):
+        result = store_email_message(test_email_account.id, "306", "INBOX", SIMPLE_EMAIL_RAW)
+
+    assert result == {"status": "already_exists", "message_id": "306"}
+
+
+def test_a_unique_violation_on_anything_else_fails_so_the_mail_is_retried(
+    db_session, test_email_account, qdrant
+):
+    # e.g. an attachment both mails carry, which the rival committed first
+    with losing_a_race(mail_stored=False), pytest.raises(IntegrityError):
+        store_email_message(test_email_account.id, "306", "INBOX", SIMPLE_EMAIL_RAW)
+
+    assert db_session.query(MailMessage).filter_by(imap_uid="306").count() == 0
+
+
+def test_an_email_whose_vectors_failed_to_push_is_left_raw_for_the_raw_item_sweep(
+    db_session, test_email_account, qdrant
+):
+    with (
+        patch("memory.workers.email.push_chunks_to_qdrant", side_effect=ConnectionError("qdrant down")),
+        pytest.raises(ConnectionError),
+    ):
+        store_email_message(test_email_account.id, "305", "INBOX", SIMPLE_EMAIL_RAW)
+    mail = db_session.query(MailMessage).filter_by(imap_uid="305").one()
+    assert (mail.embed_status, len(mail.chunks) > 0) == ("RAW", True)
+
+    result = reingest_item(mail.id, mail.type, "RAW")
+
+    db_session.refresh(mail)
+    assert (result["status"], mail.embed_status) == ("processed", "STORED")
+    assert all(qdrant.retrieve(c.collection_name, [str(c.id)]) for c in mail.chunks)
 
 
 def test_process_empty_message(db_session, test_email_account, qdrant):
@@ -331,8 +411,16 @@ def test_queue_message_skips_stored_message_id(
     mock_proc.delay.assert_not_called()
 
 
-def test_queue_message_tells_apart_a_copy_stored_by_another_account(
-    db_session, test_email_account, test_user
+@pytest.mark.parametrize(
+    "theirs, ours",
+    [
+        (SIMPLE_EMAIL_RAW, SIMPLE_EMAIL_RAW),
+        (SIMPLE_EMAIL_RAW, REDELIVERED_EMAIL_RAW),
+        (EMAIL_WITH_ATTACHMENT_RAW, EMAIL_WITH_ATTACHMENT_RAW),
+    ],
+)
+def test_mail_stored_by_another_account_is_stored_again_for_this_one(
+    db_session, test_email_account, test_user, theirs, ours
 ):
     other = EmailAccount(
         name="Other", email_address="other@example.com", imap_server="imap.example.com",
@@ -341,15 +429,17 @@ def test_queue_message_tells_apart_a_copy_stored_by_another_account(
     db_session.add(other)
     db_session.commit()
     with patch("memory.workers.tasks.email.vectorize_email"):
-        store_email_message(other.id, "101", "INBOX", SIMPLE_EMAIL_RAW)
+        store_email_message(other.id, "101", "INBOX", theirs)
 
     with patch("memory.workers.tasks.email.process_message") as mock_proc:
-        outcome = queue_message(
-            db_session, test_email_account.id, "101", "INBOX", SIMPLE_EMAIL_RAW
-        )
+        outcome = queue_message(db_session, test_email_account.id, "101", "INBOX", ours)
+    with patch("memory.workers.tasks.email.vectorize_email"):
+        stored = store_email_message(test_email_account.id, "101", "INBOX", ours)
 
-    assert outcome is QueueOutcome.STORED_ELSEWHERE
-    mock_proc.delay.assert_not_called()
+    mine = db_session.get(MailMessage, stored["mail_message_id"])
+    assert outcome is QueueOutcome.QUEUED
+    assert mock_proc.delay.called
+    assert (mine.email_account_id, mine.content) == (test_email_account.id, ours)
 
 
 def test_process_message_stores_account_and_uid(db_session, test_email_account, qdrant):
@@ -789,6 +879,30 @@ def run_gmail_sync(db_session, account: EmailAccount, service: FakeGmailService)
     return stats, mock_process
 
 
+@pytest.mark.parametrize("folders", [[], ["INBOX"]])
+def test_sync_gmail_lists_the_mailbox_with_no_transaction_open(db_session, gmail_email_account, qdrant, folders):
+    # Listing a big mailbox takes minutes, and Postgres kills a connection
+    # idle in a transaction for one.
+    gmail_email_account.folders = folders
+    db_session.commit()
+    db_session.expire_all()  # so loading the Google link queries, as in a worker
+    service = FakeGmailService({"new": ["INBOX"]})
+    in_transaction = []
+
+    def listing(*args):
+        in_transaction.append(db_session.in_transaction())
+        return list_gmail_message_ids(*args)
+
+    with (
+        patch("memory.workers.tasks.email.get_gmail_service", side_effect=lambda account, db: account.google_account and service),
+        patch("memory.workers.tasks.email.list_gmail_message_ids", side_effect=listing),
+        patch("memory.workers.tasks.email.process_message"),
+    ):
+        sync_gmail_messages(gmail_email_account, db_session, datetime(1970, 1, 1))
+
+    assert in_transaction == [False] * (1 + len(folders))
+
+
 @pytest.mark.parametrize(
     "folders,mailbox,kept",
     [
@@ -893,31 +1007,23 @@ def test_sync_gmail_forgets_declined_mail_that_left_the_mailbox(
     assert gmail_email_account.gmail_declined_ids == remembered
 
 
-def test_sync_gmail_stores_mail_once_another_accounts_copy_is_gone(
-    db_session, gmail_email_account, test_user
-):
-    other = EmailAccount(
-        name="Other Gmail", email_address="other@gmail.com", account_type="gmail",
-        imap_server="imap.gmail.com", imap_port=993, username="other", password="pw",
-        user_id=test_user.id,
-    )
-    db_session.add(other)
-    db_session.commit()
-    add_gmail_mail(db_session, other, "dup")
-    mailbox = {"dup": ["INBOX"]}
+def test_sync_gmail_declines_mail_too_deeply_nested_to_parse(db_session, gmail_email_account):
+    mailbox = {"deep": ["INBOX"]}
+    first = FakeGmailService(mailbox, raw=lambda _: nested(950))
+    stats, _ = run_gmail_sync(db_session, gmail_email_account, first)
+    second = FakeGmailService(mailbox, raw=lambda _: nested(950))
+    run_gmail_sync(db_session, gmail_email_account, second)
 
-    _, first_queue = run_gmail_sync(db_session, gmail_email_account, FakeGmailService(mailbox))
-    remembered = list(gmail_email_account.gmail_declined_ids)
-    for copy in db_session.query(MailMessage).filter_by(email_account_id=other.id):
-        db_session.delete(copy)
-    db_session.commit()
-    second = FakeGmailService(mailbox)
-    _, second_queue = run_gmail_sync(db_session, gmail_email_account, second)
+    assert stats["errors"] == 0
+    assert (first.raw_fetches, second.raw_fetches) == (["deep"], [])
+    assert gmail_email_account.gmail_declined_ids == ["deep"]
 
-    assert remembered == []
-    assert first_queue.delay.call_count == 0
-    assert second.raw_fetches == ["dup"]
-    assert [c.kwargs["message_id"] for c in second_queue.delay.call_args_list] == ["dup"]
+
+def test_store_email_message_skips_mail_too_deeply_nested_to_parse(db_session, test_email_account):
+    result = store_email_message(test_email_account.id, "deep", "INBOX", nested(950))
+
+    assert result == {"status": "skipped", "reason": "unparseable", "message_id": "deep"}
+    assert db_session.query(MailMessage).count() == 0
 
 
 def test_sync_gmail_does_not_remember_failed_mail(
@@ -982,7 +1088,7 @@ class PoisonableSession:
 
 @patch("memory.workers.tasks.email.process_message")
 @patch("memory.workers.tasks.email.killed_its_worker", return_value=False)
-@patch("memory.workers.tasks.email.check_content_exists")
+@patch("memory.workers.tasks.email.find_stored_message")
 def test_process_email_batch_recovers_after_db_error(
     mock_exists, _killed_its_worker, mock_process_message
 ):
@@ -996,7 +1102,7 @@ def test_process_email_batch_recovers_after_db_error(
     db = PoisonableSession()
     call_count = {"n": 0}
 
-    def fake_check(session, model, **kwargs):
+    def fake_check(session, account_id, parsed_email):
         call_count["n"] += 1
         if session.poisoned:
             raise PendingRollbackError(
@@ -1007,7 +1113,7 @@ def test_process_email_batch_recovers_after_db_error(
             raise OperationalError(
                 "server closed the connection unexpectedly", None, Exception()
             )
-        return False
+        return None
 
     mock_exists.side_effect = fake_check
 
@@ -1291,6 +1397,16 @@ def sync_lock(lock: FakeLock) -> SyncLock:
     return SyncLock(cast(Lock, lock), clock=lock.clock)
 
 
+def test_sync_lock_stays_lost_once_an_extend_fails():
+    lock = FakeLock(ttl_seconds=9)
+    held = sync_lock(lock)
+    lock.advance(10)
+    first = held.held()
+    lock.advance(1)
+
+    assert (first, held.held()) == (False, False)
+
+
 def run_locked_imap_sync(account_id, provider, lock: FakeLock, on_queue=None):
     with patch(
         "memory.workers.tasks.email.email_sync_lock",
@@ -1443,3 +1559,43 @@ def test_mail_without_message_id_is_told_apart_by_content(
         )
 
     assert result is expected
+
+
+RECEIVED = datetime(2024, 5, 14, 10, 0, tzinfo=timezone.utc)
+DATED_RAW = """From: alice@example.com
+To: bob@example.com
+Subject: Dated
+Message-ID: <dated@example.com>
+{date}
+Dated mail"""
+
+
+@pytest.mark.parametrize(
+    "date, received_at, sent_at",
+    [
+        ("Date: Tue, 14 May 2024 09:00:00 +0000\n", RECEIVED, RECEIVED - timedelta(hours=1)),
+        # Old mail moved between servers keeps its own date.
+        ("Date: Fri, 1 Mar 2019 09:00:00 +0000\n", RECEIVED, datetime(2019, 3, 1, 9, tzinfo=timezone.utc)),
+        ("Date: Tue, 1 Jan 2069 10:00:00 +0000\n", RECEIVED, RECEIVED),
+        ("Date: 1 Jan 2024\n", RECEIVED, RECEIVED),
+        ("", RECEIVED, RECEIVED),
+        # No zone, "-0000" (RFC 5322: local zone unknown) or one the parser doesn't
+        # know: the sender's clock is unknown.
+        ("Date: Tue, 14 May 2024 05:00:00\n", RECEIVED, RECEIVED),
+        ("Date: Tue, 14 May 2024 05:00:00 -0000\n", RECEIVED, RECEIVED),
+        ("Date: Tue, 14 May 2024 05:00:00 CET\n", RECEIVED, RECEIVED),
+        ("", None, None),
+    ],
+    ids=[
+        "header", "old-header", "future-header", "unparseable", "missing",
+        "no-zone", "unknown-zone-marker", "unknown-zone-name", "no-receive-time",
+    ],
+)
+def test_sent_at_falls_back_to_when_the_server_received_the_mail(
+    db_session, test_email_account, date, received_at, sent_at
+):
+    with patch("memory.workers.tasks.email.vectorize_email"):
+        store_email_message(test_email_account.id, "7", "INBOX", DATED_RAW.format(date=date), received_at)
+
+    stored = db_session.query(MailMessage).filter_by(message_id="<dated@example.com>").one()
+    assert stored.sent_at == sent_at

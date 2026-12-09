@@ -74,6 +74,19 @@ def test_navigation_to_client_route_serves_index_without_login(web, path):
     assert response.text == INDEX
 
 
+def test_the_ui_page_only_runs_its_own_scripts(web):
+    csp = web.get("/sources", headers={"Accept": HTML}).headers["content-security-policy"]
+
+    directives = dict(d.strip().split(" ", 1) for d in csp.split(";"))
+    assert {k: directives[k] for k in ("script-src", "object-src", "base-uri", "connect-src", "frame-ancestors")} == {
+        "script-src": "'self'",
+        "object-src": "'none'",
+        "base-uri": "'none'",
+        "connect-src": "'self'",
+        "frame-ancestors": "'none'",
+    }
+
+
 @pytest.mark.parametrize("path", ["../secret.txt", "/../secret.txt", "assets/../../secret.txt", "", "assets"])
 def test_static_file_stays_inside_the_build(web, path):
     assert static_file(path) is None

@@ -2,7 +2,7 @@ import React, { useState, useEffect } from 'react'
 import { useParams } from 'react-router-dom'
 import { getPollResults, usePolls } from '../../hooks/usePolls'
 import type { Poll, SlotAggregation } from '../../hooks/usePolls'
-import PollGrid from './PollGrid'
+import PollGrid, { pollDailyWindow } from './PollGrid'
 import {
   getUserTimezone,
   COMMON_TIMEZONES,
@@ -10,7 +10,7 @@ import {
   formatSlotTime,
 } from '../../utils/timezones'
 import { useAuth } from '../../hooks/useAuth'
-import { Button, ButtonLink, Card, ConfirmButton, FormActions, List, Modal, Notice, Page, Row, Section, Select, Stat, StatGrid, useActionNotice, copyText } from '@/components/shared/ui'
+import { Button, ButtonLink, Card, ConfirmButton, Fieldset, FormActions, List, Modal, Notice, Page, Row, Section, Select, Stat, StatGrid, useActionNotice, copyText } from '@/components/shared/ui'
 import { PollStatusBadge } from './PollStatusBadge'
 
 export const PollResults: React.FC = () => {
@@ -88,6 +88,7 @@ export const PollResults: React.FC = () => {
   return (
     <Page
       title={<>{poll.title}<PollStatusBadge status={poll.status} /></>}
+      documentTitle={poll.title}
       back={back}
       description={poll.description}
       actions={<>
@@ -137,8 +138,8 @@ export const PollResults: React.FC = () => {
           <Modal title="Finalize poll" onClose={() => setShowFinalizeModal(false)} size="md">
             {bestSlots.length > 0 ? (
               <>
-                <p className="text-slate-600 mb-4">Select a time to schedule the meeting:</p>
-                <div className="space-y-2 max-h-64 overflow-y-auto mb-4">
+                <Fieldset legend="Time to schedule" hint="The best times, most available first." className="mb-4">
+                <div className="space-y-2 max-h-64 overflow-y-auto">
                   {bestSlots.slice(0, 10).map((slot, i) => (
                     <label key={i} className="flex items-center gap-3 p-3 border border-slate-200 rounded-lg cursor-pointer hover:bg-slate-50">
                       <input
@@ -156,6 +157,7 @@ export const PollResults: React.FC = () => {
                     </label>
                   ))}
                 </div>
+                </Fieldset>
               </>
             ) : (
               <p className="text-slate-600 mb-4">No responses yet, so there is no time to pick. Share the poll and finalize once people have added their availability.</p>
@@ -217,6 +219,7 @@ export const PollResults: React.FC = () => {
             datetimeStart={new Date(poll.datetime_start)}
             datetimeEnd={new Date(poll.datetime_end)}
             slotDurationMinutes={poll.slot_duration_minutes}
+            dailyWindow={pollDailyWindow(poll)}
             displayTimezone={displayTimezone}
             selectedSlots={[]}
             aggregatedData={aggregation}

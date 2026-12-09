@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react'
 import {
-  DEFAULT_KEY_DAILY_CAP_USD, KEY_PROVIDERS, PROVIDER_NAMES, useAgents,
+  KEY_PROVIDERS, PROVIDER_NAMES, useAgents,
   type KeyDeleteResult, type KeyProvider, type KeyUpsert, type ProviderKey, type SystemAgentEntry,
 } from '@/hooks/useAgents'
 import { useAuth } from '@/hooks/useAuth'
@@ -12,9 +12,7 @@ import { Badge, Button, ConfirmButton, EmptyState, Field, FieldRow, FormActions,
 type Keys = Record<KeyProvider, ProviderKey[]>
 type Save = (body: KeyUpsert) => Promise<void>
 
-const CAP_HINT = `Optional. Without one, ${formatCost(DEFAULT_KEY_DAILY_CAP_USD)}/day applies unless the agent sets a daily cap.`
-
-export function AddKeyForm({ initialProvider, onSave }: { initialProvider: KeyProvider; onSave: Save }) {
+export function AddKeyForm({ initialProvider, defaultCap, onSave }: { initialProvider: KeyProvider; defaultCap: string; onSave: Save }) {
   const [provider, setProvider] = useState<KeyProvider>(initialProvider)
   const [label, setLabel] = useState('')
   const [key, setKey] = useState('')
@@ -40,8 +38,8 @@ export function AddKeyForm({ initialProvider, onSave }: { initialProvider: KeyPr
         <Field label="API key" hint={`Checked with ${PROVIDER_NAMES[provider]} before it is saved, and never shown again.`}>
           <Input type="password" required autoComplete="off" value={key} onChange={e => setKey(e.target.value)} />
         </Field>
-        <Field label="Max $ per day" hint={CAP_HINT}>
-          <Input inputMode="decimal" placeholder={DEFAULT_KEY_DAILY_CAP_USD} value={cap} onChange={e => setCap(e.target.value)} />
+        <Field label="Max $ per day" hint={defaultCap ? `Optional. Without one, ${formatCost(defaultCap)}/day applies unless the agent sets a daily cap.` : 'Optional.'}>
+          <Input inputMode="decimal" placeholder={defaultCap} value={cap} onChange={e => setCap(e.target.value)} />
         </Field>
       </FieldRow>
       {error && <Notice tone="error">{error}</Notice>}
@@ -62,7 +60,7 @@ const EDITS: Record<Edit, { label: string; initial: (k: ProviderKey) => string; 
   cap: { label: 'Max $ per day', initial: k => k.max_cost_usd_per_day ?? '', body: value => ({ maxCostUsdPerDay: value.trim() }) },
 }
 
-function EditKeyForm({ entry, edit, onSave, onDone }: { entry: ProviderKey; edit: Edit; onSave: Save; onDone: () => void }) {
+function EditKeyForm({ entry, edit, defaultCap, onSave, onDone }: { entry: ProviderKey; edit: Edit; defaultCap: string; onSave: Save; onDone: () => void }) {
   const [value, setValue] = useState(EDITS[edit].initial(entry))
   const { busy, error, submit } = useSubmit()
   const save = (e: FormEvent) => {
@@ -76,12 +74,12 @@ function EditKeyForm({ entry, edit, onSave, onDone }: { entry: ProviderKey; edit
   return (
     <form className="w-full flex flex-wrap items-start gap-2" onSubmit={save}>
       <Field className="flex-1 min-w-48" label={EDITS[edit].label} error={error}
-        hint={edit === 'cap' ? `Leave empty for no cap of its own (${formatCost(DEFAULT_KEY_DAILY_CAP_USD)}/day unless the agent sets one).` : undefined}>
+        hint={edit === 'cap' ? `Leave empty for no cap of its own (${formatCost(defaultCap)}/day unless the agent sets one).` : undefined}>
         {edit === 'key'
           ? <Input autoFocus type="password" required autoComplete="off" value={value} onChange={e => setValue(e.target.value)} />
           : edit === 'label'
             ? <Input autoFocus required maxLength={100} value={value} onChange={e => setValue(e.target.value)} />
-            : <Input autoFocus inputMode="decimal" placeholder={DEFAULT_KEY_DAILY_CAP_USD} value={value} onChange={e => setValue(e.target.value)} />}
+            : <Input autoFocus inputMode="decimal" placeholder={defaultCap} value={value} onChange={e => setValue(e.target.value)} />}
       </Field>
       <div className="flex gap-2 pt-6">
         <Button type="submit" size="sm" variant="primary" disabled={busy || (edit !== 'cap' && !value.trim())}>
@@ -93,9 +91,10 @@ function EditKeyForm({ entry, edit, onSave, onDone }: { entry: ProviderKey; edit
   )
 }
 
-function KeyRow({ entry, onSave, onDelete, isAdmin }: {
+function KeyRow({ entry, defaultCap, onSave, onDelete, isAdmin }: {
   isAdmin: boolean
   entry: ProviderKey
+  defaultCap: string
   onSave: Save
   onDelete: () => void
 }) {
@@ -113,7 +112,7 @@ function KeyRow({ entry, onSave, onDelete, isAdmin }: {
     closed.current = edit
     setEdit(null)
   }
-  const cap = entry.max_cost_usd_per_day ? `${formatCost(entry.max_cost_usd_per_day)}/day cap` : `${formatCost(DEFAULT_KEY_DAILY_CAP_USD)}/day default cap`
+  const cap = entry.max_cost_usd_per_day ? `${formatCost(entry.max_cost_usd_per_day)}/day cap` : `${formatCost(defaultCap)}/day default cap`
 
   return (
     <Row
@@ -151,7 +150,7 @@ function KeyRow({ entry, onSave, onDelete, isAdmin }: {
         </RowError>
       )}
       {makeDefault.error && <RowError live>{makeDefault.error}</RowError>}
-      {edit && <EditKeyForm entry={entry} edit={edit} onSave={onSave} onDone={done} />}
+      {edit && <EditKeyForm entry={entry} edit={edit} defaultCap={defaultCap} onSave={onSave} onDone={done} />}
     </Row>
   )
 }
@@ -170,6 +169,7 @@ export default function KeysPage() {
   const { hasScope } = useAuth()
   const { listKeys, upsertKey, deleteKey, listSystemAgents } = useAgents()
   const [keys, setKeys] = useState<Keys | null>(null)
+  const [defaultCap, setDefaultCap] = useState('')
   const [adding, setAdding] = useState<KeyProvider | null>(null)
   const [outcome, setOutcome] = useState<{ tone: 'success' | 'warning'; message: string } | null>(null)
   const [actionError, setActionError] = useState<string | null>(null)
@@ -181,7 +181,10 @@ export default function KeysPage() {
     setLoadError(null)
     setSystemError(null)
     listKeys()
-      .then(result => setKeys(result.providers))
+      .then(result => {
+        setKeys(result.providers)
+        setDefaultCap(result.default_daily_cost_usd)
+      })
       .catch(e => setLoadError(e.message))
     listSystemAgents().then(setSystemAgents).catch(e => setSystemError(e.message))
   }, [listKeys, listSystemAgents])
@@ -213,7 +216,7 @@ export default function KeysPage() {
     >
       {adding && (
         <Modal title="Add LLM key" onClose={() => setAdding(null)} size="xl">
-          <AddKeyForm initialProvider={adding} onSave={async body => {
+          <AddKeyForm initialProvider={adding} defaultCap={defaultCap} onSave={async body => {
             await save(body)
             setAdding(null)
           }} />
@@ -229,7 +232,7 @@ export default function KeysPage() {
             : (
               <List>
                 {keys[provider].map(entry => (
-                  <KeyRow key={entry.id} isAdmin={hasScope('admin')} entry={entry} onSave={save} onDelete={() => confirmDelete(entry)} />
+                  <KeyRow key={entry.id} isAdmin={hasScope('admin')} entry={entry} defaultCap={defaultCap} onSave={save} onDelete={() => confirmDelete(entry)} />
                 ))}
               </List>
             )}

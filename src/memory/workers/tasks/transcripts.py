@@ -25,7 +25,7 @@ from memory.common.celery_app import (
     SYNC_TRANSCRIPT_ACCOUNT,
     app,
 )
-from memory.common.db.connection import DBSession, make_session
+from memory.common.db.connection import DBSession, make_session, released
 from memory.common.db.models import TranscriptAccount
 from memory.common.db.models.source_items import Meeting
 from memory.common.content_processing import safe_task_execution
@@ -139,12 +139,8 @@ def dispatch_unseen(
     """
     stub_ids = [s["id"] for s in stubs if s.get("id")]
     already = known_external_ids(db, stub_ids)
-    dispatched = 0
 
-    for stub in stubs:
-        sid = stub.get("id")
-        if not sid or sid in already:
-            continue
+    def recorded(stub: dict) -> bool:
         call = make_call(
             parse_date(stub.get("dateString")),
             stub.get("duration"),
@@ -152,20 +148,24 @@ def dispatch_unseen(
             stub.get("title"),
             stub.get("participants") or [],
         )
-        if find_recorded_call(db, account.user_id, "fireflies", call):
-            continue
-        full = client.get_transcript(sid)
-        if not full:
-            continue
-        if dispatch_transcript(full, account):
-            dispatched += 1
+        return bool(find_recorded_call(db, account.user_id, "fireflies", call))
+
+    unseen = [s["id"] for s in stubs if s.get("id") and s["id"] not in already and not recorded(s)]
+
+    dispatched = 0
+    with released(db):
+        for sid in unseen:
+            full = client.get_transcript(sid)
+            if full and dispatch_transcript(full, account):
+                dispatched += 1
     return dispatched
 
 
 def fireflies_walk(account: TranscriptAccount, db: DBSession, *, floor: datetime) -> int:
     """Fetch every stub in the [floor, now] window, then dispatch the unseen ones."""
     client = FirefliesClient(account.api_key)
-    stubs = walk_window(client, from_date=floor)
+    with released(db):
+        stubs = walk_window(client, from_date=floor)
     logger.info(f"Fireflies walk (floor {floor.isoformat()}): {len(stubs)} stubs")
     return dispatch_unseen(stubs, client, account, db)
 

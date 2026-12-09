@@ -10,6 +10,7 @@ from unittest.mock import patch
 
 import pytest
 
+from memory.common.content_processing import create_content_hash
 from memory.common.db.models import Person, PersonTidbit
 from memory.common.db.models.source_item import Chunk
 from memory.workers.tasks import people
@@ -65,6 +66,7 @@ def sample_person(db_session):
 # =============================================================================
 
 
+@pytest.mark.stores_items("person_tidbit")
 def test_sync_person_tidbit_success(mock_make_session, sample_person, qdrant):
     """Test creating a tidbit for an existing person."""
     result = people.sync_person_tidbit(
@@ -87,6 +89,38 @@ def test_sync_person_tidbit_success(mock_make_session, sample_person, qdrant):
     assert tidbit.content == "This is a test tidbit"
     assert tidbit.tidbit_type == "note"
     assert tidbit.tags == ["test"]
+
+
+@pytest.mark.parametrize(
+    "second, legacy, expected",
+    [
+        ({}, False, "already_exists"),
+        ({"creator": "regular"}, False, "processed"),
+        ({"sensitivity": "confidential"}, False, "processed"),
+        ({"tidbit_type": "fact"}, False, "processed"),
+        # Stored before the hash named its owner and placement.
+        ({}, True, "already_exists"),
+        ({"creator": "regular"}, True, "processed"),
+    ],
+)
+def test_identical_tidbits_are_one_only_with_the_same_owner_and_placement(
+    mock_make_session, sample_person, admin_user, regular_user, qdrant, second, legacy, expected
+):
+    users = {"admin": admin_user, "regular": regular_user}
+    first = {"creator": "admin", "sensitivity": "basic", "tidbit_type": "note"}
+
+    def add(creator, **kw):
+        return people.sync_person_tidbit(
+            person_id=sample_person.id, content="Prefers email", creator_id=users[creator].id, **kw
+        )
+
+    add(**first)
+    if legacy:
+        stored = mock_make_session.query(PersonTidbit).filter_by(person_id=sample_person.id).one()
+        stored.sha256 = create_content_hash("person_tidbit:test_person:note:Prefers email")
+    mock_make_session.commit()
+
+    assert add(**(first | second))["status"] == expected
 
 
 def test_sync_person_tidbit_person_not_found(mock_make_session, qdrant):

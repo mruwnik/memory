@@ -31,7 +31,7 @@ TASK_NAME = register_custom_beat(
 # "run" is the convention, but you can use anything.
 @app.task(name=TASK_NAME)
 def run():
-    with make_session() as session:
+    with make_session():
         # Full access to DB, Discord, GitHub clients, etc.
         pass
     return {"status": "success"}

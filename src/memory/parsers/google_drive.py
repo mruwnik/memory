@@ -5,14 +5,16 @@ import io
 import logging
 import zipfile
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Any, Generator, TypedDict
 
 import defusedxml.ElementTree as DefusedElementTree
+import httpx
 
 from memory.common.zip_limits import check_office_zip
 from memory.common import settings
 from memory.common.extract import read_pdf_pages
+from memory.common.safe_http import public_sync_http_client
 
 logger = logging.getLogger(__name__)
 
@@ -109,6 +111,9 @@ class GoogleDriveClient:
     ):
         self.credentials = credentials
         self._service = None
+        # Whether the last list_files_in_folder stopped at MAX_FOLDER_DEPTH, so its
+        # listing can't be taken as everything the folder holds.
+        self.listing_cut_short = False
         # Use provided values or fall back to settings
         self._client_id = client_id or settings.GOOGLE_CLIENT_ID
         self._client_secret = client_secret or settings.GOOGLE_CLIENT_SECRET
@@ -176,8 +181,11 @@ class GoogleDriveClient:
         Yields:
             Tuples of (file_metadata, parent_folder_path)
         """
+        if _depth == 0:
+            self.listing_cut_short = False
         # Prevent stack overflow on deep/circular folder structures
         if _depth >= self.MAX_FOLDER_DEPTH:
+            self.listing_cut_short = True
             logger.warning(
                 f"Max folder depth ({self.MAX_FOLDER_DEPTH}) exceeded at {_current_path}, "
                 f"skipping deeper traversal"
@@ -240,7 +248,7 @@ class GoogleDriveClient:
                             _seen=seen,
                         )
                     elif file["id"] in exclude_folder_ids:
-                        logger.info(f"Skipping excluded folder: {file['name']} ({file['id']})")
+                        logger.info(f"Skipping excluded folder {file['id']}")
                 else:
                     seen.add(file["id"])
                     yield file, _current_path
@@ -302,7 +310,7 @@ class GoogleDriveClient:
         file_id = file_metadata["id"]
         mime_type = file_metadata["mimeType"]
 
-        logger.info(f"Fetching file: {file_metadata['name']} ({mime_type})")
+        logger.info(f"Fetching file {file_id} ({mime_type})")
 
         # Download/export content
         content_bytes = self.export_file(file_id, mime_type)
@@ -433,6 +441,25 @@ def _get_oauth_config(session: Any) -> tuple[str, str, str]:
     )
 
 
+GOOGLE_REVOKE_URL = "https://oauth2.googleapis.com/revoke"
+
+
+def revoke_google_token(token: str) -> bool:
+    """Ask Google to revoke an OAuth token (a refresh token ends the whole grant);
+    whether it is dead now."""
+    try:
+        with public_sync_http_client(timeout=15) as client:
+            response = client.post(GOOGLE_REVOKE_URL, data={"token": token})
+    except httpx.HTTPError:
+        logger.warning("Google token revoke failed to reach Google")
+        return False
+    # invalid_token: already revoked or expired.
+    if response.status_code == 200 or (response.status_code == 400 and "invalid_token" in response.text):
+        return True
+    logger.warning("Google token revoke refused status=%s", response.status_code)
+    return False
+
+
 def refresh_credentials(account: Any, session: Any) -> Any:
     """Refresh OAuth2 credentials if expired."""
     from google.auth.transport.requests import Request
@@ -440,6 +467,7 @@ def refresh_credentials(account: Any, session: Any) -> Any:
 
     client_id, client_secret, token_uri = _get_oauth_config(session)
 
+    expires_at = account.token_expires_at
     credentials = Credentials(
         token=account.access_token,
         refresh_token=account.refresh_token,
@@ -447,14 +475,17 @@ def refresh_credentials(account: Any, session: Any) -> Any:
         client_id=client_id,
         client_secret=client_secret,
         scopes=account.scopes or [],
+        # google-auth compares naive UTC, and with no expiry never refreshes
+        expiry=expires_at and expires_at.astimezone(timezone.utc).replace(tzinfo=None),
     )
 
     if credentials.expired and credentials.refresh_token:
         credentials.refresh(Request())
 
-        # Update stored tokens
         account.access_token = credentials.token
-        account.token_expires_at = credentials.expiry
+        account.token_expires_at = credentials.expiry and credentials.expiry.replace(
+            tzinfo=timezone.utc
+        )
         session.commit()
 
     return credentials

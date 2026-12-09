@@ -65,7 +65,7 @@ class PersonTidbit(SourceItem):
         BigInteger, ForeignKey("source_item.id", ondelete="CASCADE"), primary_key=True
     )
     person_id: Mapped[int] = mapped_column(
-        BigInteger, ForeignKey("people.id", ondelete="CASCADE"), nullable=False
+        BigInteger, ForeignKey("people.id", ondelete="CASCADE"), nullable=False, index=True
     )
     # Note: creator_id is inherited from SourceItem
     tidbit_type: Mapped[str] = mapped_column(Text, nullable=False, server_default="note")

@@ -1,5 +1,6 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest'
 import { renderWithRouter, screen, waitFor, within } from '@/test/utils'
+import { MCPError } from '@/hooks/useMCP'
 
 const listTranscriptAccounts = vi.fn()
 const createTranscriptAccount = vi.fn()
@@ -119,6 +120,13 @@ describe('TranscriptsPanel - load states', () => {
     expect(await screen.findByText(/No transcript accounts configured/)).toBeInTheDocument()
   })
 
+  it('lists accounts when the project list is refused', async () => {
+    listTranscriptAccounts.mockResolvedValue([account()])
+    listProjects.mockRejectedValue(new MCPError('Access denied', undefined, true))
+    renderWithRouter(<TranscriptsPanel />)
+    expect(await screen.findByText('My Fireflies')).toBeInTheDocument()
+  })
+
   it('renders a populated account card with provider, tags and sensitivity', async () => {
     listTranscriptAccounts.mockResolvedValue([account()])
     renderWithRouter(<TranscriptsPanel />)
@@ -222,6 +230,21 @@ describe('TranscriptsPanel - create flow', () => {
 
 describe('TranscriptsPanel - edit flow', () => {
   beforeEach(() => listTranscriptAccounts.mockResolvedValue([account()]))
+
+  it('clears the project by sending null', async () => {
+    listTranscriptAccounts.mockResolvedValue([account({ project_id: 10 })])
+    const { user } = renderWithRouter(<TranscriptsPanel />, { modules: new Set(['teams']) })
+    await screen.findByText('My Fireflies')
+
+    await user.click(screen.getByRole('button', { name: 'Edit' }))
+    const projectSelect = await waitFor(() =>
+      screen.getAllByRole('combobox').find(el => within(el).queryByRole('option', { name: /Proj/ }))!,
+    )
+    await user.selectOptions(projectSelect, '')
+    await user.click(screen.getByRole('button', { name: 'Save' }))
+
+    await waitFor(() => expect(updateTranscriptAccount.mock.calls[0][1]).toHaveProperty('project_id', null))
+  })
 
   it('disables provider and omits api_key when left blank', async () => {
     const { user } = renderWithRouter(<TranscriptsPanel />)

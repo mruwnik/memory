@@ -76,11 +76,16 @@ async def rank_chunks(
     if failures:
         logger.warning(f"Scoring failed for some of {len(chunks)} chunks: {', '.join(failures)}")
     for chunk, llm_score in zip(chunks, scores):
-        # A failed score keeps the reranker's: a rate limit shouldn't drop results under min_score.
         if isinstance(llm_score, float):
             chunk.relevance_score = llm_score
+    # min_score is on the LLM's scale. An unscored chunk keeps its earlier score, which
+    # may be an RRF score far below it, so a failed or skipped score never drops a result.
     return sorted(
-        [chunk for chunk in chunks if chunk_score(chunk) >= min_score],
+        [
+            chunk
+            for chunk, llm_score in zip(chunks, scores)
+            if not isinstance(llm_score, float) or chunk_score(chunk) >= min_score
+        ],
         key=chunk_score,
         reverse=True,
     )

@@ -34,8 +34,9 @@ from sqlalchemy.dialects import postgresql
 from sqlalchemy.orm import aliased
 
 from memory.common import settings
-from memory.agents.caps import RateExceeded, check_hourly_rate, subscription_limit
+from memory.agents.caps import CapExceeded, RateExceeded, check_hourly_rate, subscription_limit
 from memory.agents.principal import PrincipalRevoked, standing_key
+from memory.agents.regex_size import MAX_UNROLLED_REGEX, unrolled_size
 from memory.agents.raw_events import DEFAULT_RAW_BACKLOG, RawConfig, raw_matches
 from memory.common.access_control import (
     UserProxy,
@@ -72,6 +73,7 @@ from memory.common.db.models import (
     SlackApp,
     SlackMessage,
     SourceItem,
+    Task,
     User,
 )
 from memory.common.db.models.events import ADDED, ITEM, LINKS_ITEMS, RAW, REMOVED, STORED, TIME_KINDS
@@ -157,6 +159,11 @@ NEWS: frozenset[Change] = frozenset({"commits", "comments", "review", "checks_co
 MENTION = re.compile(r"<@!?(\w+)(?:\|[^>]*)?>")
 
 
+# Parts of a bigger item (one book is hundreds of sections): only a filter that names
+# the type gets them, so a broad filter doesn't fire once per part.
+NAMED_ONLY_TYPES = frozenset({"book_section", "email_attachment"})
+
+
 def source_types() -> list[str]:
     """Every SourceItem subtype a filter can name (sessions are owner-private)."""
     return sorted(
@@ -201,6 +208,9 @@ class IngestFilter(BaseModel):
     threads_im_in: bool = False
     # Discord/Slack direct messages that reached the owner's bots or Slack apps.
     dms_to_me: bool = False
+    # Items the owner may read only because someone else's item names one of their
+    # People (a meeting attendee, a mail correspondent): that someone wrote them.
+    linked_to_me: bool = False
 
     @field_validator("channel_ids", "exclude_channel_ids")
     @classmethod
@@ -224,6 +234,10 @@ class IngestFilter(BaseModel):
     def compiles(cls, value: str | None) -> str | None:
         if value is None:
             return None
+        if unrolled_size(value) > MAX_UNROLLED_REGEX:
+            raise ValueError(
+                f"regex is too large: its counted repeats unroll to more than {MAX_UNROLLED_REGEX} steps"
+            )
         try:
             # The engine regex_search matches with, whose syntax differs from re's.
             regex.compile(value)
@@ -426,6 +440,20 @@ def github_version_part(item: GithubItem) -> str:
     )
 
 
+def task_version_part(item: Task) -> str:
+    due = item.due_date
+    return json.dumps(
+        {
+            "title": item.task_title,
+            "status": item.status,
+            "priority": item.priority,
+            "due": due.isoformat() if due else None,
+            "people": sorted(p.id for p in item.people),
+        },
+        sort_keys=True,
+    )
+
+
 # The version a removal claims: no item version hashes to it.
 REMOVED_VERSION = hashlib.sha256(b"\x00removed").digest()
 REMOVED_CHANGE = "removed"
@@ -434,8 +462,7 @@ REMOVED_CHANGE = "removed"
 def content_version(item: SourceItem) -> bytes:
     """What an edit changes, read off the item: not every ingester updates sha256 on an edit.
 
-    Raw content counts as well as the body, as Slack edits leave resolved_content
-    as it was. The migration that added claim versions backfills, in SQL, the
+    The migration that added claim versions backfills, in SQL, the
     version of title, content and body only, so a GitHub item's backfilled
     version differs from the one computed here.
     GitHub items also count what their sync reports as changes beyond the
@@ -448,10 +475,14 @@ def content_version(item: SourceItem) -> bytes:
     its repo's content mode. A sync that moves only updated-at reports no
     change, writes no event and so delivers nothing; a later reprocess of
     that item redelivers it once to on_edit subscriptions that saw it.
+    A task counts its title, status, priority, due date and people, which its
+    changes set without touching its content.
     """
     parts = (item_title(item) or "", item.content or "", item_body(item))
     if isinstance(item, GithubItem):
         parts += (github_version_part(item),)
+    if isinstance(item, Task):
+        parts += (task_version_part(item),)
     return hashlib.sha256("\x1f".join(parts).encode()).digest()
 
 
@@ -537,7 +568,11 @@ def failed_filter(f: IngestFilter, facts: ItemFacts, me: Me = Me(), subscription
     text = facts.text[:MAX_MATCH_TEXT_CHARS].lower()
     channels = {facts.channel_id, facts.parent_channel_id}
     checks = (
-        ("source_types", lambda: facts.source_type in f.source_types, f.source_types),
+        (
+            "source_types",
+            lambda: facts.source_type in f.source_types,
+            f.source_types or facts.source_type in NAMED_ONLY_TYPES,
+        ),
         ("tags_any", lambda: bool(facts.tags & set(f.tags_any)), f.tags_any),
         ("channel_ids", lambda: bool(channels & set(f.channel_ids)), f.channel_ids),
         ("exclude_channel_ids", lambda: not channels & set(f.exclude_channel_ids), f.exclude_channel_ids),
@@ -599,7 +634,16 @@ class Posted(BaseModel):
         return self
 
 
-POSTED = TypeAdapter(Annotated[list[Posted], Field(max_length=MAX_FILTER_VALUES)])
+class PostedItem(BaseModel):
+    """An item a consumer wrote in Memory itself (a note, task, observation), by
+    id: a queue worker's tool calls carry no run to tie them to its delivery."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    item_id: int = Field(gt=0)
+
+
+POSTED = TypeAdapter(Annotated[list[Posted | PostedItem], Field(max_length=MAX_FILTER_VALUES)])
 
 
 def posted_ref(item: SourceItem) -> tuple[str, str] | None:
@@ -624,17 +668,23 @@ def recent_runs(subscription_id: int) -> tuple[Any, ...]:
 
 def posted_among(db: DBSession, subscription_id: int, items: Iterable[SourceItem]) -> set[int]:
     """The ids of `items` that a run of the subscription reported posting."""
+    items = list(items)
     refs = {ref: item.id for item in items if (ref := posted_ref(item))}
-    if not refs:
-        return set()
     entries = [[{"source": source, "external_id": external_id}] for source, external_id in refs]
+    entries += [[{"item_id": item.id}] for item in items]
+    if not entries:
+        return set()
     reports = db.scalars(
         select(AgentRun.posted).where(
             *recent_runs(subscription_id), or_(*(AgentRun.posted.contains(e) for e in entries))
         )
     )
-    found = {(p["source"], p["external_id"]) for posted in reports for p in posted or []}
-    return {item_id for ref, item_id in refs.items() if ref in found}
+    posts = [p for posted in reports for p in posted or []]
+    found = {(p["source"], p["external_id"]) for p in posts if "source" in p}
+    by_id = {p["item_id"] for p in posts if "item_id" in p}
+    return {item_id for ref, item_id in refs.items() if ref in found} | (
+        {item.id for item in items} & by_id
+    )
 
 
 def discord_thread_id(item: DiscordMessage) -> int | None:
@@ -800,9 +850,11 @@ def can_read(owner: User, key: APIKey | None) -> bool:
 
 
 def accessible_ids(
-    db: DBSession, owner: User, key: APIKey | None, item_ids: list[int]
+    db: DBSession, owner: User, key: APIKey | None, item_ids: list[int], *, person_links: bool = True
 ) -> list[int]:
-    """The subset of item_ids `owner` may read through `key`, by the same filter search uses."""
+    """The subset of item_ids `owner` may read through `key`, by the same filter search
+    uses; without `person_links`, not counting items readable only because they name
+    one of the owner's People."""
     scopes = credential_scopes(owner, key)
     if not {SCOPE_READ, SCOPE_ADMIN} & set(scopes):
         return []
@@ -812,6 +864,8 @@ def accessible_ids(
         if has_admin_scope(reader)
         else build_access_filter(reader, get_user_project_roles(db, reader))
     )
+    if access_filter is not None and not person_links:
+        access_filter.person_id = None
     query = db.query(SourceItem.id).filter(
         SourceItem.id.in_(item_ids), SourceItem.modality.notin_(SESSION_COLLECTIONS)
     )
@@ -917,6 +971,13 @@ def dedupe_key(subscription_id: int, deliveries: list[Delivery]) -> str:
     return f"{subscription_id}:batch:{digest[:32]}"
 
 
+def within_reach(inserted: datetime | None) -> bool:
+    """Whether an item is recent enough to match a subscription with no delivery of
+    it: claims past DELIVERY_RETENTION are purged, so an older item could otherwise
+    be announced a second time."""
+    return inserted is not None and inserted >= datetime.now(timezone.utc) - DELIVERY_RETENTION
+
+
 def may_claim(seen: Collection[bytes], version: bytes, *, fresh: bool, on_edit: bool) -> bool:
     """An unseen item matches only if `fresh`; after that, only with on_edit, once
     per version. An edit of an item the subscription never saw can't be told from a
@@ -1001,6 +1062,7 @@ def take_over(db: DBSession, match: Delivery) -> None:
     for r in replaced:
         r.status = SKIPPED_COALESCED
     match.created_at, match.not_before = replaced[0].created_at, replaced[0].not_before
+    match.held_back = replaced[0].held_back
     match.coalesced = sorted(i for r in replaced for i in [*r.coalesced, r.item_id])
     mine = [(r.edited, r.changes) for r in replaced if r.item_id == match.item_id]
     mine.append((match.edited, match.changes))
@@ -1156,7 +1218,9 @@ def live_subscriptions(
             per_owner[owner.id] = owner_me(db, owner.id)
         # Validity is left to the fire, which trips the breaker if the key is gone.
         key = db.get(APIKey, subscription.api_key_id) if subscription.api_key_id else None
-        readable = frozenset(accessible_ids(db, owner, key, item_ids))
+        readable = frozenset(
+            accessible_ids(db, owner, key, item_ids, person_links=config.filter.linked_to_me)
+        )
         posts = exists().where(*recent_runs(subscription.id), AgentRun.posted.is_not(None))
         live.append(
             LiveSubscription(
@@ -1215,6 +1279,27 @@ def dry_run(db: DBSession, subscription: Subscription, item: SourceItem) -> str 
     return rejection(db, t, live_facts(item, live), ItemLookups(db, item))
 
 
+def writer(db: DBSession, event: Event) -> int | None:
+    """The subscription one of whose runs, or a run it started at any depth, wrote the
+    event's item, if one did: what a subscription's agent writes must not start its next
+    run. Only the root of a run tree carries the subscription."""
+    if event.caused_by_run is None:
+        return None
+    ancestors = (
+        select(AgentRun.id, AgentRun.parent_run_id, AgentRun.subscription_id)
+        .where(AgentRun.id == event.caused_by_run)
+        .cte("ancestors", recursive=True)
+    )
+    ancestors = ancestors.union_all(
+        select(AgentRun.id, AgentRun.parent_run_id, AgentRun.subscription_id).where(
+            AgentRun.id == ancestors.c.parent_run_id
+        )
+    )
+    return db.scalar(
+        select(ancestors.c.subscription_id).where(ancestors.c.parent_run_id.is_(None))
+    )
+
+
 def match_item(
     db: DBSession, live: list[LiveSubscription], event: Event, replay: bool = False
 ) -> list[Claimed]:
@@ -1230,12 +1315,14 @@ def match_item(
     version = content_version(item)
     # Settles most reprocesses before the costlier checks; claim() re-checks under its lock.
     claims = item_claims(db, item_id)
-    oldest = datetime.now(timezone.utc) - DELIVERY_RETENTION
     inserted = item.inserted_at
+    written_by = writer(db, event)
     claimed = []
     for t in live:
         subscription, config = t.subscription, t.config
         if event.created_at < subscription.active_since and not replay:
+            continue
+        if subscription.id == written_by:
             continue
         changes = event.changes
         if config.filter.changed_by_any or config.filter.exclude_changed_by:
@@ -1249,7 +1336,7 @@ def match_item(
         # backlog that predates them.
         fresh = (
             inserted is not None
-            and inserted >= oldest
+            and within_reach(inserted)
             and (inserted >= subscription.active_since or config.reacts_to(changes))
         )
         refires = config.refires(changes)
@@ -1285,10 +1372,14 @@ def match_removed(
     was delivered to. Nothing is left to filter or read, so the removal reaches only
     subscriptions that were shown the item, and says no more than that it is gone."""
     item_id = cast(int, event.item_id)
+    written_by = writer(db, event)
     wanting = {
         t.subscription.id: t
         for t in live
-        if t.config.on_remove and t.reads and (replay or event.created_at >= t.subscription.active_since)
+        if t.config.on_remove
+        and t.reads
+        and (replay or event.created_at >= t.subscription.active_since)
+        and t.subscription.id != written_by
     }
     if not wanting:
         return []
@@ -1386,15 +1477,37 @@ def shed_raw_backlog(db: DBSession, subscription: Subscription) -> int:
     return len(excess)
 
 
-def trip_now(db: DBSession, subscription: Subscription, reason: str) -> None:
-    """Disable, uncommitted, a subscription whose credentials stopped working; its
-    owner is told once that commits (tell_tripped_later)."""
-    locked = lock_subscription(db, subscription.id)
-    if locked is None or not locked.enabled:
+def trip(db: DBSession, subscription_id: int, reason: str) -> Subscription | None:
+    """Disable, uncommitted, a subscription that would fail every later delivery or
+    tick; None if it's gone or already disabled. Tell its owner (tell_tripped) once
+    that commits, so only the trip that won hears of it."""
+    subscription = lock_subscription(db, subscription_id)
+    if subscription is None or not subscription.enabled:
+        return None
+    subscription.enabled, subscription.next_at = False, None
+    subscription.state = (subscription.state or {}) | {
+        "tripped": {"reason": reason, "at": datetime.now(timezone.utc).isoformat()}
+    }
+    logger.warning("subscription %s tripped", subscription_id)
+    return subscription
+
+
+def tell_tripped(db: DBSession, subscription: Subscription, reason: str) -> None:
+    owner = db.get(User, subscription.user_id)
+    if owner is None:
         return
-    locked.enabled = False
-    locked.state = (locked.state or {}) | {"tripped": {"reason": reason, "at": datetime.now(timezone.utc).isoformat()}}
-    logger.warning("raw subscription %s tripped", subscription.id)
+    # Only the router replays what a paused subscription missed.
+    resume = (
+        " Enabling it with resume also delivers what it missed while paused."
+        if subscription.kind in (INGEST, RAW)
+        else ""
+    )
+    tell_owner(
+        db,
+        owner,
+        subject=f"Subscription paused: {subscription.name}",
+        message=f"Subscription {subscription.id} was disabled: {reason}\nEnable it again once that's resolved.{resume}",
+    )
 
 
 def waits_for_causes(db: DBSession, event: Event) -> bool:
@@ -1456,7 +1569,7 @@ def route_raw(
                 raise PrincipalRevoked("its owner is gone")
             subscription_key(db, subscription, owner)
         except PrincipalRevoked as e:
-            trip_now(db, subscription, str(e))
+            trip(db, subscription.id, str(e))
             claimed.append(Claimed(subscription.id, "", False, tripped=str(e)))
             continue
         claimed.append(deliver_raw(db, subscription, event))
@@ -1682,15 +1795,21 @@ def throttled(subscription: Subscription, reason: str) -> bool:
 
 def tell_tripped_later(subscription_id: int, reason: str) -> None:
     with make_session() as db:
-        subscription = db.get(Subscription, subscription_id)
-        owner = db.get(User, subscription.user_id) if subscription is not None else None
-        if subscription is not None and owner is not None:
-            tell_owner(
-                db,
-                owner,
-                subject=f"Subscription paused: {subscription.name}",
-                message=f"Subscription {subscription.id} was disabled: {reason}\nEnable it again once that's resolved.",
-            )
+        if (subscription := db.get(Subscription, subscription_id)) is not None:
+            tell_tripped(db, subscription, reason)
+
+
+def shed_as(cap: CapExceeded) -> str:
+    return SHED_RATE if isinstance(cap, RateExceeded) else SHED_BUDGET
+
+
+def commit_throttled(db: DBSession, subscription: Subscription | None, reason: str) -> None:
+    """Record on the locked subscription that a cap stopped it, commit, and tell its
+    owner if that began a throttling episode."""
+    episode = subscription if subscription is not None and throttled(subscription, reason) else None
+    db.commit()
+    if episode is not None:
+        tell_throttled(db, episode, reason)
 
 
 def tell_throttled_later(subscription_id: int, reason: str) -> None:
@@ -1776,7 +1895,7 @@ def due_batches(
         due = (
             len(pending) >= batch.max_items
             or pending[0].created_at <= now - window
-            or any(m.not_before is not None for m in pending)
+            or any(m.held_back for m in pending)
         )
         if not due:
             break
@@ -1863,7 +1982,7 @@ def lift_throttle(db: DBSession, subscription: Subscription) -> None:
             Delivery.status == PENDING,
             Delivery.not_before > func.now(),
         )
-        .values(not_before=None, dispatched_at=None, sends=0)
+        .values(not_before=None, held_back=False, dispatched_at=None, sends=0)
     )
 
 

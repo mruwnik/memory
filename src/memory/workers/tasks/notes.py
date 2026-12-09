@@ -4,12 +4,14 @@ import logging
 import os
 import pathlib
 import subprocess
+import threading
 import time
 from collections.abc import Iterator
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any, NamedTuple, cast
 
+from redis import RedisError
 from sqlalchemy.exc import IntegrityError
 
 from memory.common import instance_settings, paths, settings
@@ -44,7 +46,7 @@ from memory.common.notes_git import (
     sync_remote,
     token_for_remote,
 )
-from memory.common.redis_lock import distributed_lock
+from memory.common.redis_lock import Lock, distributed_lock
 from memory.common.redis_pool import get_redis
 from memory.common.notes_ssh import ssh_command
 from memory.workers.verification import delete_orphaned_item
@@ -56,6 +58,8 @@ GIT_NOTES_LOCK_TIMEOUT = 5 * 60
 GIT_NOTES_LOCK_POLL_SECONDS = 0.5
 # Last resort, well inside the lock's TTL: the ssh and http options fail a dead remote sooner.
 GIT_NETWORK_TIMEOUT = 120
+# The git lock is renewed while held, so a hung local command must not hold it for ever.
+GIT_LOCAL_TIMEOUT = 10 * 60
 SSH_TIMEOUT_OPTIONS = (
     "-o ConnectTimeout=20 -o ServerAliveInterval=15 -o ServerAliveCountMax=2 -o BatchMode=yes"
 )
@@ -76,11 +80,21 @@ GIT_SYNC_HINTS = {
     "no_upstream": "The vault has no remote: commits stay local.",
     "fetch": "The vault's remote can't be reached: commits stay local until it can.",
     "push": "Pushing to the vault's remote failed: commits stay local until it works.",
+    "add": "Staging the note in the vault failed: check for a git command still running there.",
+    "commit": "Committing the note in the vault failed: check the vault's git configuration.",
+    "lock_lost": "Memory lost its hold on the vault mid-sync, so it didn't commit: the notes it wrote stay uncommitted until Memory next writes them, or you commit them in the vault.",
 }
 # A deferred file write retries a blocked vault for about a day: 1, 2, 4 ... 30 minutes apart.
 VAULT_BUSY_RETRIES = 50
 VAULT_BUSY_MAX_BACKOFF = 30 * 60
+# Written in the git dir while Memory's own merge runs: one a killed worker left
+# is Memory's to abort, not the user's operation to wait for.
+MEMORY_MERGE_MARKER = "MEMORY_MERGE"
+# Written in the git dir while Memory runs git there under the notes lock, and
+# left behind when a run is killed: the lock files it may have left are newer.
+MEMORY_GIT_MARKER = "MEMORY_GIT"
 GIT_OPERATION_MARKERS = (
+    MEMORY_GIT_MARKER,
     "rebase-merge",
     "rebase-apply",
     "MERGE_HEAD",
@@ -110,12 +124,48 @@ class GitLockTimeout(RuntimeError):
 
 
 @contextlib.contextmanager
-def git_notes_lock(operation: str = "sync", wait_seconds: float = GIT_NOTES_LOCK_TIMEOUT):
+def renewed(lock: Lock) -> Iterator[threading.Event]:
+    """Keep renewing the lock while the block runs: fetch, push, a first import's
+    `add --all` and reindexing can together outlast its TTL, and a waiter that got
+    it then would run git in the same worktree. Yields an event set once the lock
+    is lost, after which the holder must not write to the vault."""
+    done = threading.Event()
+    lost = threading.Event()
+
+    def renew() -> None:
+        renewed_at = time.monotonic()
+        while not done.wait(lock.ttl_seconds / 3):
+            try:
+                held = lock.extend()
+            except (RedisError, OSError):
+                # A blip leaves two more tries before the key can have expired.
+                logger.warning("git notes lock %s could not be renewed", lock.key)
+                held = time.monotonic() - renewed_at < lock.ttl_seconds
+            else:
+                renewed_at = time.monotonic() if held else renewed_at
+            if not held:
+                logger.warning("git notes lock %s was lost while held", lock.key)
+                lost.set()
+                return
+
+    renewer = threading.Thread(target=renew, name="git-notes-lock-renewer", daemon=True)
+    renewer.start()
+    try:
+        yield lost
+    finally:
+        done.set()
+        renewer.join()
+
+
+@contextlib.contextmanager
+def git_notes_lock(
+    operation: str = "sync", wait_seconds: float = GIT_NOTES_LOCK_TIMEOUT
+) -> Iterator[threading.Event]:
     """Acquire a distributed lock for git notes operations using Redis.
 
     Waits up to ``wait_seconds`` for the current holder, because sync_note has
     already committed its row when it gets here. Raises GitLockTimeout once the
-    wait runs out.
+    wait runs out. Yields the event ``renewed`` sets if the lock is lost.
     """
     lock_key = f"memory:lock:git_notes:{operation}"
     client = get_redis()
@@ -123,7 +173,8 @@ def git_notes_lock(operation: str = "sync", wait_seconds: float = GIT_NOTES_LOCK
     while True:
         with distributed_lock(lock_key, GIT_NOTES_LOCK_TIMEOUT, client=client) as lock:
             if lock is not None:
-                yield
+                with renewed(lock) as lost:
+                    yield lost
                 return
         if time.monotonic() >= deadline:
             raise GitLockTimeout(
@@ -137,7 +188,7 @@ def run_git(
     repo_root: pathlib.Path, *args: str, network: bool = False
 ) -> subprocess.CompletedProcess[str]:
     cmd = ["git", "-C", repo_root.as_posix(), "-c", "core.quotePath=false"]
-    env, timeout = None, None
+    env, timeout = None, GIT_LOCAL_TIMEOUT
     if network:
         # No redirects: a remote could bounce the request to an internal address.
         cmd += ["-c", "http.lowSpeedLimit=1000", "-c", "http.lowSpeedTime=30", "-c", "http.followRedirects=false"]
@@ -205,6 +256,46 @@ def git_step_failed(step: str, res: subprocess.CompletedProcess[str]) -> bool:
     return True
 
 
+def clear_leftovers(repo_root: pathlib.Path, git_dir: pathlib.Path) -> None:
+    """Undo what a Memory git run killed mid-way (a worker stop, an OOM kill) left behind.
+
+    Lock files newer than the marker that run left count as its own; one the
+    user's git held before then (a `git commit` with its editor open) is never touched.
+    They are cleared once older than the notes lock's TTL, so a git the killed
+    worker started has finished; until then the marker stays and the vault is busy.
+    """
+    run_marker = git_dir / MEMORY_GIT_MARKER
+    if run_marker.exists():
+        started = run_marker.stat().st_mtime
+        stale_before = time.time() - GIT_NOTES_LOCK_TIMEOUT
+        locks = [*git_dir.glob("*.lock"), *(git_dir / "refs").rglob("*.lock")]
+        ours = [lock for lock in locks if lock.stat().st_mtime >= started]
+        if all(lock.stat().st_mtime < stale_before for lock in ours):
+            for lock in ours:
+                lock.unlink(missing_ok=True)
+            run_marker.unlink()
+    marker = git_dir / MEMORY_MERGE_MARKER
+    if marker.exists():
+        if (git_dir / "MERGE_HEAD").exists():
+            run_git(repo_root, "merge", "--abort")
+        marker.unlink()
+
+
+@contextlib.contextmanager
+def memory_git_run(repo_root: pathlib.Path) -> Iterator[None]:
+    """Mark the vault's git dir while Memory runs git there. A run cut short
+    by an exception or a kill leaves the mark, and a mark already there (a
+    killed run's lock files are still too fresh to clear) is left as it is."""
+    git_dir = run_git(repo_root, "rev-parse", "--absolute-git-dir")
+    marker = pathlib.Path(git_dir.stdout.strip()) / MEMORY_GIT_MARKER
+    if git_dir.returncode != 0 or marker.exists():
+        yield
+        return
+    marker.touch()
+    yield
+    marker.unlink(missing_ok=True)
+
+
 def repo_blocked(repo_root: pathlib.Path) -> str | None:
     """Why Memory mustn't touch the vault now: the user is mid-operation, or HEAD is off a branch.
 
@@ -214,6 +305,7 @@ def repo_blocked(repo_root: pathlib.Path) -> str | None:
     git_dir = run_git(repo_root, "rev-parse", "--absolute-git-dir")
     if git_dir.returncode != 0:
         return "unreadable_repo"
+    clear_leftovers(repo_root, pathlib.Path(git_dir.stdout.strip()))
     if any((pathlib.Path(git_dir.stdout.strip()) / m).exists() for m in GIT_OPERATION_MARKERS):
         return "operation_in_progress"
     if run_git(repo_root, "ls-files", "--unmerged").stdout.strip():
@@ -238,11 +330,16 @@ def pull_upstream(repo_root: pathlib.Path, upstream: Upstream) -> str | None:
         return None
     if count_commits(repo_root, f"HEAD..{tracking}") == 0:
         return None
+    git_dir = run_git(repo_root, "rev-parse", "--absolute-git-dir").stdout.strip()
+    marker = pathlib.Path(git_dir) / MEMORY_MERGE_MARKER
+    marker.touch()
     merge = run_git(repo_root, "merge", "--no-edit", "--quiet", tracking)
     if not git_step_failed("merge", merge):
+        marker.unlink()
         return None
     if run_git(repo_root, "rev-parse", "--verify", "--quiet", "MERGE_HEAD").returncode == 0:
         run_git(repo_root, "merge", "--abort")
+    marker.unlink()
     if "refusing to merge unrelated histories" in merge.stderr.lower():
         return "unrelated_histories"
     return "merge_conflict"
@@ -351,7 +448,7 @@ def mark_pending_write(filename: str, sha256: bytes):
 
 def clear_pending_write(filename: str, sha256: bytes):
     key = PENDING_WRITE_KEY.format(filename=filename)
-    get_redis().eval(CLEAR_PENDING_SCRIPT, 1, key, sha256.hex())  # type: ignore[arg-type]
+    get_redis().eval(CLEAR_PENDING_SCRIPT, 1, key, sha256.hex())
 
 
 def write_pending(filename: str) -> bool:
@@ -434,7 +531,7 @@ def git_tracking(repo_root: pathlib.Path, commit_message: str = "Sync note") -> 
     been indexed yet. Raises VaultBusy, before
     anything is written, while the vault is mid-operation or off a branch.
     """
-    with git_notes_lock("tracking"):
+    with git_notes_lock("tracking") as lock_lost:
         if not (repo_root / ".git").exists():
             yield VaultSync(repo_root, is_repo=False)
             return
@@ -442,31 +539,35 @@ def git_tracking(repo_root: pathlib.Path, commit_message: str = "Sync note") -> 
         if blocked := repo_blocked(repo_root):
             record_git_sync(blocked)
             raise VaultBusy(blocked)
-        sync = VaultSync(repo_root, is_repo=True, before=head_commit(repo_root))
-        upstream = find_upstream(repo_root)
-        if not upstream:
-            sync.failures.append("no_upstream")
-        elif step := pull_upstream(repo_root, upstream):
-            sync.failures.append(step)
-        if base := indexed_commit(repo_root):
-            sync.changed = changed_notes(repo_root, base, head_commit(repo_root))
-        else:
-            all_files = (f.relative_to(repo_root).as_posix() for f in repo_root.rglob("*.md"))
-            sync.changed = [NoteChange(f) for f in all_files if is_vault_note(f)]
+        with memory_git_run(repo_root):
+            sync = VaultSync(repo_root, is_repo=True, before=head_commit(repo_root))
+            upstream = find_upstream(repo_root)
+            if not upstream:
+                sync.failures.append("no_upstream")
+            elif step := pull_upstream(repo_root, upstream):
+                sync.failures.append(step)
+            if base := indexed_commit(repo_root):
+                sync.changed = changed_notes(repo_root, base, head_commit(repo_root))
+            else:
+                all_files = (f.relative_to(repo_root).as_posix() for f in repo_root.rglob("*.md"))
+                sync.changed = [NoteChange(f) for f in all_files if is_vault_note(f)]
 
-        try:
-            yield sync
-        finally:
-            ours = {repo_path(repo_root, p) for p in sync.written}
-            # A move still releases the old path when Memory writes the new one.
-            reindex_notes(repo_root, [c for c in sync.changed if c.path not in ours or c.moved_from])
+            try:
+                yield sync
+            finally:
+                ours = {repo_path(repo_root, p) for p in sync.written}
+                # A move still releases the old path when Memory writes the new one.
+                reindex_notes(repo_root, [c for c in sync.changed if c.path not in ours or c.moved_from])
 
-        if step := commit_files(repo_root, sync.written, commit_message):
-            sync.failures.append(step)
-        if upstream and not sync.failures and (step := push_upstream(repo_root, upstream)):
-            sync.failures.append(step)
-        record_git_sync(sync.failed_step)
-        get_redis().set(GIT_INDEXED_COMMIT_KEY, head_commit(repo_root))
+            if lock_lost.is_set():
+                record_git_sync("lock_lost")
+                return
+            if step := commit_files(repo_root, sync.written, commit_message):
+                sync.failures.append(step)
+            if upstream and not sync.failures and (step := push_upstream(repo_root, upstream)):
+                sync.failures.append(step)
+            record_git_sync(sync.failed_step)
+            get_redis().set(GIT_INDEXED_COMMIT_KEY, head_commit(repo_root))
 
 
 def violates(error: IntegrityError, constraint: str) -> bool:
@@ -489,7 +590,7 @@ def find_duplicate(
         note = cast(Note, existing)
         if creator_id is not None and not admin and note.creator_id != creator_id:
             return {"status": "forbidden"}, None
-        logger.debug(f"Note already exists: {note.subject}")
+        logger.debug(f"Note already exists: {note.id}")
         missing = save_to_file and note_file_missing(note)
         return create_task_result(note, "already_exists"), (note.id if missing else None)
 
@@ -579,7 +680,7 @@ def move_note_row(old: str, new: str) -> bool:
         taken = session.query(Note.id).filter(Note.filename == new).first()
         if row is None or taken or write_pending(old) or write_pending(new):
             return False
-        row.filename = new  # type: ignore
+        row.filename = new
         session.commit()
     return True
 
@@ -641,7 +742,6 @@ def upsert_note(
     """
     confidences = confidences or {}
     tags = tags or []
-    logger.debug(f"Syncing note {subject}")
     text = Note.as_text(content, subject)
     sha256 = create_content_hash(text)
 
@@ -680,7 +780,7 @@ def upsert_note(
 
         if note and create_only:
             # Closes the race between the MCP tool's check and this task running.
-            logger.warning("Refusing to overwrite existing note %s", filename)
+            logger.warning("Refusing to overwrite an existing note")
             return {"status": "already_exists", "note_id": note.id}
 
         created = note is None
@@ -691,21 +791,21 @@ def upsert_note(
             )
         else:
             logger.info("Editing preexisting note")
-        note.content = content  # type: ignore
-        note.subject = subject  # type: ignore
-        note.filename = filename  # type: ignore
-        note.embed_status = "RAW"  # type: ignore
-        note.size = len(text.encode("utf-8"))  # type: ignore
-        note.sha256 = sha256  # type: ignore
+        note.content = content
+        note.subject = subject
+        note.filename = filename
+        note.embed_status = "RAW"
+        note.size = len(text.encode("utf-8"))
+        note.sha256 = sha256
 
         # Only set creator_id on new notes; preserve existing ownership on updates
         if creator_id is not None and note.creator_id is None:
-            note.creator_id = creator_id  # type: ignore
+            note.creator_id = creator_id
 
         if note_type:
-            note.note_type = note_type  # type: ignore
+            note.note_type = note_type
         if tags:
-            note.tags = tags  # type: ignore
+            note.tags = tags
 
         note.update_confidences(confidences)
 
@@ -805,37 +905,41 @@ def setup_git_notes(origin: str | None, email: str, name: str, branch: str | Non
     repo_root = settings.NOTES_STORAGE_DIR
     if branch is not None:
         branch = check_branch(branch)
-    with git_notes_lock("tracking"):
+    with git_notes_lock("tracking") as lock_lost:
         created = not (repo_root / ".git").exists()
         if created:
             repo_root.mkdir(parents=True, exist_ok=True)
             setup_step(repo_root, "init", "init", "--quiet", "-b", branch or "main")
         if change_destination and (blocked := repo_blocked(repo_root)):
             raise RuntimeError(f"Notes git setup blocked: {blocked}")
-        if branch and change_destination:
-            setup_step(repo_root, "branch", "branch", "-m", branch)
-        if change_destination and origin:
-            vault = read_vault_git(repo_root)
-            remote = vault.remote_name or "origin"
-            if remote in vault.remotes:
-                # Remove stale tracking refs and push URLs belonging to the old destination.
-                setup_step(repo_root, "remote", "remote", "remove", remote)
-            setup_step(repo_root, "remote", "remote", "add", remote, "--", origin)
-        setup_step(repo_root, "config", "config", "--", "user.email", email)
-        setup_step(repo_root, "config", "config", "--", "user.name", name)
-        if origin and not run_git(repo_root, "remote").stdout.strip():
-            setup_step(repo_root, "remote", "remote", "add", "origin", "--", origin)
-        if change_destination:
-            vault = read_vault_git(repo_root)
-            remote = vault.remote_name or ("origin" if "origin" in vault.remotes else None)
-            if remote and vault.branch:
-                setup_step(repo_root, "upstream", "config", f"branch.{vault.branch}.remote", remote)
-                setup_step(repo_root, "upstream", "config", f"branch.{vault.branch}.merge", f"refs/heads/{vault.branch}")
-        # Not `created`: a first run that failed after init leaves a repo with no commit.
-        if not head_commit(repo_root):
-            if failed_step := initialize_vault_history(repo_root, branch):
-                record_git_sync(failed_step)
-                return {"status": "sync_failed", "failed_step": failed_step}
+        with memory_git_run(repo_root):
+            if branch and change_destination:
+                setup_step(repo_root, "branch", "branch", "-m", branch)
+            if change_destination and origin:
+                vault = read_vault_git(repo_root)
+                remote = vault.remote_name or "origin"
+                if remote in vault.remotes:
+                    # Remove stale tracking refs and push URLs belonging to the old destination.
+                    setup_step(repo_root, "remote", "remote", "remove", remote)
+                setup_step(repo_root, "remote", "remote", "add", remote, "--", origin)
+            setup_step(repo_root, "config", "config", "--", "user.email", email)
+            setup_step(repo_root, "config", "config", "--", "user.name", name)
+            if origin and not run_git(repo_root, "remote").stdout.strip():
+                setup_step(repo_root, "remote", "remote", "add", "origin", "--", origin)
+            if change_destination:
+                vault = read_vault_git(repo_root)
+                remote = vault.remote_name or ("origin" if "origin" in vault.remotes else None)
+                if remote and vault.branch:
+                    setup_step(repo_root, "upstream", "config", f"branch.{vault.branch}.remote", remote)
+                    setup_step(repo_root, "upstream", "config", f"branch.{vault.branch}.merge", f"refs/heads/{vault.branch}")
+            # Not `created`: a first run that failed after init leaves a repo with no commit.
+            if not head_commit(repo_root):
+                if lock_lost.is_set():
+                    record_git_sync("lock_lost")
+                    return {"status": "sync_failed", "failed_step": "lock_lost"}
+                if failed_step := initialize_vault_history(repo_root, branch):
+                    record_git_sync(failed_step)
+                    return {"status": "sync_failed", "failed_step": failed_step}
 
     try:
         with git_tracking(repo_root) as sync:

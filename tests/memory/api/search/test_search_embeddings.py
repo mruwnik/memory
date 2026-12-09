@@ -18,13 +18,12 @@ from memory.api.search.embeddings import (
     NoAccess,
     query_chunks,
     require_access_filter,
-    search_chunks,
+    vector_scores,
     search_chunks_embeddings,
 )
 from memory.api.search.filters import build_registry_qdrant_filters
-from memory.common import qdrant
+from memory.common import chunker, qdrant
 from memory.common.access_control import AccessFilter, AccessCondition
-from memory.common.extract import DataChunk
 
 
 # --- Qdrant filter translation (registry + special keys) ---
@@ -76,7 +75,6 @@ def test_registry_list_filters(filter_key, filter_value, payload_key):
 @pytest.mark.parametrize(
     "filter_key,filter_value,payload_key",
     [
-        ("folder_path", "My Drive/EquiStamp", "folder_path"),
         # sender filters the derived bare-address payload key.
         ("sender", "user@example.com", "sender_email"),
         ("domain", "example.com", "domain"),
@@ -176,7 +174,7 @@ def test_build_person_filter_different_ids(person_id):
 
 def test_person_id_not_emitted_by_filter_builders():
     """person_id is a special key: neither the registry nor the special-key
-    builder emits a payload condition for it (search_chunks builds the
+    builder emits a payload condition for it (vector_scores builds the
     compound person filter separately)."""
     assert build_registry_qdrant_filters({"person_id": 42}) == []
     assert build_qdrant_special_filters({"person_id": 42}) == []
@@ -309,7 +307,7 @@ def test_no_access_sentinel_not_iterable_as_conditions():
     import pytest as _pytest
 
     with _pytest.raises(TypeError):
-        list(NO_ACCESS)  # type: ignore[call-overload]
+        list(NO_ACCESS)  # pyright: ignore[reportArgumentType]
 
 
 def test_no_access_sentinel_repr_is_descriptive():
@@ -417,7 +415,7 @@ def test_build_access_qdrant_filter_multiple_projects():
     assert set(sens2["match"]["any"]) == {"basic", "internal", "confidential"}
 
 
-# --- Integration Tests for search_chunks with filter parameters ---
+# --- Integration Tests for vector_scores with filter parameters ---
 
 
 @pytest.fixture
@@ -428,14 +426,14 @@ def mock_qdrant_client():
 
 @pytest.mark.asyncio
 async def test_search_chunks_passes_person_filter_to_query():
-    """Test that search_chunks correctly passes person_id filter to query_chunks."""
+    """Test that vector_scores correctly passes person_id filter to query_chunks."""
     with patch("memory.api.search.embeddings.qdrant") as mock_qdrant, \
          patch("memory.api.search.embeddings.query_chunks", new_callable=AsyncMock) as mock_query:
         mock_qdrant.get_qdrant_client.return_value = "mock_client"
         mock_query.return_value = {}
 
-        data = [DataChunk(data=["test query"])]
-        await search_chunks(
+        data = ["test query"]
+        await vector_scores(
             data,
             modalities={"text"},
             filters={"person_id": 42, "access_filter": None},
@@ -464,7 +462,7 @@ async def test_search_chunks_passes_person_filter_to_query():
 
 @pytest.mark.asyncio
 async def test_search_chunks_always_excludes_hidden_even_for_admin():
-    """search_chunks emits the 'hidden' must_not even on the admin/no-filter path.
+    """vector_scores emits the 'hidden' must_not even on the admin/no-filter path.
 
     access_filter=None is the superadmin path (build_access_qdrant_filter
     returns [] -> no access conditions), yet the tombstone exclusion must
@@ -475,8 +473,8 @@ async def test_search_chunks_always_excludes_hidden_even_for_admin():
         mock_qdrant.get_qdrant_client.return_value = "mock_client"
         mock_query.return_value = {}
 
-        data = [DataChunk(data=["test query"])]
-        await search_chunks(data, modalities={"text"}, filters={"access_filter": None})
+        data = ["test query"]
+        await vector_scores(data, modalities={"text"}, filters={"access_filter": None})
 
         mock_query.assert_called_once()
         filters = mock_query.call_args[1].get("filters")
@@ -486,7 +484,7 @@ async def test_search_chunks_always_excludes_hidden_even_for_admin():
 
 @pytest.mark.asyncio
 async def test_search_chunks_passes_access_filter_to_query():
-    """Test that search_chunks correctly passes access_filter to query_chunks."""
+    """Test that vector_scores correctly passes access_filter to query_chunks."""
     with patch("memory.api.search.embeddings.qdrant") as mock_qdrant, \
          patch("memory.api.search.embeddings.query_chunks", new_callable=AsyncMock) as mock_query:
         mock_qdrant.get_qdrant_client.return_value = "mock_client"
@@ -496,8 +494,8 @@ async def test_search_chunks_passes_access_filter_to_query():
         # Disable public bypass for simpler test assertions
         access_filter = AccessFilter(conditions=[condition], include_public=False)
 
-        data = [DataChunk(data=["test query"])]
-        await search_chunks(data, modalities={"text"}, filters={"access_filter": access_filter})
+        data = ["test query"]
+        await vector_scores(data, modalities={"text"}, filters={"access_filter": access_filter})
 
         mock_query.assert_called_once()
         call_kwargs = mock_query.call_args[1]
@@ -534,8 +532,8 @@ async def test_search_chunks_no_access_filter_returns_early():
         # Empty conditions + no public bypass = no access at all
         access_filter = AccessFilter(conditions=[], include_public=False)
 
-        data = [DataChunk(data=["test query"])]
-        result = await search_chunks(data, modalities={"text"}, filters={"access_filter": access_filter})
+        data = ["test query"]
+        result = await vector_scores(data, modalities={"text"}, filters={"access_filter": access_filter})
 
         # Should return empty dict immediately without calling Qdrant
         assert result == {}
@@ -553,8 +551,8 @@ async def test_search_chunks_no_project_access_but_public():
         # Empty conditions but include_public=True = can still search public items
         access_filter = AccessFilter(conditions=[], include_public=True)
 
-        data = [DataChunk(data=["test query"])]
-        await search_chunks(data, modalities={"text"}, filters={"access_filter": access_filter})
+        data = ["test query"]
+        await vector_scores(data, modalities={"text"}, filters={"access_filter": access_filter})
 
         # Should still query Qdrant (for public items)
         mock_query.assert_called_once()
@@ -581,26 +579,15 @@ async def test_search_chunks_superadmin_no_access_filter():
         mock_qdrant.get_qdrant_client.return_value = "mock_client"
         mock_query.return_value = {}
 
-        data = [DataChunk(data=["test query"])]
+        data = ["test query"]
         # Explicitly pass None for access_filter (superadmin)
-        await search_chunks(data, modalities={"text"}, filters={"access_filter": None})
+        await vector_scores(data, modalities={"text"}, filters={"access_filter": None})
 
         mock_query.assert_called_once()
         call_kwargs = mock_query.call_args[1]
 
-        # Filters should be None or empty (no access filtering for superadmin)
-        filters = call_kwargs.get("filters")
-        # No must conditions should be present for access control
-        if filters:
-            # If there are must conditions, none should be access-related
-            must_conditions = filters.get("must", [])
-            access_conditions = [
-                f for f in must_conditions
-                if f.get("key") == "project_id" or (
-                    "should" in f and any("must" in c for c in f["should"])
-                )
-            ]
-            assert access_conditions == []
+        # No must conditions: nothing restricts superadmin to projects or sensitivities
+        assert (call_kwargs.get("filters") or {}).get("must", []) == []
 
 
 # --- require_access_filter — three-layer fail-closed regression ---
@@ -621,7 +608,7 @@ def test_require_access_filter_raises_on_none():
 def test_require_access_filter_raises_on_missing_key():
     """Missing ``access_filter`` key (NOT ``access_filter=None``)."""
     with pytest.raises(ValueError, match="`access_filter`"):
-        require_access_filter({"person_id": 5}, "test")  # type: ignore[arg-type]
+        require_access_filter({"person_id": 5}, "test")
 
 
 def test_require_access_filter_accepts_explicit_none():
@@ -638,19 +625,19 @@ def test_require_access_filter_accepts_real_filter():
 
 @pytest.mark.asyncio
 async def test_search_chunks_raises_on_none_filters():
-    """Top-level search_chunks must fail-closed on None filters."""
+    """Top-level vector_scores must fail-closed on None filters."""
     with pytest.raises(ValueError, match="`access_filter`"):
-        await search_chunks([DataChunk(data=["q"])], modalities={"text"})
+        await vector_scores(["q"], modalities={"text"})
 
 
 @pytest.mark.asyncio
 async def test_search_chunks_raises_on_missing_access_filter_key():
     """Filters dict without access_filter key must fail-closed."""
     with pytest.raises(ValueError, match="`access_filter`"):
-        await search_chunks(
-            [DataChunk(data=["q"])],
+        await vector_scores(
+            ["q"],
             modalities={"text"},
-            filters={"person_id": 5},  # type: ignore[typeddict-item]
+            filters={"person_id": 5},
         )
 
 
@@ -659,9 +646,9 @@ async def test_search_chunks_embeddings_raises_on_missing_access_filter():
     """Outer entry-point search_chunks_embeddings also fail-closes."""
     with pytest.raises(ValueError, match="`access_filter`"):
         await search_chunks_embeddings(
-            [DataChunk(data=["q"])],
+            ["q"],
             modalities={"text"},
-            filters={"min_size": 100},  # type: ignore[typeddict-item]
+            filters={"min_size": 100},
         )
 
 
@@ -696,13 +683,31 @@ async def test_query_chunks_never_shares_a_client_between_threads():
     with patch.object(qdrant, "get_qdrant_client", side_effect=new_client), \
          patch.object(qdrant, "search_vectors_batch", side_effect=record):
         await query_chunks(
-            [DataChunk(data=["a"]), DataChunk(data=["b"])],
+            ["a", "b"],
             {"text", "mail", "blog", "book", "doc", "forum"},
             fake_embedder,
         )
 
     assert users
     assert all(len(threads) == 1 for threads in users.values())
+
+
+@pytest.mark.asyncio
+async def test_query_chunks_embeds_a_long_query_one_chunk_at_a_time():
+    long_query = "the quick brown fox jumps over the lazy dog " * 2500
+    embedded = []
+
+    def embedder(chunks, input_type=None):
+        embedded.extend(chunks)
+        return fake_embedder(chunks)
+
+    with patch.object(qdrant, "get_qdrant_client", side_effect=new_client), \
+         patch.object(qdrant, "search_vectors_batch", return_value=[[]]):
+        await query_chunks([long_query, "short"], {"text"}, embedder)
+
+    pieces = list(chunker.chunk_text(long_query))
+    assert len(pieces) > 1
+    assert [c.data for c in embedded] == [[p] for p in pieces] + [["short"]]
 
 
 @pytest.mark.asyncio
@@ -715,7 +720,7 @@ async def test_query_chunks_embeds_off_the_event_loop():
 
     with patch.object(qdrant, "get_qdrant_client", side_effect=new_client), \
          patch.object(qdrant, "search_vectors_batch", return_value=[[]]):
-        await query_chunks([DataChunk(data=["a"])], {"text"}, embedder)
+        await query_chunks(["a"], {"text"}, embedder)
 
     assert embed_threads
     assert threading.get_ident() not in embed_threads
@@ -736,7 +741,7 @@ async def test_query_chunks_retries_transport_error_once(failures, expected_hits
 
     with patch.object(qdrant, "get_qdrant_client", side_effect=new_client), \
          patch.object(qdrant, "search_vectors_batch", side_effect=outcomes):
-        results = await query_chunks([DataChunk(data=["a"])], {"text"}, fake_embedder)
+        results = await query_chunks(["a"], {"text"}, fake_embedder)
 
     assert len(results["text"]) == expected_hits
 
@@ -752,7 +757,7 @@ async def test_query_chunks_searches_each_collection_once_with_every_vector():
     with patch.object(qdrant, "get_qdrant_client", side_effect=new_client), \
          patch.object(qdrant, "search_vectors_batch", side_effect=record):
         results = await query_chunks(
-            [DataChunk(data=["a"]), DataChunk(data=["b"]), DataChunk(data=["c"])],
+            ["a", "b", "c"],
             {"text", "mail"},
             fake_embedder,
         )
@@ -781,12 +786,12 @@ async def test_search_chunks_embeddings_keeps_other_arm_when_one_fails(text_arm)
     async def arms(data, modalities, limit, min_score, filters, multimodal):
         return await arm_for[multimodal]()
 
-    with patch("memory.api.search.embeddings.search_chunks", side_effect=arms):
+    with patch("memory.api.search.embeddings.vector_scores", side_effect=arms):
         result = await search_chunks_embeddings(
-            [DataChunk(data=["q"])],
+            ["q"],
             modalities={"text", "photo"},
             filters={"access_filter": None},
-            timeout=0.05,  # type: ignore[arg-type]
+            timeout=0.05,  # pyright: ignore[reportArgumentType]
         )
 
     assert result == {"image-chunk": 0.5}
@@ -803,10 +808,10 @@ async def test_search_chunks_resolves_account_off_the_event_loop():
     with patch("memory.api.search.embeddings.make_session"), \
          patch("memory.api.search.embeddings.resolve_account_ids", side_effect=resolve), \
          patch("memory.api.search.embeddings.query_chunks", new_callable=AsyncMock, return_value={}):
-        await search_chunks(
-            [DataChunk(data=["q"])],
+        await vector_scores(
+            ["q"],
             modalities={"mail"},
-            filters={"account": "me@example.com", "access_filter": None},  # type: ignore[typeddict-item]
+            filters={"account": "me@example.com", "access_filter": None},
         )
 
     assert resolve_threads

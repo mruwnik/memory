@@ -1,14 +1,16 @@
 import { useState, useEffect, useCallback, useRef } from 'react'
 import { useSearchParams } from 'react-router-dom'
 import { useReports, type Report } from '@/hooks/useReports'
+import { useAuth } from '@/hooks/useAuth'
 import { TagsInput } from '../sources/shared'
-import { Badge, Button, Checkbox, ConfirmButton, EmptyState, ErrorState, Field, FormActions, Input, List, LoadingState, Modal, Notice, Page, PaneHeader, Row, SplitView, Textarea, ToggleGroup, buttonClass, useActionNotice, NewTabMark } from '@/components/shared/ui'
+import { Badge, Button, Checkbox, ConfirmButton, EmptyState, ErrorState, Field, Fieldset, FormActions, Input, List, LoadingState, Modal, Notice, Page, PaneHeader, Row, SplitView, Textarea, ToggleGroup, buttonClass, useActionNotice, NewTabMark } from '@/components/shared/ui'
 import { formatRelativeTime } from '../sources/shared'
 
 type FormMode = 'html' | 'upload'
 
 const ReportsPage = () => {
   const { listReports, createReport, uploadReport, deleteReport } = useReports()
+  const isAdmin = useAuth().hasScope('admin')
   const [searchParams, setSearchParams] = useSearchParams()
 
   const [reports, setReports] = useState<Report[]>([])
@@ -298,7 +300,7 @@ const ReportsPage = () => {
                 <input type="file" accept=".html,.htm,.pdf" onChange={e => setFile(e.target.files?.[0] || null)} className="text-sm text-slate-600" />
               </Field>
             )}
-            <ReportAccessFields tags={tags} onTags={setTags} allowScripts={allowScripts} onAllowScripts={setAllowScripts}
+            <ReportAccessFields isAdmin={isAdmin} tags={tags} onTags={setTags} allowScripts={allowScripts} onAllowScripts={setAllowScripts}
               urls={allowedConnectUrls} onUrls={setAllowedConnectUrls} />
             {formError && <Notice tone="error">{formError}</Notice>}
             <FormActions>
@@ -317,7 +319,7 @@ const ReportsPage = () => {
             <Field label="Title">
               <Input type="text" value={editTitle} onChange={e => setEditTitle(e.target.value)} />
             </Field>
-            <ReportAccessFields tags={editTags} onTags={setEditTags} allowScripts={editAllowScripts} onAllowScripts={setEditAllowScripts}
+            <ReportAccessFields isAdmin={isAdmin} tags={editTags} onTags={setEditTags} allowScripts={editAllowScripts} onAllowScripts={setEditAllowScripts}
               urls={editAllowedConnectUrls} onUrls={setEditAllowedConnectUrls} />
             {editError && <Notice tone="error">{editError}</Notice>}
             <FormActions>
@@ -336,6 +338,7 @@ const ReportsPage = () => {
 const reportName = (report: Report) => report.filename?.split('/').pop() ?? null
 
 interface ReportAccessFieldsProps {
+  isAdmin: boolean
   tags: string[]
   onTags: (tags: string[]) => void
   allowScripts: boolean
@@ -344,18 +347,21 @@ interface ReportAccessFieldsProps {
   onUrls: (urls: string[]) => void
 }
 
-const ReportAccessFields = ({ tags, onTags, allowScripts, onAllowScripts, urls, onUrls }: ReportAccessFieldsProps) => (
+// The server refuses scripts from non-admins (a stored-XSS guard), so they see why the option is off.
+const ReportAccessFields = ({ isAdmin, tags, onTags, allowScripts, onAllowScripts, urls, onUrls }: ReportAccessFieldsProps) => (
   <>
     <Field label="Tags">
       <TagsInput tags={tags} onChange={onTags} />
     </Field>
-    <Checkbox checked={allowScripts} onChange={e => onAllowScripts(e.target.checked)} label="Allow scripts" />
-    {allowScripts && (
-      <Field label="Allowed external URLs (for CSP connect-src)"
-        hint="External URLs this report can connect to (e.g., for calling external MCP servers)">
-        <TagsInput tags={urls} onChange={onUrls} placeholder="https://example.com/api/" />
-      </Field>
-    )}
+    <Fieldset legend="Scripts" hint={!isAdmin && 'Only admins can allow scripts in a report.'} disabled={!isAdmin}>
+      <Checkbox checked={allowScripts} onChange={e => onAllowScripts(e.target.checked)} label="Allow scripts" />
+      {allowScripts && (
+        <Field label="Allowed external URLs (for CSP connect-src)"
+          hint="External URLs this report can connect to (e.g., for calling external MCP servers)">
+          <TagsInput tags={urls} onChange={onUrls} placeholder="https://example.com/api/" />
+        </Field>
+      )}
+    </Fieldset>
   </>
 )
 

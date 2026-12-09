@@ -2,7 +2,7 @@ import { describe, it, expect, beforeEach } from 'vitest'
 import { renderHook } from '@testing-library/react'
 import { useTeams } from './useTeams'
 import { mockFetchRoutes, setAuthCookies, clearCookies } from '@/test/utils'
-import { mcpResult, mcpArgsAt, mcpToolAt, mcpCallsTo } from './mcpEnvelope.testhelper'
+import { mcpResult, mcpToolError, mcpArgsAt, mcpToolAt, mcpCallsTo } from './mcpEnvelope.testhelper'
 
 const setup = () => renderHook(() => useTeams()).result.current
 
@@ -44,8 +44,8 @@ describe('useTeams.listTeams', () => {
     expect(await listTeams()).toEqual([])
   })
 
-  it('throws when the result carries an error', async () => {
-    mockFetchRoutes({ teams_list_all: mcpResult({ error: 'Not authenticated' }) })
+  it('throws when the tool refuses', async () => {
+    mockFetchRoutes({ teams_list_all: mcpToolError('Not authenticated') })
     const { listTeams } = setup()
     await expect(listTeams()).rejects.toThrow('Not authenticated')
   })
@@ -69,8 +69,8 @@ describe('useTeams.getTeam', () => {
     expect(mcpArgsAt(fetchMock)).toEqual({ team: 5, include_members: false, include_projects: true })
   })
 
-  it('throws when the result carries an error', async () => {
-    mockFetchRoutes({ teams_fetch: mcpResult({ error: 'forbidden' }) })
+  it('throws when the tool refuses', async () => {
+    mockFetchRoutes({ teams_fetch: mcpToolError('forbidden') })
     const { getTeam } = setup()
     await expect(getTeam('core')).rejects.toThrow('forbidden')
   })
@@ -102,16 +102,14 @@ describe('useTeams.createTeam', () => {
       slug: 'core',
       owner: 'alice',
       tags: ['t'],
+      create_only: true,
     })
   })
 
-  it.each([
-    [null, 'Failed to create team'],
-    [{ error: 'slug taken' }, 'slug taken'],
-  ])('throws when the upsert fails (%o)', async (result, message) => {
-    mockFetchRoutes({ teams_upsert: mcpResult(result) })
+  it('throws when the upsert fails', async () => {
+    mockFetchRoutes({ teams_upsert: mcpToolError('slug taken') })
     const { createTeam } = setup()
-    await expect(createTeam({ name: 'X' })).rejects.toThrow(message)
+    await expect(createTeam({ name: 'X' })).rejects.toThrow('slug taken')
   })
 })
 
@@ -148,7 +146,7 @@ describe('useTeams.updateTeam', () => {
   it('throws without upserting when the team is missing', async () => {
     const fetchMock = mockFetchRoutes({
       'auth/me': { json: { user_id: 1, scopes: ['*'] } },
-      teams_fetch: mcpResult({ error: 'Team not found: ghost' }),
+      teams_fetch: mcpToolError('Team not found: ghost'),
       teams_upsert: mcpResult({ success: true }),
     })
     const { updateTeam } = setup()
@@ -170,7 +168,7 @@ describe('useTeams.addMember', () => {
   })
 
   it('passes an explicit role and throws the server error', async () => {
-    const fetchMock = mockFetchRoutes({ teams_team_add_member: mcpResult({ error: 'Person not found: 2' }) })
+    const fetchMock = mockFetchRoutes({ teams_team_add_member: mcpToolError('Person not found: 2') })
     const { addMember } = setup()
 
     await expect(addMember(1, 2, 'admin')).rejects.toThrow('Person not found: 2')
@@ -186,12 +184,6 @@ describe('useTeams.removeMember', () => {
     await removeMember('core', 'bob')
 
     expect(mcpArgsAt(fetchMock)).toEqual({ team: 'core', person: 'bob' })
-  })
-
-  it('throws a generic error on empty result', async () => {
-    mockFetchRoutes({ teams_team_remove_member: mcpResult(null) })
-    const { removeMember } = setup()
-    await expect(removeMember('core', 'bob')).rejects.toThrow('Failed to remove member')
   })
 })
 
@@ -216,8 +208,9 @@ describe('useTeams.listMembers', () => {
 
 describe('useTeams.getPersonTeams', () => {
   it('returns a person teams via people_fetch with include_teams', async () => {
-    const teams = [team()]
-    const fetchMock = mockFetchRoutes({ people_fetch: mcpResult({ person: { teams } }) })
+    // people_fetch returns the person itself, and each team as id, slug and name
+    const teams = [{ id: 3, slug: 'core', name: 'Core' }]
+    const fetchMock = mockFetchRoutes({ people_fetch: mcpResult({ id: 1, identifier: 'alice', teams, team_count: 1 }) })
     const { getPersonTeams } = setup()
 
     const out = await getPersonTeams('alice')
@@ -227,9 +220,15 @@ describe('useTeams.getPersonTeams', () => {
   })
 
   it('returns [] when person has no teams', async () => {
-    mockFetchRoutes({ people_fetch: mcpResult({ person: {} }) })
+    mockFetchRoutes({ people_fetch: mcpResult({ id: 1, identifier: 'alice', teams: [], team_count: 0 }) })
     const { getPersonTeams } = setup()
     expect(await getPersonTeams('alice')).toEqual([])
+  })
+
+  it('throws when people_fetch fails, so a failed load is not shown as no teams', async () => {
+    mockFetchRoutes({ people_fetch: mcpToolError('Person not found') })
+    const { getPersonTeams } = setup()
+    await expect(getPersonTeams('alice')).rejects.toThrow('Person not found')
   })
 })
 
@@ -288,7 +287,7 @@ describe('useTeams project team fetch failures', () => {
   ])('%s throws without rewriting the team list', async (fn) => {
     const fetchMock = mockFetchRoutes({
       'auth/me': { json: { user_id: 1, scopes: ['*'] } },
-      projects_fetch: mcpResult({ error: 'Project not found: 3' }),
+      projects_fetch: mcpToolError('Project not found: 3'),
       projects_upsert: mcpResult({ success: true }),
     })
     const hook = setup()

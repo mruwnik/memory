@@ -10,6 +10,9 @@ const createReport = vi.fn()
 const uploadReport = vi.fn()
 const deleteReport = vi.fn()
 
+const hasScope = vi.fn()
+vi.mock('@/hooks/useAuth', () => ({ useAuth: () => ({ hasScope }) }))
+
 vi.mock('@/hooks/useReports', () => ({
   useReports: () => ({ listReports, createReport, uploadReport, deleteReport }),
 }))
@@ -29,6 +32,7 @@ const makeReport = (o: Partial<Report> = {}): Report => ({
 })
 
 beforeEach(() => {
+  hasScope.mockReset().mockReturnValue(true)
   listReports.mockReset().mockResolvedValue([])
   createReport.mockReset().mockResolvedValue(undefined)
   uploadReport.mockReset().mockResolvedValue(undefined)
@@ -94,6 +98,35 @@ describe('ReportsPage', () => {
     expect(createReport.mock.calls[0][0]).toBe('My Report')
     expect(createReport.mock.calls[0][1]).toContain('<h1>Hi</h1>')
     await waitFor(() => expect(screen.getByText('Report queued for processing...')).toBeInTheDocument())
+  })
+
+  it('keeps the form and the HTML open with the reason when the create is refused', async () => {
+    createReport.mockRejectedValueOnce(new Error('Only the report\'s creator or an admin can overwrite it'))
+    const user = userEvent.setup()
+    renderWithRouter(<ReportsPage />)
+    await waitFor(() => expect(screen.getByText('No reports yet.')).toBeInTheDocument())
+    await user.click(screen.getAllByRole('button', { name: 'New report' })[0])
+    await user.type(screen.getByPlaceholderText('Report title'), 'My Report')
+    await user.type(screen.getByPlaceholderText(/My Report/), '<h1>Hi</h1>')
+    const dialog = screen.getByRole('dialog')
+    await user.click(within(dialog).getByRole('button', { name: 'Create report' }))
+    expect(await within(dialog).findByText(/can overwrite it/)).toBeInTheDocument()
+    expect(within(dialog).getByLabelText('HTML content')).toHaveValue('<h1>Hi</h1>')
+    expect(screen.queryByText('Report queued for processing...')).not.toBeInTheDocument()
+  })
+
+  it.each([
+    [true, false, 0],
+    [false, true, 1],
+  ])('admin=%s: the Allow scripts checkbox is disabled=%s with %i admin-only hints', async (admin, disabled, hints) => {
+    hasScope.mockReturnValue(admin)
+    const user = userEvent.setup()
+    renderWithRouter(<ReportsPage />)
+    await waitFor(() => expect(screen.getByText('No reports yet.')).toBeInTheDocument())
+    await user.click(screen.getAllByRole('button', { name: 'New report' })[0])
+    const dialog = screen.getByRole('dialog')
+    expect(within(dialog).getByRole('checkbox', { name: 'Allow scripts' }).matches(':disabled')).toBe(disabled)
+    expect(within(dialog).queryAllByText('Only admins can allow scripts in a report.')).toHaveLength(hints)
   })
 
   it('keeps polling after a create until the new report shows up', async () => {

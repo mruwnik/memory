@@ -1,5 +1,7 @@
 """Tests for memory.common.crypto."""
 
+import pytest
+
 from memory.common import crypto
 
 
@@ -71,3 +73,18 @@ def test_derive_transfer_token_secret_uses_salt():
     derived_a = crypto.derive_transfer_token_secret("k", b"salt-a-v1")
     derived_b = crypto.derive_transfer_token_secret("k", b"salt-b-v1")
     assert derived_a != derived_b
+
+
+@pytest.mark.parametrize(
+    "a, b, expected",
+    [
+        ("abc", "abc", True),
+        ("abc", "abd", False),
+        ("abc", "ab\xe9", False),
+        ("d\xe9f", "d\xe9f", True),
+        ("abc", "\ud800", False),
+        ("", "", True),
+    ],
+)
+def test_same_secret_compares_any_text(a, b, expected):
+    assert crypto.same_secret(a, b) is expected

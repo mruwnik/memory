@@ -2,6 +2,7 @@
 Celery tasks for tracking people.
 """
 
+import json
 import logging
 
 from memory.common.db.connection import make_session
@@ -11,7 +12,9 @@ from memory.common.celery_app import (
     SYNC_PERSON_TIDBIT,
 )
 from memory.common.content_processing import (
+    check_content_exists,
     create_content_hash,
+    create_task_result,
     process_content_item,
 )
 from memory.common.jobs import tracked_task
@@ -53,10 +56,26 @@ def sync_person_tidbit(
             logger.warning(f"Person not found: {person_id}")
             return {"status": "not_found", "person_id": person_id}
 
-        # Create content hash from person + content (full content for uniqueness)
+        # Owner and placement are part of the key: another user's tidbit, or the same
+        # text in another project or sensitivity, is a tidbit of its own.
         sha256 = create_content_hash(
-            f"person_tidbit:{person.identifier}:{tidbit_type}:{content}"
+            json.dumps(
+                ["person_tidbit", person_id, creator_id, project_id, sensitivity, tidbit_type, content]
+            )
         )
+        legacy = check_content_exists(
+            session,
+            PersonTidbit,
+            sha256=create_content_hash(f"person_tidbit:{person.identifier}:{tidbit_type}:{content}"),
+        )
+        if legacy is not None and (legacy.creator_id, legacy.project_id, legacy.sensitivity) == (
+            creator_id,
+            project_id,
+            sensitivity,
+        ):
+            return create_task_result(
+                legacy, "already_exists", person_id=person_id, person_identifier=person.identifier
+            )
 
         tidbit = PersonTidbit(
             person_id=person_id,

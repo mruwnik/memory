@@ -1,6 +1,7 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest'
 import { renderHook, act } from '@testing-library/react'
 import { useSources } from './useSources'
+import { CLIENT_ID_KEY } from './useAuth'
 import { mockFetch, mockResponse, clearCookies } from '@/test/utils'
 
 beforeEach(() => {
@@ -155,18 +156,6 @@ describe('update / delete / sync verbs', () => {
   })
 })
 
-describe('article feeds', () => {
-  it('discoverFeed encodes the url query parameter', async () => {
-    const fetchMock = mockFetch(okJson({ url: 'x', title: null, description: null }))
-    const { result } = renderHook(() => useSources())
-    await act(async () => {
-      await result.current.discoverFeed('https://a.com/feed?x=1')
-    })
-    const url = lastCall(fetchMock, '/article-feeds/discover')[0].toString()
-    expect(url).toContain(encodeURIComponent('https://a.com/feed?x=1'))
-  })
-})
-
 describe('github repos and projects', () => {
   it('syncGithubRepo includes the force_full query flag', async () => {
     const fetchMock = mockFetch(okJson({ task_id: 't', status: 's' }))
@@ -300,6 +289,29 @@ describe('google drive', () => {
     expect((init as RequestInit).body).toBeInstanceOf(FormData)
     const headers = (init as RequestInit).headers as Record<string, string>
     expect(headers.Authorization).toBe('Bearer tok')
+  })
+
+  it('uploadGoogleOAuthConfig refreshes an expired access token and retries', async () => {
+    document.cookie = 'refresh_token=refresh;path=/'
+    localStorage.setItem(CLIENT_ID_KEY, 'client-1')
+    let uploads = 0
+    mockFetch(async (input) => {
+      const url = input.toString()
+      if (url.includes('/token')) {
+        document.cookie = 'access_token=new;path=/'
+        return mockResponse({ json: { access_token: 'new' } })
+      }
+      if (!url.includes('/google-drive/config')) return mockResponse({ json: {} })
+      uploads += 1
+      return uploads === 1 ? mockResponse({ status: 401, json: {} }) : mockResponse({ json: { id: 1 } })
+    })
+    const { result } = renderHook(() => useSources())
+    let out!: unknown
+    await act(async () => {
+      out = await result.current.uploadGoogleOAuthConfig(new File(['{}'], 'creds.json'))
+    })
+    expect(out).toEqual({ id: 1 })
+    expect(uploads).toBe(2)
   })
 
   it('uploadGoogleOAuthConfig throws error.detail on failure', async () => {

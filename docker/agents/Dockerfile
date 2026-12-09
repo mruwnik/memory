@@ -11,15 +11,19 @@ RUN apt-get update && apt-get install -y gcc python3-dev \
 COPY requirements ./requirements/
 COPY setup.py ./
 RUN mkdir src
-RUN pip install --no-cache-dir -e ".[api,workers]"
+RUN pip install --no-cache-dir --require-hashes --no-deps -r requirements/lock/build.txt && \
+    pip install --no-cache-dir --require-hashes --no-deps --no-build-isolation --only-binary :all: --no-binary ebooklib -r requirements/lock/agents.txt && \
+    pip install --no-cache-dir --no-index --no-build-isolation -e ".[api,workers]" && \
+    pip check
 
 COPY src/ ./src/
-RUN pip install --no-cache-dir -e ".[api,workers]"
+RUN pip install --no-cache-dir --no-index --no-build-isolation -e ".[api,workers]"
 
 RUN apt-get purge -y gcc python3-dev && apt-get autoremove -y
 
 RUN mkdir -p /app/memory_files
-RUN useradd -m -u 1000 kb && chown -R kb:kb /app
+# Code stays root-owned: kb writes only its files.
+RUN useradd -m -u 1000 kb && chown -R kb:kb /app/memory_files
 
 USER kb
 

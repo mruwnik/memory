@@ -116,3 +116,9 @@ def test_validate_path_within_directory_require_exists_missing():
         paths.validate_path_within_directory(
             settings.NOTES_STORAGE_DIR, "missing.md", require_exists=True
         )
+
+
+def test_item_files_live_in_registered_storage_dirs():
+    registered = {getattr(settings, name) for name in settings.STORAGE_DIRS}
+
+    assert set(paths.item_storage_dirs().values()) <= registered

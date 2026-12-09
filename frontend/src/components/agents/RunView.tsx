@@ -1,8 +1,8 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { Link, useParams, useSearchParams } from 'react-router-dom'
 import { TERMINAL_STATUSES, useAgents, type AgentRun, type Block, type RunStep } from '@/hooks/useAgents'
-import { runTitle, StatusBadge, TRIGGER_LABELS, workerStatus } from './StatusBadge'
-import { Badge, Button, ConfirmButton, DetailList, Disclosure, List, Notice, Page, Row, Section, useActionNotice, type Tone } from '@/components/shared/ui'
+import { runTitle, STATUS_LABELS, StatusBadge, TRIGGER_LABELS, workerStatus } from './StatusBadge'
+import { Badge, Button, ButtonLink, ConfirmButton, DetailList, Disclosure, List, Notice, Page, Row, Section, useActionNotice, type Tone } from '@/components/shared/ui'
 import { isForbiddenOrMissing } from '@/hooks/useMCP'
 import { formatCost } from '@/utils/format'
 import { formatUserDateTime } from '@/utils/timezones'
@@ -84,6 +84,8 @@ function RunView({ runId }: { runId: string }) {
   const [attempt, setAttempt] = useState(0)
   const [agentName, setAgentName] = useState<string | null>(null)
   const { run: act, notice } = useActionNotice()
+  // Only a run seen live announces its end; opening a finished run has nothing to announce.
+  const sawLive = useRef(false)
 
   useEffect(() => {
     let timer: ReturnType<typeof setTimeout> | undefined
@@ -131,6 +133,7 @@ function RunView({ runId }: { runId: string }) {
   const runs = { to: '/agents/runs', label: 'Runs' }
   if (!run) return <Page back={runs} title="Run" loading="Loading run..." error={error} onRetry={retry} />
   const live = !TERMINAL_STATUSES.includes(run.status)
+  if (live) sawLive.current = true
   const agent = run.definition_id === null ? null : runTitle(run, agentName)
   // A worker runs on its own credentials and model, so the server records no cost, turns or tokens for it.
   const byWorker = run.executor === 'workers'
@@ -142,7 +145,11 @@ function RunView({ runId }: { runId: string }) {
     <Page
       back={back}
       title={<>{runTitle(run, agentName)} <StatusBadge status={run.status} /></>}
+      documentTitle={runTitle(run, agentName)}
       actions={<>
+        {run.definition_id === null && !run.agent && !run.queue && run.spec && (
+          <ButtonLink to={`/agents/runs/new?from=${run.id}`}>Edit and run again</ButtonLink>
+        )}
         <Button aria-pressed={run.starred} title="Starred runs are kept past retention" onClick={() => act(async () => setRun(await starRun(run.id, !run.starred)))}>
           <span aria-hidden="true">{run.starred ? '★' : '☆'}</span> Star
         </Button>
@@ -176,11 +183,12 @@ function RunView({ runId }: { runId: string }) {
     {error && <Notice tone="error" onRetry={retry}>{error}</Notice>}
     {run.error && <Notice tone="error">{run.error}</Notice>}
     {run.result && (
-      <Notice tone="success">
+      <Notice tone={run.status === 'done' ? 'success' : 'warning'}>
         {typeof run.result.text === 'string' ? run.result.text : JSON.stringify(run.result, null, 2)}
       </Notice>
     )}
     <Section title="Transcript">
+      {steps.length === 0 && <p className="text-sm text-slate-500">{live ? 'No steps yet.' : 'This run recorded no steps.'}</p>}
       {steps.length > 0 && (
         <List>
           {steps.map(step => (
@@ -192,7 +200,9 @@ function RunView({ runId }: { runId: string }) {
         </List>
       )}
     </Section>
-    {live && <div role="status" className="text-sm text-slate-600">{workerStatus(run) ?? 'running…'}</div>}
+    <div role="status" className="text-sm text-slate-600">
+      {live ? workerStatus(run) ?? 'running…' : sawLive.current && `Run finished: ${STATUS_LABELS[run.status]}`}
+    </div>
   </Page>
 )
 }

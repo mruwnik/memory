@@ -94,6 +94,7 @@ def mock_af_post():
     )
 
 
+@pytest.mark.stores_items("forum_post")
 def test_sync_lesswrong_post_success(mock_lesswrong_post, db_session, qdrant):
     """Test successful LessWrong post synchronization."""
     result = forums.sync_lesswrong_post(mock_lesswrong_post, ["test", "forum"])
@@ -799,6 +800,7 @@ def dispatched(lw_comments_api) -> list[list]:
     return [call.kwargs["args"] for call in lw_comments_api.dispatch.call_args_list]
 
 
+@pytest.mark.stores_items("forum_comment")
 def test_sync_lesswrong_comments_inherits_post_access(
     db_session, qdrant, admin_user, frozen_now, lw_comments_api
 ):

@@ -5,14 +5,17 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 import pytest
 from pydantic import ValidationError
 
+from memory.agents import spec as spec_module
 from memory.agents.spec import (
     AgentSpec,
     Declared,
     Requirements,
+    is_denied,
     result_errors,
     satisfies,
     spec_errors,
 )
+from memory.api.MCP.servers import MCPServer, get_server_instance
 from memory.common import settings
 
 BASE = {
@@ -97,6 +100,18 @@ def test_defaults_are_valid_on_the_default_model():
             ({"tools": [tool]}, f"tool '{tool}' can never be used inside a run")
             for tool in ("subscription_upsert", "subscription_list_all")
         ],
+        *[
+            ({"tools": [tool]}, f"tool '{tool}' can never be used inside a run")
+            for tool in (
+                "teams_upsert",
+                "teams_team_add_member",
+                "teams_team_remove_member",
+                "projects_upsert",
+                "projects_delete",
+                "people_merge",
+                "people_delete",
+            )
+        ],
         (
             {"mcp_servers": [{"server_id": 3, "tools": ["agent_run"]}]},
             "tool 'agent_run' on MCP server 3 can never be used inside a run",
@@ -118,7 +133,7 @@ def test_defaults_are_valid_on_the_default_model():
         ({"tools": ["bad name!"]}, "tool name 'bad name!' is invalid"),
         (
             {"mcp_servers": [{"server_id": 3, "tools": ["x" * 130]}]},
-            f"tool name 'mcp_3_{'x' * 130}' is invalid",
+            f"tool name 'mcp_3_{'x' * 130}' is invalid (letters, digits, _ and - only, at most 64)",
         ),
         (
             {"finish": {"mode": "tool", "tools": ["core_search"]}},
@@ -258,6 +273,36 @@ def test_local_recursive_refs_are_allowed_and_validate(fake_providers):
     assert result_errors(TREE, {"root": {"kids": [1]}}) != []
 
 
+def doubling_schema(levels: int) -> dict:
+    """Each level checks the one below twice: 2**levels checks of one string."""
+    halves = {f"a{i}": {"allOf": [{"$ref": f"#/$defs/a{i - 1}"}] * 2} for i in range(1, levels + 1)}
+    return {
+        "type": "object",
+        "properties": {"a": {"$ref": f"#/$defs/a{levels}"}},
+        "$defs": {"a0": {"type": "string"}} | halves,
+    }
+
+
+REDOS = "^(a+)+$"
+
+
+@pytest.mark.parametrize(
+    "schema,data",
+    [
+        ({"type": "object", "properties": {"a": {"type": "string", "pattern": REDOS}}}, {"a": "a" * 26 + "!"}),
+        (
+            {"type": "object", "patternProperties": {REDOS: {}}, "additionalProperties": False},
+            {"a" * 26 + "!": 1},
+        ),
+        (doubling_schema(18), {"a": "x"}),
+    ],
+)
+def test_a_result_that_takes_too_long_to_check_is_refused(monkeypatch, schema, data):
+    monkeypatch.setattr(spec_module, "RESULT_CHECK_TIMEOUT_SEC", 0.5, raising=False)
+
+    assert result_errors(schema, data) == ["result could not be checked against result_schema within 0.5 s"]
+
+
 def test_remote_refs_are_rejected_at_save_and_never_fetched(
     fake_providers, schema_server
 ):
@@ -366,3 +411,16 @@ def test_invalid_placements_are_rejected(overrides):
 def test_a_runner_only_spec_is_not_checked_against_server_models():
     # Workers bring their own models: the server's registry has no say.
     assert spec_errors(spec(placement="runner_only", model="local/llama")) == []
+
+
+TEAM_AND_PROJECT_TOOLS = [
+    (f"{server.value}_{name}", bool(tool.annotations and tool.annotations.readOnlyHint))
+    for server in (MCPServer.TEAMS, MCPServer.PROJECTS)
+    for name, tool in get_server_instance(server)._tool_manager._tools.items()
+]
+
+
+@pytest.mark.parametrize("tool, read_only", TEAM_AND_PROJECT_TOOLS)
+def test_runs_may_read_but_not_change_team_and_project_access(tool, read_only):
+    # Content a run reads could otherwise steer it into granting someone lasting access.
+    assert is_denied(tool) is not read_only

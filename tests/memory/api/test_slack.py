@@ -227,6 +227,19 @@ def test_update_workspace_not_found(client, db_session, user):
 # ====== DELETE /slack/workspaces/{workspace_id} tests ======
 
 
+@pytest.mark.parametrize("ok", [True, False])
+def test_disconnect_workspace_revokes_the_users_token_at_slack(
+    client, db_session, user, slack_workspace, slack_credentials, revoked_tokens, ok
+):
+    revoke, revoked = revoked_tokens
+    revoke.ok = ok
+
+    response = client.delete(f"/slack/workspaces/{slack_workspace.id}")
+
+    assert (response.status_code, response.json()["tokens_revoked"], revoked) == (200, ok, ["xoxp-test-token"])
+    assert db_session.get(SlackUserCredentials, slack_credentials.id) is None
+
+
 def test_disconnect_workspace_success(
     client, db_session, user, slack_workspace, slack_credentials
 ):
@@ -543,32 +556,6 @@ def test_workspace_flags_a_stale_sync(
 # ====== OAuth State tests ======
 
 
-def test_oauth_state_expiration(db_session, user):
-    """Test OAuth state expiration check."""
-    # Create expired state
-    expired_state = OAuthClientState(
-        state="expired_state",
-        provider="slack",
-        user_id=user.id,
-        expires_at=datetime.now(timezone.utc) - timedelta(minutes=15),
-    )
-    db_session.add(expired_state)
-
-    # Create valid state
-    valid_state = OAuthClientState(
-        state="valid_state",
-        provider="slack",
-        user_id=user.id,
-        expires_at=datetime.now(timezone.utc) + timedelta(minutes=5),
-    )
-    db_session.add(valid_state)
-    db_session.commit()
-
-    # Check expiration
-    assert expired_state.expires_at < datetime.now(timezone.utc)
-    assert valid_state.expires_at > datetime.now(timezone.utc)
-
-
 # ====== /slack/callback/{slack_app_id} tests (multi-tenant) ======
 
 
@@ -589,9 +576,9 @@ def authorized_slack_app(db_session, user):
 
 
 def _seed_state_for_user(db_session, user_id: int) -> str:
-    """Mint a real OAuthClientState row + signed_state for ``user_id``.
-    Returns the signed_state suitable for the /callback query parameter."""
-    from memory.common.oauth_client import generate_state, sign_state
+    """Mint a real OAuthClientState row for ``user_id``; returns the state
+    for the /callback query parameter."""
+    from memory.common.oauth_client import generate_state
 
     raw_state = generate_state()
     db_session.add(
@@ -603,7 +590,7 @@ def _seed_state_for_user(db_session, user_id: int) -> str:
         )
     )
     db_session.commit()
-    return sign_state(raw_state, user_id)
+    return raw_state
 
 
 def _mock_slack_token_exchange(team_id: str, **authed_user_overrides):
@@ -698,13 +685,16 @@ def test_callback_state_for_different_user_returns_403(
     """CSRF binding regression: an attacker who minted a state for their own
     session must NOT be able to phish a victim into hitting the callback
     with that state. The authenticated user (`user`) must match the state's
-    user_id (`other_user.id`); mismatch → 403."""
+    user_id (`other_user.id`); mismatch → 403, and the state stays usable by
+    the user it was issued to."""
     signed_state = _seed_state_for_user(db_session, other_user.id)
     response = client.get(
         f"/slack/callback/{authorized_slack_app.id}",
         params={"code": "fake_victim_code", "state": signed_state},
     )
     assert response.status_code == 403
+    db_session.expire_all()
+    assert db_session.query(OAuthClientState).filter_by(state=signed_state).count() == 1
 
 
 def test_callback_missing_client_secret_returns_503(client, db_session, user):
@@ -745,7 +735,7 @@ def test_callback_malformed_team_id_returns_400(
             params={"code": "fake_code", "state": signed_state},
         )
     assert response.status_code == 400
-    assert "team id" in response.json()["detail"].lower()
+    assert "team id" in response.text.lower()
 
 
 def test_callback_happy_path_creates_credentials_with_slack_app_id(
@@ -1287,21 +1277,38 @@ def test_callback_reports_token_errors_without_echoing_them(
             params={"code": "fake_code", "state": signed_state},
         )
 
-    assert (response.status_code, response.json()["detail"]) == (400, detail)
+    assert (response.status_code, detail in response.text) == (400, True)
     assert not [r for r in caplog.records if r.levelname == "ERROR"]
 
 
 @pytest.mark.parametrize(
-    "error, detail",
-    [("access_denied", "OAuth error: access_denied"), ("<b>evil</b>", "OAuth error: unknown_error")],
+    "params, detail",
+    [
+        ({"state": "s", "error": "access_denied"}, "OAuth error: access_denied"),
+        ({"code": "c", "state": "s", "error": "<b>evil</b>"}, "OAuth error: unknown_error"),
+        ({"state": "s"}, "no authorization code"),
+    ],
 )
-def test_callback_reports_provider_errors_without_echoing_them(client, db_session, user, authorized_slack_app, error, detail):
+def test_callback_reports_provider_errors_without_echoing_them(client, db_session, user, authorized_slack_app, params, detail):
+    response = client.get(f"/slack/callback/{authorized_slack_app.id}", params=params)
+
+    assert (response.status_code, detail in response.text, "evil" in response.text) == (400, True, False)
+
+
+@pytest.mark.parametrize(
+    "path_id, status",
+    [(None, 400), (9999999, 404)],
+)
+def test_callback_failure_tells_the_wizard_why(client, db_session, user, authorized_slack_app, path_id, status):
     response = client.get(
-        f"/slack/callback/{authorized_slack_app.id}",
-        params={"code": "c", "state": "s", "error": error},
+        f"/slack/callback/{path_id or authorized_slack_app.id}",
+        params={"state": "s", "error": "access_denied"} if path_id is None else {"code": "c", "state": "s"},
     )
 
-    assert (response.status_code, response.json()["detail"]) == (400, detail)
+    assert response.status_code == status
+    assert response.headers["content-type"].startswith("text/html")
+    assert f'BroadcastChannel("slack-oauth-{user.id}")' in response.text
+    assert "'oauth-failed'" in response.text
 
 
 def test_callback_exchanges_the_code_at_the_apps_token_url(

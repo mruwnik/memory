@@ -1,5 +1,5 @@
 import { describe, it, expect, vi } from 'vitest'
-import { render, screen } from '@/test/utils'
+import { render, screen, within } from '@/test/utils'
 
 vi.mock('recharts', () => {
   const Passthrough = ({ children }: { children?: React.ReactNode }) => <div>{children}</div>
@@ -127,5 +127,15 @@ describe('TaskDurationChart', () => {
     const shortNames = readData().map((d: { shortName: string }) => d.shortName)
     expect(shortNames).toContain('email.process')
     expect(shortNames).toContain('cleanup')
+  })
+})
+
+describe('TaskDurationChart for screen readers', () => {
+  it('names the chart and lists its values in a table', () => {
+    render(<TaskDurationChart data={[makeItem({ name: 'memory.workers.tasks.sync_everything_now', avg_duration_ms: 250, count: 4, success_count: 3 })]} />)
+    expect(screen.getByRole('img', { name: /Average duration of the slowest tasks/ })).toBeInTheDocument()
+    const row = within(screen.getByRole('table')).getByRole('row', { name: /sync_everything_now/ })
+    expect(row).toHaveTextContent('250ms')
+    expect(row).toHaveTextContent('75%')
   })
 })

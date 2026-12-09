@@ -5,8 +5,8 @@ from datetime import datetime, timezone
 from typing import Any
 
 from memory.common.db.models import Project
-from memory.common.db.models.sources import GithubRepo
-from memory.common.github import GithubClient
+from memory.common.db.models.sources import GithubAccount, GithubRepo
+from memory.common.github import GithubClient, GithubMilestoneData
 from memory.common.project.client import account_client
 from memory.common.project.errors import (
     GithubMilestoneSyncError,
@@ -28,16 +28,27 @@ def mark_repo_inactive(session: Any, repo: GithubRepo) -> None:
     `refresh_from_github` so the refresh can stay mutate-only and let the
     caller control commit boundaries.
     """
-    repo.active = False  # type: ignore[assignment]
+    repo.active = False
     session.commit()
 
 
-def refresh_from_github(
-    session: Any,
-    client: GithubClient,
+def fetch_github_state(
+    client: GithubClient, owner: str, name: str, number: int | None
+) -> tuple[dict[str, Any] | None, GithubMilestoneData | None]:
+    """GitHub's view of a repo and, for a milestone project (``number``), its
+    milestone. Network only, so callers can run it with no transaction open."""
+    repo_data = client.get_repo(owner, name)
+    if repo_data is None or repo_data.get("archived", False) or number is None:
+        return repo_data, None
+    return repo_data, client.fetch_milestone(owner, name, number)
+
+
+def apply_github_state(
     project: Project,
+    repo_data: dict[str, Any] | None,
+    milestone_data: GithubMilestoneData | None,
 ) -> None:
-    """Pull live state from GitHub and overlay onto a GitHub-backed project.
+    """Overlay what `fetch_github_state` returned onto a GitHub-backed project.
 
     Mutate-only: this function does NOT commit. The caller decides whether
     to commit the overlay (success) or roll back (error). The repo
@@ -59,19 +70,15 @@ def refresh_from_github(
     repo = project.repo
     if repo is None:
         raise ProjectStateInconsistentError()
-
-    repo_data = client.get_repo(repo.owner, repo.name)
     if repo_data is None:
         raise RepoMissingError(repo.owner, repo.name)
     if repo_data.get("archived", False):
-        repo.active = False  # type: ignore[assignment]
+        repo.active = False
         raise RepoArchivedError(repo.owner, repo.name)
 
     if project.number is None:
         # Repo-level project: nothing milestone-shaped to refresh
         return
-
-    milestone_data = client.fetch_milestone(repo.owner, repo.name, project.number)
     if milestone_data is None:
         raise MilestoneMissingError(repo.owner, repo.name, project.number)
 
@@ -84,59 +91,54 @@ def refresh_from_github(
     project.closed_at = milestone_data["closed_at"]
 
 
-def sync_milestone_due_date(
+def refresh_from_github(
+    session: Any,
+    client: GithubClient,
     project: Project,
+) -> None:
+    """Pull live state from GitHub and overlay it onto a GitHub-backed project:
+    `fetch_github_state` then `apply_github_state`, inside the caller's transaction."""
+    repo = project.repo
+    if repo is None:
+        raise ProjectStateInconsistentError()
+    apply_github_state(project, *fetch_github_state(client, repo.owner, repo.name, project.number))
+
+
+def sync_milestone_due_date(
+    account: GithubAccount | None,
+    owner: str,
+    name: str,
+    number: int,
     new_due_on: datetime | None,
 ) -> None:
-    """Sync a project's due date to its GitHub milestone.
+    """Set a GitHub milestone's due date, or clear it with None.
 
-    This function syncs the due_on date to GitHub for milestone-backed projects.
-    It should be called BEFORE updating the local database to ensure consistency
-    (if GitHub fails, we don't leave the local database in an inconsistent state).
-
-    Args:
-        project: The project to sync (must have repo and milestone number)
-        new_due_on: The new due date to set, or None to clear it
+    Network only, and it writes nothing locally: call it before committing the
+    local change, so a refusal leaves the database as it was. Whether a
+    transaction is open meanwhile is the caller's choice.
 
     Raises:
         GithubMilestoneSyncError: if GitHub rejects the update.
     """
-    github_repo = project.repo
-    if not github_repo:
+    if account is None:
+        logger.warning("Cannot sync due_on to GitHub: repo %s/%s has no associated account", owner, name)
         return
 
-    account = github_repo.account
-    if not account:
-        logger.warning(
-            f"Cannot sync due_on to GitHub: repo {github_repo.owner}/{github_repo.name} "
-            "has no associated account"
-        )
-        return
-
-    # Format for GitHub API (None clears the date)
+    # GitHub keeps only the day as seen in Pacific time, where midnight UTC is
+    # the day before; noon UTC is the same day from UTC-12 to UTC+11.
     github_due_on: str | None = None
     if new_due_on is not None:
-        utc_due_on = new_due_on.astimezone(timezone.utc)
-        github_due_on = utc_due_on.strftime("%Y-%m-%dT%H:%M:%SZ")
+        github_due_on = new_due_on.astimezone(timezone.utc).strftime("%Y-%m-%dT12:00:00Z")
 
-    client = account_client(account)
     try:
-        if project.number is None:
-            raise GithubMilestoneSyncError("Project has no milestone number")
-        result = client.update_milestone(
-            owner=github_repo.owner,
-            repo=github_repo.name,
-            milestone_number=project.number,
+        result = account_client(account).update_milestone(
+            owner=owner,
+            repo=name,
+            milestone_number=number,
             due_on=github_due_on,
         )
-        if result is None:
-            raise GithubMilestoneSyncError(
-                "Failed to update GitHub milestone due date"
-            )
-    except GithubMilestoneSyncError:
-        raise
     except Exception as e:
         logger.exception("Failed to sync due date to GitHub")
-        raise GithubMilestoneSyncError(
-            f"Failed to sync due date to GitHub: {e}"
-        ) from e
+        raise GithubMilestoneSyncError(f"Failed to sync due date to GitHub: {e}") from e
+    if result is None:
+        raise GithubMilestoneSyncError("Failed to update GitHub milestone due date")

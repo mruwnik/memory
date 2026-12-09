@@ -138,6 +138,38 @@ describe('RunView', () => {
     await waitFor(() => expect(screen.getAllByRole('link', { name: label })[0]).toHaveAttribute('href', href))
   })
 
+  it.each([
+    ['an ad-hoc run', {}, 1],
+    ['an agent run', { definition_id: 3 }, 0],
+    ['a code agent run', { agent: 'fact-check' }, 0],
+  ])('titles a run without an agent as ad-hoc, and offers to edit and rerun %s only when ad-hoc', async (_kind, over, links) => {
+    waitRun.mockResolvedValueOnce({ run: run({ status: 'done', spec: { model: 'm' }, ...over }), steps: [] })
+    view()
+    await screen.findByRole('heading', { level: 1 })
+    expect(screen.queryAllByRole('link', { name: 'Edit and run again' }).map(a => a.getAttribute('href'))).toEqual(
+      Array(links).fill('/agents/runs/new?from=r1'))
+  })
+
+  it.each([
+    ['running', 'No steps yet.'],
+    ['cancelled', 'This run recorded no steps.'],
+  ])('says why the transcript of a %s run is empty', async (status, hint) => {
+    waitRun.mockResolvedValue({ run: run({ status }), steps: [] })
+    view()
+    expect(await screen.findByText(hint)).toBeInTheDocument()
+  })
+
+  it('announces when a run it was watching ends', async () => {
+    waitRun
+      .mockResolvedValueOnce({ run: run(), steps: [] })
+      .mockResolvedValueOnce({ run: run({ status: 'failed', error: 'boom' }), steps: [] })
+    view()
+    expect(await screen.findByText('running…')).toBeInTheDocument()
+    vi.advanceTimersByTime(2100)
+    const status = await screen.findByText('Run finished: Failed')
+    expect(status).toHaveAttribute('role', 'status')
+  })
+
   it('titles a run without an agent as ad-hoc', async () => {
     waitRun.mockResolvedValueOnce({ run: run({ status: 'done' }), steps: [] })
     view()

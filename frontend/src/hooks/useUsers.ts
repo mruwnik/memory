@@ -1,6 +1,6 @@
-import { useCallback } from 'react'
+import { useMemo } from 'react'
 import { useAuth } from './useAuth'
-import { apiError } from './apiError'
+import { apiError, apiJson, apiSend, JsonRequest } from './apiError'
 
 export interface User {
   id: number
@@ -68,119 +68,39 @@ export interface ScopeInfo {
 
 export const useUsers = () => {
   const { apiCall } = useAuth()
+  return useMemo(() => {
+    const json = <T,>(path: string, fallback: string, request?: JsonRequest) => apiJson<T>(apiCall, path, fallback, request)
+    const send = (path: string, fallback: string, request?: JsonRequest) => apiSend(apiCall, path, fallback, request)
+    return {
+      listUsers: async (): Promise<User[]> => {
+        const response = await apiCall('/api/users')
+        if (!response.ok) {
+          if (response.status === 403) throw new Error('Insufficient permissions')
+          throw await apiError(response, 'Failed to fetch users')
+        }
+        return response.json()
+      },
+      listScopes: async (): Promise<ScopeInfo[]> => {
+        const response = await apiCall('/api/users/scopes')
+        if (!response.ok) {
+          if (response.status === 403) throw new Error('Insufficient permissions')
+          throw await apiError(response, 'Failed to fetch available scopes')
+        }
+        return response.json()
+      },
+      getCurrentUser: () => json<User>('/api/users/me', 'Failed to fetch current user'),
+      createUser: (data: UserCreate) => json<User>('/api/users', 'Failed to create user', { method: 'POST', body: data }),
+      updateUser: (id: number, data: UserUpdate) => json<User>(`/api/users/${id}`, 'Failed to update user', { method: 'PATCH', body: data }),
+      deleteUser: (id: number) => send(`/api/users/${id}`, 'Failed to delete user', { method: 'DELETE' }),
+      regenerateApiKey: (id: number) => json<ApiKeyResponse>(`/api/users/${id}/api-keys`, 'Failed to regenerate API key', { method: 'POST', body: { name: 'Default API Key', revoke_existing: true } }),
+      listApiKeys: (userId: number) => json<ApiKey[]>(`/api/users/${userId}/api-keys`, 'Failed to fetch API keys'),
+      listApiKeyTypes: () => json<string[]>('/api/users/api-key-types', 'Failed to fetch API key types'),
+      createApiKey: (userId: number, data: ApiKeyCreate) => json<ApiKey & ApiKeyResponse>(`/api/users/${userId}/api-keys`, 'Failed to create API key', { method: 'POST', body: data }),
+      revokeApiKey: (userId: number, keyId: number) => send(`/api/users/${userId}/api-keys/${keyId}`, 'Failed to revoke API key', { method: 'DELETE' }),
+      changePassword: (data: PasswordChange) => send('/api/users/me/change-password', 'Failed to change password', { method: 'POST', body: data }),
 
-  const listUsers = useCallback(async (): Promise<User[]> => {
-    const response = await apiCall('/api/users')
-    if (!response.ok) {
-      if (response.status === 403) throw new Error('Insufficient permissions')
-      throw await apiError(response, 'Failed to fetch users')
+      // Admin-only; the server also signs the user out everywhere
+      resetPassword: (id: number, newPassword: string) => send(`/api/users/${id}/reset-password`, 'Failed to reset password', { method: 'POST', body: { new_password: newPassword } }),
     }
-    return response.json()
   }, [apiCall])
-
-  const listScopes = useCallback(async (): Promise<ScopeInfo[]> => {
-    const response = await apiCall('/api/users/scopes')
-    if (!response.ok) {
-      if (response.status === 403) throw new Error('Insufficient permissions')
-      throw await apiError(response, 'Failed to fetch available scopes')
-    }
-    return response.json()
-  }, [apiCall])
-
-  const getCurrentUser = useCallback(async (): Promise<User> => {
-    const response = await apiCall('/api/users/me')
-    if (!response.ok) throw await apiError(response, 'Failed to fetch current user')
-    return response.json()
-  }, [apiCall])
-
-  const createUser = useCallback(async (data: UserCreate): Promise<User> => {
-    const response = await apiCall('/api/users', {
-      method: 'POST',
-      body: JSON.stringify(data),
-    })
-    if (!response.ok) throw await apiError(response, 'Failed to create user')
-    return response.json()
-  }, [apiCall])
-
-  const updateUser = useCallback(async (id: number, data: UserUpdate): Promise<User> => {
-    const response = await apiCall(`/api/users/${id}`, {
-      method: 'PATCH',
-      body: JSON.stringify(data),
-    })
-    if (!response.ok) throw await apiError(response, 'Failed to update user')
-    return response.json()
-  }, [apiCall])
-
-  const deleteUser = useCallback(async (id: number): Promise<void> => {
-    const response = await apiCall(`/api/users/${id}`, { method: 'DELETE' })
-    if (!response.ok) throw await apiError(response, 'Failed to delete user')
-  }, [apiCall])
-
-  const regenerateApiKey = useCallback(async (id: number): Promise<ApiKeyResponse> => {
-    const response = await apiCall(`/api/users/${id}/api-keys`, {
-      method: 'POST',
-      body: JSON.stringify({ name: 'Default API Key', revoke_existing: true }),
-    })
-    if (!response.ok) throw await apiError(response, 'Failed to regenerate API key')
-    return response.json()
-  }, [apiCall])
-
-  const listApiKeys = useCallback(async (userId: number): Promise<ApiKey[]> => {
-    const response = await apiCall(`/api/users/${userId}/api-keys`)
-    if (!response.ok) throw await apiError(response, 'Failed to fetch API keys')
-    return response.json()
-  }, [apiCall])
-
-  const listApiKeyTypes = useCallback(async (): Promise<string[]> => {
-    const response = await apiCall('/api/users/api-key-types')
-    if (!response.ok) throw await apiError(response, 'Failed to fetch API key types')
-    return response.json()
-  }, [apiCall])
-
-  const createApiKey = useCallback(async (userId: number, data: ApiKeyCreate): Promise<ApiKey & ApiKeyResponse> => {
-    const response = await apiCall(`/api/users/${userId}/api-keys`, {
-      method: 'POST',
-      body: JSON.stringify(data),
-    })
-    if (!response.ok) throw await apiError(response, 'Failed to create API key')
-    return response.json()
-  }, [apiCall])
-
-  const revokeApiKey = useCallback(async (userId: number, keyId: number): Promise<void> => {
-    const response = await apiCall(`/api/users/${userId}/api-keys/${keyId}`, { method: 'DELETE' })
-    if (!response.ok) throw await apiError(response, 'Failed to revoke API key')
-  }, [apiCall])
-
-  const changePassword = useCallback(async (data: PasswordChange): Promise<void> => {
-    const response = await apiCall('/api/users/me/change-password', {
-      method: 'POST',
-      body: JSON.stringify(data),
-    })
-    if (!response.ok) throw await apiError(response, 'Failed to change password')
-  }, [apiCall])
-
-  // Admin-only; the server also signs the user out everywhere
-  const resetPassword = useCallback(async (id: number, newPassword: string): Promise<void> => {
-    const response = await apiCall(`/api/users/${id}/reset-password`, {
-      method: 'POST',
-      body: JSON.stringify({ new_password: newPassword }),
-    })
-    if (!response.ok) throw await apiError(response, 'Failed to reset password')
-  }, [apiCall])
-
-  return {
-    listUsers,
-    listScopes,
-    getCurrentUser,
-    createUser,
-    updateUser,
-    deleteUser,
-    regenerateApiKey,
-    listApiKeys,
-    listApiKeyTypes,
-    createApiKey,
-    revokeApiKey,
-    changePassword,
-    resetPassword,
-  }
 }

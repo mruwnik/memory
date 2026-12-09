@@ -11,6 +11,7 @@ import {
 } from 'recharts'
 import { SessionStatsResponse, SessionStats } from '@/hooks/useUsage'
 import { Badge, Disclosure, EmptyState, Select, Table } from '@/components/shared/ui'
+import { AXIS_STYLE } from '@/components/shared/ChartFigure'
 import { formatCost } from '@/utils/format'
 
 type SortBy = 'tokens' | 'cost' | 'events'
@@ -158,6 +159,7 @@ export const SessionBreakdownChart: React.FC<SessionBreakdownChartProps> = ({ da
         </div>
       </div>
 
+      <div role="img" aria-label={`Sessions by ${sortLabels[sortBy].toLowerCase()} for the top ${chartData.length}, as bars coloured by usage level. The Session details table below lists them.`}>
       <ResponsiveContainer width="100%" height={Math.max(300, chartData.length * 28)}>
         <BarChart
           data={chartData}
@@ -167,8 +169,7 @@ export const SessionBreakdownChart: React.FC<SessionBreakdownChartProps> = ({ da
           <CartesianGrid strokeDasharray="3 3" stroke="#e2e8f0" horizontal={false} />
           <XAxis
             type="number"
-            tick={{ fontSize: 12 }}
-            stroke="#94a3b8"
+            {...AXIS_STYLE}
             tickFormatter={sortBy === 'cost' ? formatCost : formatNumber}
             domain={[0, maxValue * 1.1]}
           />
@@ -176,8 +177,8 @@ export const SessionBreakdownChart: React.FC<SessionBreakdownChartProps> = ({ da
             type="category"
             dataKey="fullSessionId"
             tickFormatter={(id: string) => truncate(labels.get(id) ?? id, narrow ? 16 : 36)}
-            tick={{ fontSize: 11 }}
-            stroke="#94a3b8"
+            stroke={AXIS_STYLE.stroke}
+            tick={{ ...AXIS_STYLE.tick, fontSize: 11 }}
             width={narrow ? 110 : 230}
           />
           <Tooltip
@@ -228,6 +229,7 @@ export const SessionBreakdownChart: React.FC<SessionBreakdownChartProps> = ({ da
           </Bar>
         </BarChart>
       </ResponsiveContainer>
+      </div>
 
       <div className="mt-4 text-sm text-slate-500 text-center">
         Showing {chartData.length} of {data.sessions.length} sessions

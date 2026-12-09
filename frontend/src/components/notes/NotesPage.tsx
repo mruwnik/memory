@@ -63,7 +63,7 @@ const FolderNode = ({
         <button
           onClick={() => onToggleFolder(path)}
           aria-expanded={isExpanded}
-          className="w-full text-left px-3 py-1.5 hover:bg-slate-100 flex items-center gap-2 text-sm"
+          className="w-full text-left px-3 py-1.5 max-sm:py-2.5 hover:bg-slate-100 flex items-center gap-2 text-sm"
           style={{ paddingLeft: `${paddingLeft + 12}px` }}
         >
           <span aria-hidden="true" className="text-slate-500 w-4">
@@ -98,7 +98,7 @@ const FolderNode = ({
                 key={fileName}
                 onClick={() => onSelectFile(filePath)}
                 aria-current={isSelected || undefined}
-                className={`w-full text-left px-3 py-1.5 flex items-center gap-2 text-sm ${
+                className={`w-full text-left px-3 py-1.5 max-sm:py-2.5 flex items-center gap-2 text-sm ${
                   isSelected
                     ? 'bg-primary/10 text-primary-dark'
                     : 'hover:bg-slate-100 text-slate-600'

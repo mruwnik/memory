@@ -7,6 +7,7 @@ from unittest.mock import patch
 import pytest
 
 from memory.common import settings
+from memory.common.content_processing import create_content_hash
 from memory.common.db.models import Report
 from memory.common.db.models.source_item import Chunk
 from memory.workers.tasks import reports
@@ -19,7 +20,7 @@ def _make_mock_chunk(source_id: int) -> Chunk:
         embedding_model="test-model",
         vector=[0.1] * 1024,
         item_metadata={"source_id": source_id, "tags": ["test"]},
-        collection_name="report",
+        collection_name="doc",
     )
 
 
@@ -38,6 +39,7 @@ def mock_make_session(db_session):
                 yield db_session
 
 
+@pytest.mark.stores_items("report")
 def test_sync_report_html_content(mock_make_session):
     """Test sync_report with inline HTML content (MCP path)."""
     result = reports.sync_report(
@@ -57,6 +59,16 @@ def test_sync_report_html_content(mock_make_session):
     assert report.tags == ["test"]
     assert isinstance(result, dict)
     assert result["status"] == "processed"
+
+
+@pytest.mark.parametrize("cap, expected", [(1000, "# Hello\n\nWorld"), (10, "Hello World")])
+def test_a_report_over_the_markup_cap_is_indexed_as_plain_text(tmp_path, cap, expected):
+    """Reports stored before the upload cap still sync, without a tree."""
+    report = tmp_path / "old.html"
+    report.write_text("<h1>Hello</h1><script>var big = 1;</script><p>World</p>")
+
+    with patch.object(settings, "MAX_REPORT_MARKUP_CHARS", cap):
+        assert reports.convert_html_report(report) == (expected, [])
 
 
 def test_sync_report_file_upload(mock_make_session):
@@ -98,29 +110,40 @@ def test_sync_report_pdf(mock_make_session):
     assert report.mime_type == "application/pdf"
 
 
-def test_sync_report_dedup(mock_make_session):
-    """Test that duplicate content returns already_exists."""
+@pytest.mark.parametrize(
+    "second_creator, legacy, expected",
+    [
+        ("admin", False, "already_exists"),
+        ("regular", False, "processed"),
+        # Stored before the hash named its creator.
+        ("admin", True, "already_exists"),
+        ("regular", True, "processed"),
+    ],
+)
+def test_identical_reports_are_one_only_for_one_creator(
+    mock_make_session, admin_user, regular_user, second_creator, legacy, expected
+):
+    users = {"admin": admin_user, "regular": regular_user}
     html_content = "<h1>Same Content</h1>"
-
-    result1 = reports.sync_report(
+    reports.sync_report(
         file_path=str(settings.REPORT_STORAGE_DIR / "first.html"),
         title="First",
         content=html_content,
-        report_format="html",
+        creator_id=admin_user.id,
     )
+    if legacy:
+        first = mock_make_session.query(Report).filter_by(report_title="First").one()
+        first.sha256 = create_content_hash(html_content.encode())
     mock_make_session.commit()
 
-    result2 = reports.sync_report(
+    second = reports.sync_report(
         file_path=str(settings.REPORT_STORAGE_DIR / "second.html"),
         title="Second",
         content=html_content,
-        report_format="html",
+        creator_id=users[second_creator].id,
     )
 
-    assert isinstance(result1, dict)
-    assert isinstance(result2, dict)
-    assert result1["status"] == "processed"
-    assert result2["status"] == "already_exists"
+    assert second["status"] == expected
 
 
 def test_sync_report_update_in_place(mock_make_session):

@@ -41,6 +41,22 @@ def drop_raw_text_elements(text: str) -> str:
     return "".join(kept)
 
 
+def markup_length(text: str) -> int:
+    """Characters of HTML a parser builds a tree from: scripts and styles are
+    raw text, dropped first."""
+    return len(drop_raw_text_elements(text))
+
+
+def report_markup_error(text: str) -> str | None:
+    """Why the reports worker can't parse this HTML report, if it can't."""
+    if markup_length(text) <= settings.MAX_REPORT_MARKUP_CHARS:
+        return None
+    return (
+        f"Report too large: over {settings.MAX_REPORT_MARKUP_CHARS:,} characters of HTML "
+        "outside <script> and <style>"
+    )
+
+
 def strip_tags(text: str) -> str:
     """The text of an HTML fragment, in time linear in its length."""
     stripped = html.unescape(TAG.sub(" ", drop_raw_text_elements(text)))

@@ -1,4 +1,5 @@
 from datetime import datetime
+import io
 import logging
 import json
 import re
@@ -8,14 +9,17 @@ from urllib.parse import urljoin, urlparse
 
 import feedparser
 from bs4 import BeautifulSoup, Tag
-import requests
+import httpx
 
+from memory.common import settings
+from memory.common.one_line_logs import log_url
 from memory.parsers.html import (
     get_base_url,
     to_absolute_url,
     extract_title,
     extract_date,
     fetch_html,
+    make_soup,
 )
 
 logger = logging.getLogger(__name__)
@@ -167,7 +171,9 @@ class RSSAtomParser(FeedParser):
         pointing at e.g. ``http://169.254.169.254/`` and feedparser would
         fetch it without validation. We always pre-fetch via ``fetch_html``
         (which routes through ``safe_get`` for redirect-aware validation)
-        so feedparser only ever sees in-memory bytes.
+        and hand feedparser a stream: given a str or bytes that looks like
+        a URL or file path, feedparser fetches or opens it instead of
+        parsing it.
 
         Incremental sync: feedparser's own ``modified=`` shortcut only
         fires when feedparser performs the fetch, so handing it in-memory
@@ -178,8 +184,12 @@ class RSSAtomParser(FeedParser):
         """
         if not self.content:
             self.content = cast(str, fetch_html(self.url, modified=self.since))
-        feed = feedparser.parse(self.content)
-        return feed.entries
+        body = self.content.encode()
+        # A feed can't be cut short like HTML, so an oversized one is skipped whole.
+        if len(body) > settings.MAX_FEED_BYTES:
+            logger.warning("Skipping feed %s: %d bytes is over MAX_FEED_BYTES", log_url(self.url), len(body))
+            return []
+        return feedparser.parse(io.BytesIO(body)).entries
 
     def extract_title(self, entry: Any) -> str:
         """Extract title from RSS/Atom entry."""
@@ -258,7 +268,7 @@ class HTMLListParser(FeedParser):
         if not self.content:
             self.content = cast(str, fetch_html(self.url))
 
-        soup = BeautifulSoup(self.content, "html.parser")
+        soup = make_soup(self.content)
         items = []
         seen_urls = set()
 
@@ -489,7 +499,7 @@ def find_feed_link(url: str, soup: BeautifulSoup) -> str | None:
     if not head:
         return None
     for type_ in ["application/rss+xml", "application/atom+xml"]:
-        links = head.find_all("link", {"rel": "alternate", "type": type_})  # type: ignore
+        links = head.find_all("link", {"rel": "alternate", "type": type_})
         for link in links:
             if not isinstance(link, Tag):
                 continue
@@ -510,7 +520,8 @@ FEED_REGISTRY = {
 }
 
 
-def get_feed_parser(url: str, check_from: datetime | None = None) -> FeedParser | None:
+def page_feed_parser(url: str, check_from: datetime | None) -> FeedParser | None:
+    """The parser for ``url`` itself: a known site, a feed, or a page linking one."""
     for pattern, parser_class in FEED_REGISTRY.items():
         if re.search(pattern, url.rstrip("/")):
             return parser_class(url=url, since=check_from)
@@ -519,17 +530,27 @@ def get_feed_parser(url: str, check_from: datetime | None = None) -> FeedParser 
     if is_rss_feed(text):
         return RSSAtomParser(url=url, content=text, since=check_from)
 
-    soup = BeautifulSoup(text, "html.parser")
-    if feed_link := find_feed_link(url, soup):
+    if feed_link := find_feed_link(url, make_soup(text)):
         return RSSAtomParser(url=feed_link, since=check_from)
+    return None
 
+
+def get_feed_parser(url: str, check_from: datetime | None = None) -> FeedParser | None:
+    """The parser for ``url``, else for its /archive, /posts or /feed page.
+
+    One level only: a site answering every path with a page would otherwise be
+    walked url/archive/posts/archive/... for hundreds of fetches.
+    """
+    if parser := page_feed_parser(url, check_from):
+        return parser
+
+    base = url.rstrip("/")
     for path in ["/archive", "/posts", "/feed"]:
-        if url.rstrip("/").endswith(path):
+        if base.endswith(path):
             continue
         try:
-            if parser := get_feed_parser(url + path, check_from):
+            if parser := page_feed_parser(base + path, check_from):
                 return parser
-        except requests.HTTPError:
+        except httpx.HTTPStatusError:
             continue
-
     return None

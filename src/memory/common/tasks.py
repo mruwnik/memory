@@ -5,7 +5,7 @@ Common task utilities for task querying and management.
 from datetime import datetime
 from typing import TYPE_CHECKING, TypedDict
 
-from sqlalchemy import or_
+from sqlalchemy import ColumnElement, case, or_
 
 from memory.common.access_control import (
     AccessFilter,
@@ -31,18 +31,29 @@ class TaskDict(TypedDict):
     inserted_at: str | None
 
 
+def priority_rank(column) -> ColumnElement[int]:
+    """urgent 4 down to low 1, none 0: the text sorts urgent, medium, low, high."""
+    return case(
+        (column == "urgent", 4),
+        (column == "high", 3),
+        (column == "medium", 2),
+        (column == "low", 1),
+        else_=0,
+    )
+
+
 def task_to_dict(task: Task) -> TaskDict:
     """Convert a Task model to a dictionary."""
     return TaskDict(
-        id=task.id,  # type: ignore
-        task_title=task.task_title or "",  # type: ignore
+        id=task.id,
+        task_title=task.task_title or "",
         due_date=task.due_date.isoformat() if task.due_date else None,
-        priority=task.priority,  # type: ignore
-        status=task.status or "pending",  # type: ignore
-        recurrence=task.recurrence,  # type: ignore
+        priority=task.priority,
+        status=task.status or "pending",
+        recurrence=task.recurrence,
         completed_at=task.completed_at.isoformat() if task.completed_at else None,
-        source_item_id=task.source_item_id,  # type: ignore
-        tags=list(task.tags or []),  # type: ignore
+        source_item_id=task.source_item_id,
+        tags=list(task.tags or []),
         inserted_at=task.inserted_at.isoformat() if task.inserted_at else None,
     )
 
@@ -112,11 +123,9 @@ def get_tasks(
     if due_after:
         query = query.filter(Task.due_date >= due_after)
 
-    # Order by due_date (nulls last), then by priority
-    # Priority order: urgent > high > medium > low > null
     query = query.order_by(
         Task.due_date.asc().nullslast(),
-        Task.priority.desc().nullslast(),
+        priority_rank(Task.priority).desc(),
         Task.inserted_at.desc(),
     )
 

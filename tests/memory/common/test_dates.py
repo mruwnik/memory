@@ -57,7 +57,7 @@ def test_parse_iso_datetime_returns_none(raw):
 def test_parse_iso_datetime_handles_non_string():
     """Pass-through callers occasionally hand the helper a non-str (e.g.
     a numeric Unix timestamp). Don't crash; return None."""
-    assert parse_iso_datetime(12345) is None  # type: ignore[arg-type]
+    assert parse_iso_datetime(12345) is None  # pyright: ignore[reportArgumentType]
 
 
 def test_parse_iso_datetime_utc_normalises_naive():

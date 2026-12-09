@@ -102,15 +102,8 @@ def ensure_endpoint_public(host: str, *, label: str) -> None:
     resolves only to public IPs.
 
     Shared body of :func:`validate_public_url` and
-    :func:`validate_public_hostname`; the only difference between the
-    two callers used to be the prefix on the IP-literal error
-    (``URL targets...`` vs ``hostname targets...``), which is now
-    parametrised via the ``label`` kwarg. Centralising means a fix to
-    the resolve-loop or the safe-IP policy lands once for both surfaces
-    instead of needing to be mirrored.
-
-    The hostname-resolves-to-mix and could-not-resolve messages were
-    already identical between the two callers and are reused as-is.
+    :func:`validate_public_hostname`; ``label`` names the caller's subject
+    in the IP-literal error (``URL`` or ``hostname``).
     """
     try:
         ip = ipaddress.ip_address(host)

@@ -7,7 +7,6 @@ import pytest
 
 from memory.api.MCP.servers.books import fetch, list_books
 from memory.common.content_processing import create_content_hash
-from memory.common.db import connection as db_connection
 from memory.common.db.models import (
     APIKey,
     Book,
@@ -19,16 +18,6 @@ from memory.common.db.models import (
 )
 from memory.common.db.models.sources import Project, project_teams, team_members
 from tests.conftest import mcp_auth_context
-
-
-@pytest.fixture(autouse=True)
-def reset_db_cache():
-    """Reset the cached database engine between tests."""
-    db_connection._engine = None
-    db_connection._session_factory = None
-    yield
-    db_connection._engine = None
-    db_connection._session_factory = None
 
 
 @pytest.fixture
@@ -188,6 +177,23 @@ async def test_list_and_fetch_return_only_accessible_sections_in_order(
 
 
 @pytest.mark.asyncio
+async def test_listed_books_carry_their_file_tags_pages_and_visible_section_count(
+    db_session, user_session, projects
+):
+    book = add_book(db_session, file_path="books/moby.epub", tags=["classic"], total_pages=600)
+    for title in ("Ch 1", "Ch 2"):
+        add_section(db_session, book, title, sensitivity="public")
+    add_section(db_session, book, "Secret", project_id=projects["other"], sensitivity="basic")
+    db_session.commit()
+
+    with mcp_auth_context(user_session.token):
+        [listed] = await list_books.fn()
+
+    shown = {k: listed[k] for k in ("file_path", "tags", "total_pages", "section_count")}
+    assert shown == {"file_path": "books/moby.epub", "tags": ["classic"], "total_pages": 600, "section_count": 2}
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     "filters, expected",
     [
@@ -211,6 +217,20 @@ async def test_list_books_filters(db_session, admin_session, filters, expected):
         result = await list_books.fn(**filters)
 
     assert [b["title"] for b in result] == expected
+
+
+@pytest.mark.asyncio
+async def test_list_books_pages_through_books_sharing_a_title_once_each(db_session, admin_session):
+    # The same book uploaded as EPUB and PDF shares its title.
+    books = [add_book(db_session, "Same") for _ in range(5)]
+    for book in books:
+        add_section(db_session, book, f"Chapter of {book.id}")
+    db_session.commit()
+
+    with mcp_auth_context(admin_session.token):
+        pages = [await list_books.fn(limit=2, offset=offset) for offset in (0, 2, 4)]
+
+    assert [b["id"] for page in pages for b in page] == sorted(b.id for b in books)
 
 
 def test_fetch_returns_leaf_sections(db_session, admin_session):

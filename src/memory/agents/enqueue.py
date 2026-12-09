@@ -1,5 +1,6 @@
 """The one way anything starts an agent run."""
 
+import logging
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -17,11 +18,13 @@ from memory.agents.caps import (
     children_cost,
     resolve_run_cap,
 )
+from memory.agents.principal import dead_key
 from memory.agents.provider_keys import KeyUnavailable, choose_key
 from memory.agents.spec import (
     MAX_TEXT_CHARS,
     AgentSpec,
     exposed_tools,
+    memory_tool_denied,
     model_info,
     resolve_max_output_tokens,
     spec_errors,
@@ -53,6 +56,8 @@ from memory.common.db.models.agents import (
 from memory.common.mcp_oauth import unusable_message
 from memory.common.module_settings import enabled_modules
 from memory.common.modules import server_module
+
+logger = logging.getLogger(__name__)
 
 
 class SpecInvalid(ValueError):
@@ -89,9 +94,10 @@ def disabled_server_errors(spec: AgentSpec) -> list[str]:
 
     disabled = effective_disabled_servers()
     off: dict[str, list[str]] = {}
+    # A denied tool is reported as denied; turning its server on wouldn't help.
     for tool in spec.tools:
         server = tool_server(tool)
-        if server is not None and server in disabled:
+        if server is not None and server in disabled and not memory_tool_denied(tool):
             off.setdefault(server, []).append(tool)
     return [
         f"tools unavailable, {cause(server)}: {', '.join(tools)}"
@@ -153,11 +159,12 @@ def stored_spec_problems(db: DBSession, user_id: int, spec: dict[str, Any]) -> l
     try:
         parsed = AgentSpec.model_validate(spec)
     except ValidationError as e:
-        details = "; ".join(
-            f"{'.'.join(map(str, err['loc']))}: {err['msg']}" for err in e.errors()
-        )
-        return [f"invalid spec: {details}"]
+        return [f"invalid spec: {validation_details(e)}"]
     return run_problems(db, user_id, parsed)
+
+
+def validation_details(error: ValidationError) -> str:
+    return "; ".join(f"{'.'.join(map(str, err['loc']))}: {err['msg']}" for err in error.errors())
 
 
 def child_problems(
@@ -187,6 +194,12 @@ def child_problems(
     if extra := [t for t in exposed_tools(spec) if t not in allowed]:
         problems.append(f"tools the parent run doesn't have: {', '.join(extra)}")
     return problems
+
+
+def root_of(db: DBSession, run: AgentRun) -> AgentRun:
+    while run.parent_run_id is not None:
+        run = db.get_one(AgentRun, run.parent_run_id)
+    return run
 
 
 def parent_left(db: DBSession, parent: AgentRun) -> Decimal:
@@ -274,6 +287,15 @@ def enqueue_run(
             ceilinged_limit(spec.max_runs_per_hour, "max_runs_per_hour"),
             "agent",
         )
+    else:
+        check_hourly_rate(
+            db,
+            (AgentRun.user_id == user_id)
+            & AgentRun.definition_id.is_(None)
+            & AgentRun.agent.is_(None),
+            ceilinged_limit(spec.max_runs_per_hour, "max_runs_per_hour"),
+            "inline agent",
+        )
     if provider_key is None or not starts_on_server(spec):
         # Workers spend their own credentials; a fallback to the server is budgeted then.
         max_cost = Decimal(0)
@@ -302,8 +324,14 @@ def enqueue_run(
     for d in deliveries:
         d.run = run
     db.commit()
-    if run.executor == EXECUTOR_SERVER:
+    if run.executor != EXECUTOR_SERVER:
+        return run
+    # The run and any deliveries it took are committed: SWEEP_AGENT_RUNS re-sends a
+    # run still pending, so a broker outage delays it rather than failing the trigger.
+    try:
         dispatch(run.id)
+    except Exception as e:
+        logger.warning("Could not dispatch agent run %s: %s", run.id, type(e).__name__)
     return run
 
 
@@ -345,6 +373,7 @@ def server_budget(
         definition=definition,
         api_key=api_key,
         provider_key=provider_key,
+        root=root_of(db, parent) if parent is not None else None,
     )
     if parent is not None:
         left = parent_left(db, parent)
@@ -362,7 +391,17 @@ def fall_back_to_server(db: DBSession, run: AgentRun) -> None:
     owner's key, servers and pools may have changed since submit. Fails the run if the
     server can't take it. The caller holds the run's lock and commits; dispatch follows
     the commit."""
-    spec = AgentSpec.model_validate(run.spec)
+    now = datetime.now(timezone.utc)
+    # A release may change AgentSpec while the run waits for a worker.
+    if reason := dead_key(db, run.api_key_id):
+        run.status, run.finished_at, run.error = RunStatus.FAILED.value, now, reason
+        return
+    try:
+        spec = AgentSpec.model_validate(run.spec)
+    except ValidationError as e:
+        run.status, run.finished_at = RunStatus.FAILED.value, now
+        run.error = f"its spec no longer validates: {validation_details(e)}"
+        return
     provider_key, problems = start_problems(db, run.user_id, spec)
     budget = None
     if not problems and provider_key is not None:
@@ -372,7 +411,6 @@ def fall_back_to_server(db: DBSession, run: AgentRun) -> None:
             budget = server_budget(db, spec, definition, api_key, provider_key, None)
         except CapExceeded as e:
             problems = [str(e)]
-    now = datetime.now(timezone.utc)
     if budget is None or provider_key is None:
         run.status = RunStatus.FAILED.value
         run.error = (

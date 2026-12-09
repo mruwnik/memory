@@ -1,7 +1,8 @@
 import { useState, useEffect, useCallback } from 'react'
 import { useTasks, TodoTask, TodoTaskFilters, TodoTaskUpdate, TaskPriority } from '@/hooks/useTasks'
 import { useNewestRequest } from '@/hooks/useNewestRequest'
-import { PRIORITY_ORDER, PRIORITY_TONES, dueLabel } from '@/constants/priority'
+import { PRIORITY_ORDER, PRIORITY_TONES, dueAt, dueLabel } from '@/constants/priority'
+import { localDate } from '@/utils/format'
 import { Badge, Button, Card, ConfirmButton, EmptyState, Field, FieldRow, FormActions, Input, List, LoadingState, Modal, Page, Row, Select, ToggleGroup, Toolbar, cx, useActionNotice } from '@/components/shared/ui'
 
 type StatusFilter = 'active' | 'completed' | 'all'
@@ -19,7 +20,7 @@ const PriorityOptions = () => <>
 
 /** Only changed fields are sent: an omitted priority or due date is left unchanged, null clears it, and resending the date would drop its time of day. */
 const TaskEditModal = ({ task, onSave, onClose }: { task: TodoTask; onSave: (update: TodoTaskUpdate) => Promise<unknown>; onClose: () => void }) => {
-  const initialDue = task.due_date?.slice(0, 10) ?? ''
+  const initialDue = task.due_date ? localDate(dueAt(task.due_date)) : ''
   const [title, setTitle] = useState(task.task_title)
   const [priority, setPriority] = useState<string>(task.priority ?? '')
   const [due, setDue] = useState(initialDue)
@@ -204,14 +205,16 @@ const Tasks = () => {
                   key={task.id}
                   muted={done}
                   leading={
-                    <button type="button"
-                      className={cx('w-6 h-6 rounded-full border-2 flex items-center justify-center transition-colors',
-                        done ? 'bg-success border-success text-white' : 'border-slate-300 hover:border-primary')}
+                    // The circle stays small; the padding around it makes the most-used control a full-size target.
+                    <button type="button" className="group p-2.5 -m-2.5 rounded-full"
                       onClick={() => handleToggleDone(task)}
                       title={done ? 'Reopen' : 'Mark as complete'}
                       aria-label={done ? `Reopen "${task.task_title}"` : `Mark "${task.task_title}" as complete`}
                     >
-                      {done && <span aria-hidden="true" className="text-sm">✓</span>}
+                      <span className={cx('w-6 h-6 rounded-full border-2 flex items-center justify-center transition-colors',
+                        done ? 'bg-success border-success text-white' : 'border-slate-300 group-hover:border-primary')}>
+                        {done && <span aria-hidden="true" className="text-sm">✓</span>}
+                      </span>
                     </button>
                   }
                   title={<span className={cx(done && 'line-through')}>{task.task_title}</span>}

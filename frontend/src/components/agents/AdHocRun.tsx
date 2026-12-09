@@ -1,18 +1,17 @@
 import { useCallback, useEffect, useState } from 'react'
-import { useNavigate } from 'react-router-dom'
+import { useNavigate, useSearchParams } from 'react-router-dom'
 import { defaultSpec, useAgents, type AgentSpec, type Catalog } from '@/hooks/useAgents'
 import { SpecEditor } from './SpecEditor'
-import { Button, Field, FormActions, Input, Modal, Notice, Page, Textarea, useSubmit } from '@/components/shared/ui'
+import { Button, Field, FormActions, Input, Modal, Notice, Page, Textarea, useSubmit, useUnsavedGuard } from '@/components/shared/ui'
 
-function SaveAsAgent({ spec, onClose }: { spec: AgentSpec; onClose: () => void }) {
-  const navigate = useNavigate()
+function SaveAsAgent({ spec, onSaved, onClose }: { spec: AgentSpec; onSaved: (id: number) => void; onClose: () => void }) {
   const { saveDefinition } = useAgents()
   const [name, setName] = useState('')
   const [description, setDescription] = useState('')
   const { busy, error, submit } = useSubmit()
 
   const save = () => submit(async () => {
-    navigate(`/agents/${(await saveDefinition({ name: name.trim(), description, spec })).id}`)
+    onSaved((await saveDefinition({ name: name.trim(), description, spec })).id)
   })
 
   return (
@@ -32,8 +31,11 @@ function SaveAsAgent({ spec, onClose }: { spec: AgentSpec; onClose: () => void }
 
 export default function AdHocRun() {
   const navigate = useNavigate()
-  const { catalog: loadCatalog, startRun } = useAgents()
+  const { catalog: loadCatalog, startRun, waitRun } = useAgents()
+  // "Edit and run again" on a run page opens this with ?from=<run id>.
+  const from = useSearchParams()[0].get('from')
   const [catalog, setCatalog] = useState<Catalog | null>(null)
+  const [seed, setSeed] = useState<{ spec: AgentSpec; input: string } | null>(null)
   const [spec, setSpec] = useState<AgentSpec | null>(null)
   const [input, setInput] = useState('')
   const [valid, setValid] = useState(true)
@@ -43,14 +45,20 @@ export default function AdHocRun() {
 
   const load = useCallback(() => {
     setLoadError(null)
-    loadCatalog()
-      .then(c => {
+    Promise.all([loadCatalog(), from ? waitRun(from).then(r => r.run) : null])
+      .then(([c, source]) => {
+        const start = { spec: source?.spec ?? defaultSpec(c.default_model), input: source?.input ?? '' }
         setCatalog(c)
-        setSpec(defaultSpec(c.default_model))
+        setSeed(start)
+        setSpec(start.spec)
+        setInput(start.input)
       })
       .catch(e => setLoadError(e.message))
-  }, [loadCatalog])
+  }, [loadCatalog, waitRun, from])
   useEffect(load, [load])
+
+  const dirty = !!seed && !!spec && (input !== seed.input || JSON.stringify(spec) !== JSON.stringify(seed.spec))
+  const { dialog: leaveDialog, bypass } = useUnsavedGuard(dirty, 'Discard this ad-hoc configuration?')
 
   const page = {
     back: { to: '/agents/runs', label: 'Runs' },
@@ -59,7 +67,10 @@ export default function AdHocRun() {
   }
   if (!catalog || !spec) return <Page {...page} loading error={loadError} onRetry={load} />
 
-  const run = () => running.submit(async () => navigate(`/agents/runs/${(await startRun({ input, spec })).run_id}`))
+  const run = () => running.submit(async () => {
+    const { run_id } = await startRun({ input, spec })
+    bypass(() => navigate(`/agents/runs/${run_id}`))
+  })
 
   return (
     <Page {...page}>
@@ -74,7 +85,8 @@ export default function AdHocRun() {
           {running.busy ? 'Starting...' : 'Run'}
         </Button>
       </FormActions>
-      {saving && <SaveAsAgent spec={spec} onClose={() => setSaving(false)} />}
+      {saving && <SaveAsAgent spec={spec} onClose={() => setSaving(false)} onSaved={id => bypass(() => navigate(`/agents/${id}`))} />}
+      {leaveDialog}
     </Page>
   )
 }

@@ -41,22 +41,22 @@ def result_texts(view: View) -> list[str]:
 def test_below_threshold_is_a_no_op():
     view = conversation(5)
 
-    assert (
-        trim(view, estimated_tokens=1000, trim_at=2000, trim_to=1000, keep_recent=3)
-        == 0
-    )
+    assert trim(
+        view, estimated_tokens=1000, trim_at=2000, trim_to=1000, keep_recent=3
+    ) == (0, 1000)
     assert all(r is None or r["blocks"] for r in view.replay)
 
 
 def test_stubs_oldest_first_until_under_target_and_keeps_recent():
     view = conversation(6)  # each result ~1000 tokens
 
-    stubbed = trim(
+    stubbed, estimate = trim(
         view, estimated_tokens=6500, trim_at=5000, trim_to=4000, keep_recent=3
     )
 
     texts = result_texts(view)
-    assert stubbed == 3
+    saved = 3 * ((4000 - len(texts[0])) // 4)
+    assert (stubbed, estimate) == (3, 6500 - saved)
     assert [
         t.startswith("[cleared: core_search result, 4000 chars") for t in texts
     ] == [
@@ -72,9 +72,9 @@ def test_stubs_oldest_first_until_under_target_and_keeps_recent():
 def test_never_stubs_the_most_recent_results_even_if_still_over():
     view = conversation(3)
 
-    assert (
-        trim(view, estimated_tokens=99_999, trim_at=10, trim_to=5, keep_recent=3) == 0
-    )
+    assert trim(
+        view, estimated_tokens=99_999, trim_at=10, trim_to=5, keep_recent=3
+    ) == (0, 99_999)
 
 
 def test_a_trim_clears_all_replay():
@@ -89,9 +89,9 @@ def test_stubs_are_sticky_and_not_counted_twice():
     view = conversation(5)
     trim(view, estimated_tokens=99_999, trim_at=10, trim_to=5, keep_recent=3)
 
-    assert (
-        trim(view, estimated_tokens=99_999, trim_at=10, trim_to=5, keep_recent=3) == 0
-    )
+    assert trim(
+        view, estimated_tokens=99_999, trim_at=10, trim_to=5, keep_recent=3
+    ) == (0, 99_999)
 
 
 def test_latest_assistant_turn_is_never_stubbed():

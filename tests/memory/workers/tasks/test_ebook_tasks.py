@@ -1,8 +1,10 @@
+from contextlib import nullcontext
+
 import pytest
 from unittest.mock import patch, Mock
 
-from memory.common.db.models import Book, BookSection, PendingJob
-from memory.common import settings
+from memory.common.db.models import Book, BookSection, Event, PendingJob
+from memory.common import paths, settings
 from memory.parsers.ebook import Ebook, Section
 from memory.workers.tasks import ebook
 
@@ -67,13 +69,13 @@ def test_create_book_from_ebook(mock_ebook):
     """Test creating a Book model from ebook data."""
     book = ebook.create_book_from_ebook(mock_ebook)
 
-    assert book.title == "Test Book"  # type: ignore
-    assert book.author == "Test Author"  # type: ignore
-    assert book.publisher == "Test Publisher"  # type: ignore
-    assert book.language == "en"  # type: ignore
-    assert book.file_path == "test/book.epub"  # type: ignore
-    assert book.total_pages == 20  # type: ignore
-    assert book.book_metadata == {  # type: ignore
+    assert book.title == "Test Book"
+    assert book.author == "Test Author"
+    assert book.publisher == "Test Publisher"
+    assert book.language == "en"
+    assert book.file_path == "test/book.epub"
+    assert book.total_pages == 20
+    assert book.book_metadata == {
         "language": "en",
         "creator": "Test Publisher",
     }
@@ -141,6 +143,9 @@ def test_sync_book_success(mock_parse, mock_ebook, db_session, tmp_path, qdrant)
     assert sections["Section 1.1"].parent_section_id == chapter1.id
     assert sections["Section 1.2"].parent_section_id == chapter1.id
     assert sections["Chapter 2"].parent_section_id is None
+    # Subscriptions on book sections match these.
+    events = db_session.query(Event.item_id, Event.action).filter(Event.kind == "item")
+    assert sorted(events) == sorted((s.id, "added") for s in rows)
 
 
 def add_existing_book(db_session, *creators):
@@ -275,7 +280,131 @@ def test_sync_book_qdrant_failure(mock_parse, mock_ebook, db_session, tmp_path):
         assert result.get("error") == "Qdrant failed"
 
 
+def kept_book(upload):
+    return [Book(title="Kept", file_path=paths.to_db_filename(upload))]
+
+
+def disk_error():
+    return patch.object(ebook, "parse_ebook", side_effect=OSError("disk"))
+
+
+@pytest.mark.parametrize(
+    "job_of, books_of, failing, status, removed",
+    [
+        # an unreadable upload nothing points at
+        (lambda job: job.id, lambda upload: [], nullcontext, "failed", True),
+        # an operator's file, synced by hand
+        (lambda job: None, lambda upload: [], nullcontext, "pending", False),
+        # a stored book's file, re-uploaded
+        (lambda job: job.id, kept_book, nullcontext, "failed", False),
+        # not the file's fault
+        (lambda job: job.id, lambda upload: [], disk_error, "failed", False),
+    ],
+    ids=["upload", "operator-file", "referenced", "disk-error"],
+)
+def test_only_an_unreadable_upload_is_removed(db_session, job_of, books_of, failing, status, removed):
+    settings.EBOOK_STORAGE_DIR.mkdir(parents=True, exist_ok=True)
+    upload = settings.EBOOK_STORAGE_DIR / f"abc_1_broken_{status}_{removed}.epub"
+    upload.write_bytes(b"not an epub")
+    job = PendingJob(job_type="content_ingest")
+    db_session.add_all([job, *books_of(upload)])
+    db_session.commit()
+
+    with failing(), pytest.raises(Exception):
+        ebook.sync_book(str(upload), job_id=job_of(job))
+
+    db_session.refresh(job)
+    assert (job.status, upload.exists()) == (status, not removed)
+    upload.unlink(missing_ok=True)
+
+
+@patch("memory.workers.tasks.ebook.parse_ebook")
+def test_a_failure_before_processing_fails_the_job(mock_parse, mock_ebook, db_session, tmp_path):
+    book_file = tmp_path / "test.epub"
+    book_file.write_text("dummy content")
+    mock_ebook.file_path = book_file
+    mock_parse.return_value = mock_ebook
+    job = PendingJob(job_type="content_ingest")
+    db_session.add(job)
+    db_session.commit()
+
+    with patch.object(ebook, "create_book_from_ebook", side_effect=RuntimeError("boom")):
+        with pytest.raises(RuntimeError):
+            ebook.sync_book(str(book_file), job_id=job.id)
+
+    db_session.refresh(job)
+    assert (job.status, job.error_message) == ("failed", "boom")
+    assert book_file.exists()
+
+
 def test_sync_book_file_not_found():
     """Test handling of missing files - should raise FileNotFoundError."""
     with pytest.raises(FileNotFoundError, match="Book file not found"):
         ebook.sync_book("/nonexistent/file.epub")
+
+
+def part(title: str, number: int, chapter: str) -> Section:
+    text = f"{title} text. " * 20
+    return Section(
+        title=title,
+        pages=[text],
+        number=number,
+        start_page=number * 10,
+        end_page=number * 10 + 9,
+        # The first chapter starts where its part does and may carry the same title.
+        children=[Section(title=chapter, pages=[f"{chapter} of {title}. " * 20], number=1, start_page=number * 10)],
+    )
+
+
+@patch("memory.workers.tasks.ebook.parse_ebook")
+@pytest.mark.stores_items("book_section")
+def test_every_toc_entry_is_stored_under_its_own_parent(mock_parse, mock_ebook, db_session, tmp_path, qdrant):
+    book_file = tmp_path / "test.epub"
+    book_file.write_text("dummy content")
+    mock_ebook.file_path = book_file
+    # A path no other test uses, so sync_book can't answer with a book left by another test.
+    mock_ebook.relative_path = "test/toc-parents.epub"
+    mock_ebook.sections = [part("Introduction", 1, "Introduction"), part("Part Two", 2, "Notes")]
+    mock_parse.return_value = mock_ebook
+
+    result = ebook.sync_book(str(book_file))
+
+    rows = db_session.query(BookSection).filter(BookSection.book_id == result.get("book_id")).all()
+    titles = {row.id: row.section_title for row in rows} | {None: ""}
+    stored = sorted((row.section_title, row.start_page, titles[row.parent_section_id]) for row in rows)
+    assert (result.get("status"), result.get("total_sections"), stored) == (
+        "processed",
+        4,
+        [
+            ("Introduction", 10, ""),
+            ("Introduction", 10, "Introduction"),
+            ("Notes", 20, "Part Two"),
+            ("Part Two", 20, ""),
+        ],
+    )
+
+
+@patch("memory.workers.tasks.ebook.parse_ebook")
+def test_reprocess_book_reparses_its_stored_file_and_keeps_its_owner(
+    mock_parse, mock_ebook, db_session, qdrant, regular_user
+):
+    settings.EBOOK_STORAGE_DIR.mkdir(parents=True, exist_ok=True)
+    stored = settings.EBOOK_STORAGE_DIR / "reprocess.epub"
+    stored.write_text("dummy content")
+    mock_ebook.file_path = stored
+    mock_parse.return_value = mock_ebook
+    book_id = ebook.sync_book(str(stored), creator_id=regular_user.id).get("book_id")
+    mock_ebook.sections = mock_ebook.sections[:1]
+    added = db_session.query(Event).filter(Event.kind == "item", Event.action == "added")
+    added_on_ingest = added.count()
+
+    result = ebook.reprocess_book(book_id)
+
+    db_session.expire_all()
+    sections = db_session.query(BookSection).filter(BookSection.book_id == book_id).all()
+    assert (result.get("status"), len(sections)) == ("processed", 3)
+    # Reprocessing replaces the section rows; that is no news for subscriptions.
+    assert added.count() == added_on_ingest
+    assert {s.creator_id for s in sections} == {regular_user.id}
+    assert mock_parse.call_args.args[0] == stored
+    stored.unlink()

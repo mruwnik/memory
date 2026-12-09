@@ -1,15 +1,21 @@
 """Tests for calendar syncing tasks."""
 
 import pytest
+from contextlib import nullcontext
 from datetime import datetime, timedelta, timezone
+from types import SimpleNamespace
 from typing import cast
 from unittest.mock import Mock, call, patch
 
 import httpx
+import icalendar
+from sqlalchemy import text
+from sqlalchemy.exc import DBAPIError
 from caldav.lib import error as caldav_error
 
 from memory.common.db.models import CalendarEvent, HumanUser, Person
 from memory.common.db.models.sources import CalendarAccount, GoogleAccount
+from memory.common.calendar import CheckTimedOut
 from memory.workers.tasks import calendar
 from memory.workers.tasks.calendar import (
     FetchedEvents,
@@ -19,17 +25,6 @@ from memory.workers.tasks.calendar import (
     _serialize_event_data,
     EventData,
 )
-from memory.common.db import connection as db_connection
-
-
-@pytest.fixture(autouse=True)
-def reset_db_cache():
-    """Reset the cached database engine between tests."""
-    db_connection._engine = None
-    db_connection._session_factory = None
-    yield
-    db_connection._engine = None
-    db_connection._session_factory = None
 
 
 @pytest.fixture
@@ -205,6 +200,7 @@ def test_create_event_hash_differs_per_account(mock_event_data):
     )
 
 
+@pytest.mark.stores_items("calendar_event")
 def test_every_invitee_account_stores_a_shared_event(db_session, mock_event_data):
     accounts = [
         CalendarAccount(
@@ -555,9 +551,12 @@ def test_sync_calendar_event_update_existing(
         ("STORED", {"start_time": datetime(2024, 1, 16, 10, tzinfo=timezone.utc)}, False),
         ("STORED", {"title": "Renamed Meeting"}, True),
         ("STORED", {"description": "New agenda"}, True),
+        ("STORED", {"attendees": ["alice@example.com", "carol@example.com"]}, True),
+        ("STORED", {"meeting_link": "https://meet.example.com/new"}, True),
+        # The retry sweep, not a re-sync, retries an embed that failed
         ("SKIPPED", {}, False),
-        ("FAILED", {}, True),
-        ("QUEUED", {}, True),
+        ("FAILED", {}, False),
+        ("QUEUED", {}, False),
     ],
 )
 def test_sync_calendar_event_reembeds_stale_events(
@@ -577,6 +576,24 @@ def test_sync_calendar_event_reembeds_stale_events(
     event = db_session.query(CalendarEvent).filter_by(external_id="event-123").one()
     assert ({c.id for c in event.chunks} != old_chunk_ids) == reembedded
     assert event.embed_status == ("STORED" if reembedded else prior_status)
+    synced = {**mock_event_data, **changes}
+    assert event.event_metadata == {
+        "attendees": synced["attendees"],
+        "meeting_link": synced["meeting_link"],
+    }
+
+
+def test_sync_calendar_event_drops_attendees_and_link_removed_upstream(
+    mock_event_data, caldav_account, db_session, qdrant
+):
+    calendar.sync_calendar_event(caldav_account.id, _serialize_event_data(mock_event_data))
+    removed = cast(EventData, {**mock_event_data, "attendees": [], "meeting_link": None})
+
+    calendar.sync_calendar_event(caldav_account.id, _serialize_event_data(removed))
+
+    db_session.expire_all()
+    event = db_session.query(CalendarEvent).filter_by(external_id="event-123").one()
+    assert event.event_metadata == {}
 
 
 def test_sync_calendar_event_long_unchanged_event_is_not_resummarized(
@@ -904,7 +921,8 @@ def test_update_event_clears_all_person_associations(
     serialized = _serialize_event_data(mock_event_data)
     result = calendar.sync_calendar_event(caldav_account.id, serialized)
 
-    assert result["status"] == "updated"
+    # The attendee list is part of the embedded text, so dropping it re-embeds
+    assert result["status"] == "processed"
     db_session.expire_all()
     event = db_session.query(CalendarEvent).filter_by(external_id="event-123").first()
     assert event.people == []
@@ -938,6 +956,104 @@ def test_google_sync_records_failures(failure_stage, google_calendar_account, db
     assert google_calendar_account.sync_error
     assert google_calendar_account.sync_failing_since is not None
     assert google_calendar_account.last_sync_at is None
+
+
+def empty_google_service(on_list=lambda: None) -> Mock:
+    def listing():
+        on_list()
+        return {"items": []}
+
+    service = Mock()
+    service.calendarList.return_value.list.return_value.execute.side_effect = listing
+    return service
+
+
+def caldav_fetch(on_fetch=lambda: None):
+    def fetch(*args, **kwargs):
+        on_fetch()
+        return FetchedEvents([], True)
+
+    return fetch
+
+
+@pytest.mark.parametrize("account_fixture", ["caldav_account", "google_calendar_account"])
+def test_calendar_sync_holds_no_transaction_while_fetching(request, db_session, account_fixture):
+    # Postgres kills a connection idle in a transaction for a minute, and a
+    # CalDAV or Google fetch of several large calendars can take that long.
+    account = request.getfixturevalue(account_fixture)
+    db_session.expire_all()
+    in_transaction = []
+
+    def record():
+        in_transaction.append(db_session.in_transaction())
+
+    with (
+        patch("memory.workers.tasks.calendar.make_session", lambda: nullcontext(db_session)),
+        patch("memory.workers.tasks.calendar.fetch_caldav_events", caldav_fetch(record)),
+        patch("memory.workers.tasks.calendar.refresh_credentials"),
+        patch("memory.workers.tasks.calendar.build", return_value=empty_google_service(record)),
+    ):
+        calendar.sync_calendar_account(account.id)
+
+    assert in_transaction == [False]
+
+
+def test_calendar_sync_records_an_error_that_broke_its_transaction(caldav_account, db_session):
+    def broken_connection(session, *args):
+        # As when Postgres has killed the connection mid-sync
+        session.execute(text("SELECT 1/0"))
+
+    with (
+        patch("memory.workers.tasks.calendar.make_session", lambda: nullcontext(db_session)),
+        patch("memory.workers.tasks.calendar.fetch_caldav_events", return_value=FetchedEvents([], True)),
+        patch("memory.workers.tasks.calendar.delete_stale_events", broken_connection),
+        pytest.raises(DBAPIError),
+    ):
+        calendar.sync_calendar_account(caldav_account.id)
+
+    db_session.expire_all()
+    assert db_session.get(CalendarAccount, caldav_account.id).sync_error
+
+
+@pytest.mark.parametrize("field, value", [("days_back", 3_000_000), ("sync_future_days", -5)])
+def test_calendar_sync_records_a_stored_window_out_of_range(
+    caldav_account, db_session, field, value
+):
+    setattr(caldav_account, field, value)
+    db_session.commit()
+
+    with (
+        patch("memory.workers.tasks.calendar.fetch_caldav_events") as fetch,
+        pytest.raises(ValueError),
+    ):
+        calendar.sync_calendar_account(caldav_account.id)
+
+    db_session.refresh(caldav_account)
+    assert (fetch.called, caldav_account.sync_error is not None) == (False, True)
+
+
+def test_fetch_google_events_stops_at_the_event_cap_and_is_incomplete(
+    google_calendar_account, db_session, monkeypatch
+):
+    monkeypatch.setattr(calendar, "MAX_SYNC_EVENTS", 2)
+    service = Mock()
+    service.calendars.return_value.get.return_value.execute.return_value = {"summary": "Cal"}
+    page = {"items": [{
+        "id": f"e{i}", "summary": "Event",
+        "start": {"dateTime": "2026-10-26T10:00:00Z"}, "end": {"dateTime": "2026-10-26T11:00:00Z"},
+    } for i in range(2)], "nextPageToken": "more"}
+    service.events.return_value.list.return_value.execute.return_value = page
+    now = datetime.now(timezone.utc)
+
+    with (
+        patch("memory.workers.tasks.calendar.refresh_credentials"),
+        patch("memory.workers.tasks.calendar.build", return_value=service),
+    ):
+        fetched = calendar._fetch_google_calendar_events(
+            google_calendar_account, ["primary"], now, now, db_session
+        )
+
+    assert (len(fetched.events), fetched.complete) == (2, False)
 
 
 # =============================================================================
@@ -1002,7 +1118,7 @@ ALL_STORED = {
 )
 @pytest.mark.parametrize(
     "complete, expected",
-    [(True, ALL_STORED - {"gone"}), (False, ALL_STORED)],
+    [(True, ALL_STORED - {"gone", None}), (False, ALL_STORED)],
 )
 def test_sync_calendar_account_deletes_events_gone_upstream(
     request, db_session, stored_events, account_fixture, fetcher, complete, expected
@@ -1027,12 +1143,442 @@ def test_sync_calendar_account_deletes_events_gone_upstream(
     assert remaining_ids(db_session, request.getfixturevalue(other)) == ALL_STORED
 
 
+WINDOW = (datetime(2026, 1, 1, tzinfo=timezone.utc), datetime(2026, 12, 31, tzinfo=timezone.utc))
+LONDON = """BEGIN:VTIMEZONE\r
+TZID:Europe/London\r
+BEGIN:STANDARD\r
+DTSTART:19701025T020000\r
+TZOFFSETFROM:+0100\r
+TZOFFSETTO:+0000\r
+RRULE:FREQ=YEARLY;BYMONTH=10;BYDAY=-1SU\r
+END:STANDARD\r
+BEGIN:DAYLIGHT\r
+DTSTART:19700329T010000\r
+TZOFFSETFROM:+0000\r
+TZOFFSETTO:+0100\r
+RRULE:FREQ=YEARLY;BYMONTH=3;BYDAY=-1SU\r
+END:DAYLIGHT\r
+END:VTIMEZONE\r
+"""
+# A moved occurrence listed before its master, as servers may send it
+WEEKLY_SERIES = (
+    "UID:s1\r\nRECURRENCE-ID;TZID=Europe/London:20260720T090000\r\n"
+    "DTSTART;TZID=Europe/London:20260720T150000\r\nSUMMARY:Moved",
+    "UID:s1\r\nDTSTART;TZID=Europe/London:20260105T090000\r\n"
+    "DTEND;TZID=Europe/London:20260105T100000\r\nRRULE:FREQ=WEEKLY\r\n"
+    "EXDATE;TZID=Europe/London:20260713T090000\r\nSUMMARY:Weekly",
+)
+
+
+def caldav_object(ics: str) -> SimpleNamespace:
+    """A CalDAV calendar object as caldav returns it, from iCalendar text."""
+    return SimpleNamespace(icalendar_instance=icalendar.Calendar.from_ical(ics))
+
+
+def vcalendar(*vevents: str, timezones: str = "") -> str:
+    return "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//test//EN\r\n" + timezones + "".join(
+        f"BEGIN:VEVENT\r\n{v.strip()}\r\nEND:VEVENT\r\n" for v in vevents
+    ) + "END:VCALENDAR\r\n"
+
+
+@pytest.mark.parametrize(
+    "attendee_lines",
+    [
+        "ATTENDEE:mailto:alice@example.com\r\nATTENDEE:mailto:bob@example.com",
+        "ATTENDEE;CN=Alice:MAILTO:alice@example.com\r\nATTENDEE:Mailto:bob@example.com",
+    ],
+)
+def test_parse_caldav_event_strips_the_mailto_scheme_in_any_case(attendee_lines):
+    ics = vcalendar(f"UID:u1\r\nDTSTART:20260105T090000Z\r\n{attendee_lines}")
+
+    [event] = calendar.caldav_object_events(caldav_object(ics), "Work", "cal", *WINDOW)
+
+    assert event.get("attendees") == ["alice@example.com", "bob@example.com"]
+
+
+def test_a_caldav_series_is_stored_as_its_occurrences():
+    obj = caldav_object(vcalendar(*WEEKLY_SERIES, timezones=LONDON))
+    july = (datetime(2026, 7, 1, tzinfo=timezone.utc), datetime(2026, 8, 1, tzinfo=timezone.utc))
+
+    events = calendar.caldav_object_events(obj, "Work", "cal", *july)
+
+    # 13 July was deleted (EXDATE) and 20 July moved to 15:00; 09:00 London
+    # is 08:00 UTC in summer
+    assert [(e.get("external_id"), e["start_time"].astimezone(timezone.utc).hour, e["title"]) for e in events] == [
+        ("s1_20260706T080000Z", 8, "Weekly"),
+        ("s1_20260720T080000Z", 14, "Moved"),
+        ("s1_20260727T080000Z", 8, "Weekly"),
+    ]
+    assert {e.get("recurrence_rule") for e in events} == {None}
+
+
+def test_a_series_too_costly_to_expand_is_stopped():
+    # Walking 2020 to the window second by second would take minutes
+    obj = caldav_object(vcalendar("UID:old\r\nDTSTART:20200101T000000Z\r\nRRULE:FREQ=SECONDLY"))
+
+    with pytest.raises(CheckTimedOut):
+        calendar.caldav_object_events(obj, "Work", "cal", *WINDOW)
+
+
+def test_a_series_yields_at_most_its_cap_of_occurrences(monkeypatch):
+    monkeypatch.setattr(calendar, "MAX_SERIES_OCCURRENCES", 5)
+    obj = caldav_object(vcalendar("UID:hourly\r\nDTSTART:20260701T000000Z\r\nRRULE:FREQ=HOURLY"))
+
+    events = calendar.caldav_object_events(obj, "Work", "cal", *WINDOW)
+
+    assert len(events) == 5
+
+
+@pytest.mark.parametrize(
+    "dtstart, start_utc",
+    [
+        # Floating: "9:00 wherever I am", so the owner's wall clock (EST in December).
+        ("DTSTART:20261210T090000", datetime(2026, 12, 10, 14, tzinfo=timezone.utc)),
+        ("DTSTART:20261210T090000Z", datetime(2026, 12, 10, 9, tzinfo=timezone.utc)),
+        ("DTSTART;TZID=Europe/London:20261210T090000", datetime(2026, 12, 10, 9, tzinfo=timezone.utc)),
+    ],
+)
+def test_a_floating_caldav_time_is_on_the_owners_wall_clock(dtstart, start_utc):
+    obj = caldav_object(vcalendar(f"UID:f1\r\n{dtstart}\r\nDTEND:20261210T100000", timezones=LONDON))
+
+    [event] = calendar.caldav_object_events(obj, "Work", "cal", *WINDOW, zone="America/New_York")
+
+    assert (event["start_time"], event.get("end_time")) == (start_utc, datetime(2026, 12, 10, 15, tzinfo=timezone.utc))
+
+
+def test_a_floating_caldav_series_keeps_the_owners_wall_clock_across_dst():
+    obj = caldav_object(vcalendar("UID:fs\r\nDTSTART:20260301T090000\r\nRRULE:FREQ=WEEKLY;COUNT=3"))
+
+    events = calendar.caldav_object_events(obj, "Work", "cal", *WINDOW, zone="America/New_York")
+
+    # New York moves to daylight time on 8 March 2026.
+    assert [e["start_time"].astimezone(timezone.utc).hour for e in events] == [14, 13, 13]
+
+
+@patch("memory.workers.tasks.calendar.fetch_caldav_events", return_value=FetchedEvents([], True))
+def test_a_caldav_account_is_read_on_its_owners_clock(mock_fetch, caldav_account, regular_user, db_session):
+    regular_user.timezone = "America/New_York"
+    caldav_account.user_id = regular_user.id
+    db_session.commit()
+
+    calendar.sync_calendar_account(caldav_account.id)
+
+    assert mock_fetch.call_args.kwargs["zone"] == "America/New_York"
+
+
+def test_a_single_caldav_event_keeps_its_uid():
+    obj = caldav_object(vcalendar("UID:one\r\nDTSTART:20260301T090000Z"))
+
+    [event] = calendar.caldav_object_events(obj, "Work", "cal", *WINDOW)
+
+    assert (event.get("external_id"), event.get("calendar_id")) == ("one", "cal")
+
+
+def uidless_ids(summary: str, rrule: str = "", dtstamp: str = "20260101T000000Z") -> list[str | None]:
+    ics = vcalendar(f"DTSTAMP:{dtstamp}\r\nDTSTART:20260105T090000Z\r\n{rrule}SUMMARY:{summary}")
+    return [e.get("external_id") for e in calendar.caldav_object_events(caldav_object(ics), "Work", "cal", *WINDOW)]
+
+
+# Without an id an event couldn't be judged stale, so its old versions would pile up
+@pytest.mark.parametrize(
+    "rrule, count", [("", 1), ("RRULE:FREQ=WEEKLY;COUNT=2\r\n", 2)], ids=["single", "series"]
+)
+def test_caldav_events_without_uids_get_stable_ids_of_their_own(rrule, count):
+    first = uidless_ids("Standup", rrule)
+    restamped = uidless_ids("Standup", rrule, dtstamp="20261111T111111Z")
+    edited = uidless_ids("Retro", rrule)
+
+    assert first == restamped
+    assert len(set(first + edited)) == 2 * count
+    assert [i for i in first + edited if not str(i).startswith("nouid-")] == []
+
+
+def run_inline(*args):
+    calendar.sync_calendar_event(*args)
+    return Mock()
+
+
+def test_uidless_events_stored_without_an_id_are_replaced_by_their_nouid_versions(
+    caldav_account, db_session, qdrant
+):
+    start = datetime.now(timezone.utc).replace(microsecond=0) + timedelta(days=2)
+    # As stored before UID-less events got ids or calendars were recorded
+    db_session.add_all([
+        stored_event(caldav_account, None, start),
+        stored_in(caldav_account, None, None, start - timedelta(days=300), "FREQ=WEEKLY;COUNT=2"),
+    ])
+    db_session.commit()
+    dtstart = f"DTSTART:{start:%Y%m%dT%H%M%SZ}\r\n"
+    events = [
+        event
+        for vevent in (f"{dtstart}SUMMARY:Single", f"{dtstart}RRULE:FREQ=WEEKLY;COUNT=2\r\nSUMMARY:Series")
+        for event in calendar.caldav_object_events(
+            caldav_object(vcalendar(vevent)), "Work", "cal", start - timedelta(days=30), start + timedelta(days=60)
+        )
+    ]
+
+    with (
+        patch("memory.workers.tasks.calendar.fetch_caldav_events", return_value=FetchedEvents(events, True, frozenset({"cal"}))),
+        patch("memory.workers.tasks.calendar.sync_calendar_event.delay", side_effect=run_inline),
+    ):
+        calendar.sync_calendar_account(caldav_account.id)
+
+    assert remaining_ids(db_session, caldav_account) == {e.get("external_id") for e in events}
+    assert len({e.get("external_id") for e in events}) == 3
+
+
+def calendar_ids_by_event(db_session, account: CalendarAccount) -> dict[str | None, list[str]]:
+    db_session.expire_all()
+    events = db_session.query(CalendarEvent).filter_by(calendar_account_id=account.id)
+    return {e.external_id: e.calendar_ids for e in events}
+
+
+def test_the_same_event_in_two_calendars_is_stored_once(
+    mock_event_data, caldav_account, db_session, qdrant
+):
+    copies = [
+        cast(EventData, {**mock_event_data, "calendar_id": calendar_id, "calendar_name": calendar_id})
+        for calendar_id in ("primary", "colleague")
+    ]
+    fetched = FetchedEvents(copies, True, frozenset({"primary", "colleague"}))
+
+    with (
+        patch("memory.workers.tasks.calendar.fetch_caldav_events", return_value=fetched),
+        patch("memory.workers.tasks.calendar.sync_calendar_event.delay", side_effect=run_inline) as delay,
+    ):
+        calendar.sync_calendar_account(caldav_account.id)
+
+    assert delay.call_count == 1
+    assert calendar_ids_by_event(db_session, caldav_account) == {"event-123": ["colleague", "primary"]}
+    assert db_session.query(CalendarEvent).filter_by(external_id="event-123").one().calendar_name == "primary"
+
+
+def google_copy(calendar_id: str, detail: dict) -> EventData:
+    start = datetime.now(timezone.utc) + timedelta(days=2)
+    event = {
+        "id": "meeting",
+        "start": {"dateTime": start.isoformat()},
+        "end": {"dateTime": (start + timedelta(hours=1)).isoformat()},
+        **detail,
+    }
+    return _parse_google_event(event, calendar_id, calendar_id)
+
+
+# What a free/busy-only or private copy of a meeting carries
+STUB: dict = {"visibility": "private"}
+FULL = {
+    "summary": "Planning",
+    "description": "Q3 roadmap",
+    "attendees": [{"email": "me@example.com"}, {"email": "colleague@example.com"}],
+}
+SPARSE = {"summary": "Planning"}
+
+
+@pytest.mark.parametrize(
+    "copies, own, stored_from",
+    [
+        ([("colleague", STUB), ("other", FULL)], frozenset(), "other"),
+        ([("colleague", FULL), ("me@example.com", SPARSE)], frozenset({"me@example.com"}), "me@example.com"),
+        ([("colleague", FULL), ("other", FULL)], frozenset(), "colleague"),
+    ],
+    ids=["stub-first", "own-calendar-wins", "tie-keeps-first"],
+)
+def test_one_per_event_keeps_the_most_detailed_copy(copies, own, stored_from):
+    events = [google_copy(calendar_id, detail) for calendar_id, detail in copies]
+
+    (kept,) = calendar.one_per_event(events, own)
+
+    assert kept.get("calendar_id") == stored_from
+
+
+def test_a_google_sync_stores_the_owners_own_copy(
+    google_calendar_account, google_account, db_session, qdrant
+):
+    owner_calendar = google_account.email.upper()
+    fetched = FetchedEvents(
+        [google_copy("colleague", FULL), google_copy(owner_calendar, SPARSE)],
+        True,
+        frozenset({"colleague", owner_calendar}),
+    )
+
+    with (
+        patch("memory.workers.tasks.calendar._fetch_google_calendar_events", return_value=fetched),
+        patch("memory.workers.tasks.calendar.sync_calendar_event.delay", side_effect=run_inline),
+    ):
+        calendar.sync_calendar_account(google_calendar_account.id)
+
+    db_session.expire_all()
+    assert db_session.query(CalendarEvent).filter_by(external_id="meeting").one().calendar_name == owner_calendar
+
+
+def owned_caldav_account(db_session, user) -> CalendarAccount:
+    account = CalendarAccount(
+        name="Work", calendar_type="caldav", caldav_url="https://caldav.example.com",
+        caldav_username="u", caldav_password="p", user_id=user.id,
+    )
+    db_session.add(account)
+    db_session.commit()
+    return account
+
+
+def test_a_removed_and_readded_account_takes_its_events_back(mock_event_data, db_session, qdrant):
+    user = HumanUser(name="Owner", email="owner@example.com", password_hash="x")
+    db_session.add(user)
+    db_session.commit()
+    removed = owned_caldav_account(db_session, user)
+    event = cast(EventData, {**mock_event_data, "calendar_ids": ["primary"]})
+    calendar.sync_calendar_event(removed.id, _serialize_event_data(event))
+    db_session.delete(removed)
+    db_session.commit()
+
+    readded = owned_caldav_account(db_session, user)
+    event = cast(EventData, {**mock_event_data, "calendar_ids": ["colleague"]})
+    calendar.sync_calendar_event(readded.id, _serialize_event_data(event))
+
+    db_session.expire_all()
+    rows = db_session.query(CalendarEvent).filter_by(external_id="event-123").all()
+    assert [(r.calendar_account_id, r.calendar_ids, r.sha256) for r in rows] == [
+        (readded.id, ["colleague"], _create_event_hash(readded.id, event))
+    ]
+
+
+def test_an_event_stored_before_calendars_were_recorded_is_adopted(
+    mock_event_data, caldav_account, db_session, qdrant
+):
+    # Dated 2024, outside the sync window
+    calendar.sync_calendar_event(caldav_account.id, _serialize_event_data(mock_event_data))
+    copies = [cast(EventData, {**mock_event_data, "calendar_id": c}) for c in ("primary", "colleague")]
+    fetched = FetchedEvents(copies, True, frozenset({"primary", "colleague"}))
+
+    with (
+        patch("memory.workers.tasks.calendar.fetch_caldav_events", return_value=fetched),
+        patch("memory.workers.tasks.calendar.sync_calendar_event.delay", side_effect=run_inline),
+    ):
+        calendar.sync_calendar_account(caldav_account.id)
+
+    assert calendar_ids_by_event(db_session, caldav_account) == {"event-123": ["colleague", "primary"]}
+
+
+def test_the_event_task_leaves_a_stored_events_calendars_to_the_stale_check(
+    mock_event_data, caldav_account, db_session, qdrant
+):
+    # The account's stale check may already have recorded where it is now
+    stored = cast(EventData, {**mock_event_data, "calendar_ids": ["a"]})
+    calendar.sync_calendar_event(caldav_account.id, _serialize_event_data(stored))
+    moved = cast(EventData, {**mock_event_data, "calendar_ids": ["c"]})
+
+    calendar.sync_calendar_event(caldav_account.id, _serialize_event_data(moved))
+
+    assert calendar_ids_by_event(db_session, caldav_account) == {"event-123": ["a"]}
+
+
+def stored_in(account, calendar_ids, external_id, start, rule=None):
+    event = stored_event(account, external_id, start)
+    event.calendar_ids = calendar_ids
+    event.recurrence_rule = rule
+    event.sha256 = f"{calendar_ids}:{external_id}".encode().ljust(32, b"-")[:32]
+    return event
+
+
+def test_stale_events_are_judged_only_in_calendars_that_were_read(caldav_account, db_session):
+    soon = datetime.now(timezone.utc) + timedelta(days=2)
+    long_ago = datetime.now(timezone.utc) - timedelta(days=300)
+    db_session.add_all([
+        stored_in(caldav_account, ["a"], "kept", soon),
+        stored_in(caldav_account, ["a"], "gone", soon),
+        # A series stored whole before occurrences were: gone though it began long ago
+        stored_in(caldav_account, ["a"], "old-series", long_ago, "FREQ=WEEKLY"),
+        # b wasn't read this time: nothing in it is judged
+        stored_in(caldav_account, ["b"], "unread", soon),
+        # Stored before calendars were recorded: judged only when all were read
+        stored_in(caldav_account, [], "legacy", soon),
+    ])
+    db_session.commit()
+    fetched = FetchedEvents(
+        [EventData(title="E", start_time=soon, external_id="kept", calendar_id="a")],
+        complete=False,
+        calendars=frozenset({"a"}),
+    )
+
+    with (
+        patch("memory.workers.tasks.calendar.fetch_caldav_events", return_value=fetched),
+        patch("memory.workers.tasks.calendar.sync_calendar_event.delay"),
+    ):
+        calendar.sync_calendar_account(caldav_account.id)
+
+    assert remaining_ids(db_session, caldav_account) == {"kept", "unread", "legacy"}
+
+
+@pytest.mark.parametrize("complete, expected", [(True, {"kept"}), (False, {"kept", "deselected"})])
+def test_a_complete_fetch_removes_events_of_calendars_no_longer_synced(
+    caldav_account, db_session, complete, expected
+):
+    soon = datetime.now(timezone.utc) + timedelta(days=2)
+    # Deselected by the user or deleted upstream: no fetch reads it again
+    db_session.add_all([
+        stored_in(caldav_account, ["a"], "kept", soon),
+        stored_in(caldav_account, ["b"], "deselected", soon),
+    ])
+    db_session.commit()
+    fetched = FetchedEvents(
+        [EventData(title="E", start_time=soon, external_id="kept", calendar_id="a")],
+        complete=complete,
+        calendars=frozenset({"a"}),
+    )
+
+    with (
+        patch("memory.workers.tasks.calendar.fetch_caldav_events", return_value=fetched),
+        patch("memory.workers.tasks.calendar.sync_calendar_event.delay"),
+    ):
+        calendar.sync_calendar_account(caldav_account.id)
+
+    assert remaining_ids(db_session, caldav_account) == expected
+
+
+# A meeting in calendars a and b stays while any calendar that may hold it still could
+@pytest.mark.parametrize(
+    "returned_by, read, complete, expected",
+    [
+        (["b"], {"a", "b"}, True, {"meeting": ["b"]}),
+        ([], {"a"}, False, {"meeting": ["b"]}),
+        (["a"], {"a"}, True, {"meeting": ["a"]}),
+        (["a", "c"], {"a", "b", "c"}, True, {"meeting": ["a", "c"]}),
+        ([], {"a", "b"}, True, {}),
+        ([], {"a", "b"}, False, {}),
+    ],
+    ids=["gone-from-a", "b-unread", "b-deselected", "moved-into-c", "gone-from-both", "gone-from-both-partial"],
+)
+def test_an_event_in_several_calendars_stays_until_gone_from_all(
+    caldav_account, db_session, qdrant, returned_by, read, complete, expected
+):
+    soon = datetime.now(timezone.utc) + timedelta(days=2)
+    db_session.add(stored_in(caldav_account, ["a", "b"], "meeting", soon))
+    db_session.commit()
+    fetched = FetchedEvents(
+        [EventData(title="E", start_time=soon, external_id="meeting", calendar_id=c) for c in returned_by],
+        complete=complete,
+        calendars=frozenset(read),
+    )
+
+    with (
+        patch("memory.workers.tasks.calendar.fetch_caldav_events", return_value=fetched),
+        patch("memory.workers.tasks.calendar.sync_calendar_event.delay") as delay,
+    ):
+        calendar.sync_calendar_account(caldav_account.id)
+    after_stale_check = calendar_ids_by_event(db_session, caldav_account)
+    # The event tasks run once the account sync has committed
+    for queued in delay.call_args_list:
+        calendar.sync_calendar_event(*queued.args)
+
+    assert (after_stale_check, calendar_ids_by_event(db_session, caldav_account)) == (expected, expected)
+
+
 def caldav_calendar(cal_id: str, vevents=None, error: Exception | None = None):
     cal = Mock()
     cal.id = cal_id
     cal.name = cal_id
-    cal.date_search.return_value = vevents or []
-    cal.date_search.side_effect = error
+    cal.search.return_value = vevents or []
+    cal.search.side_effect = error
     return cal
 
 
@@ -1043,13 +1589,20 @@ def caldav_calendar(cal_id: str, vevents=None, error: Exception | None = None):
         ([caldav_calendar("a")], ["a"], None, True),
         ([], [], None, False),
         ([caldav_calendar("a")], ["missing"], None, False),
+        # A configured calendar deleted upstream
+        ([caldav_calendar("a")], ["a", "deleted"], None, True),
         ([caldav_calendar("a"), caldav_calendar("b", error=OSError())], [], None, False),
         ([caldav_calendar("a", vevents=[Mock()])], [], ValueError(), False),
+        # A series too costly to expand
+        ([caldav_calendar("a", vevents=[Mock()])], [], CheckTimedOut(), False),
+        # More calendars than a sync reads
+        ([caldav_calendar(c) for c in "abc"], [], None, False),
     ],
 )
 def test_fetch_caldav_events_reports_completeness(
-    calendars, calendar_ids, parse_error, complete
+    calendars, calendar_ids, parse_error, complete, monkeypatch
 ):
+    monkeypatch.setattr(calendar, "CALDAV_MAX_CALENDARS", 2)
     client = Mock()
     client.principal.return_value.calendars.return_value = calendars
     now = datetime.now(timezone.utc)
@@ -1057,7 +1610,7 @@ def test_fetch_caldav_events_reports_completeness(
     with (
         patch("memory.workers.tasks.calendar.DAVClient", return_value=client),
         patch(
-            "memory.workers.tasks.calendar.parse_caldav_event",
+            "memory.workers.tasks.calendar.caldav_object_events",
             side_effect=parse_error,
         ),
     ):

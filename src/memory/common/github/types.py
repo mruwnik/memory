@@ -15,6 +15,8 @@ GITHUB_GRAPHQL_URL = "https://api.github.com/graphql"
 RATE_LIMIT_REMAINING_HEADER = "X-RateLimit-Remaining"
 RATE_LIMIT_RESET_HEADER = "X-RateLimit-Reset"
 MIN_RATE_LIMIT_REMAINING = 10
+# Bounded so a drained budget can't hold a worker for GitHub's whole hourly reset.
+WORKER_MAX_RATE_LIMIT_WAIT = 15 * 60
 
 
 @dataclass
@@ -152,7 +154,7 @@ class GithubIssueData(TypedDict):
     github_updated_at: datetime
     comment_count: int
     comments: list[GithubComment]
-    diff_summary: str | None  # PRs only (truncated, for backward compat)
+    diff_summary: str | None  # PRs only, truncated
     project_fields: dict[str, Any] | None
     content_hash: str
     # PR-specific extended data (None for issues)

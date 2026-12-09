@@ -10,11 +10,13 @@ from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from itertools import islice
 from typing import Iterator, NamedTuple, TypedDict
+from zoneinfo import ZoneInfo
 
 from dateutil.rrule import rrule, rruleset, rrulestr
+from sqlalchemy import and_, func, or_
 
 from memory.common.access_control import AccessFilter, apply_access_filter_to_query
-from memory.common.dates import parse_iso_datetime_utc
+from memory.common.dates import local_midnight, now_utc, parse_local
 from memory.common.db.connection import DBSession
 from memory.common.db.models import CalendarEvent
 from memory.common.db.models.sources import CalendarAccount
@@ -39,6 +41,8 @@ class EventDict(TypedDict):
 # Recurrence rules come from external calendars, so a malformed one must only
 # lose its own event. These are what dateutil raises on bad rule text.
 RRULE_ERRORS = (ValueError, TypeError, OverflowError, KeyError)
+# Longest span, in days back or ahead, a calendar account may sync
+MAX_SYNC_WINDOW_DAYS = 3650
 
 # dateutil walks every occurrence from DTSTART, so a dense rule or an old series
 # can mean millions of steps. This cap still covers a daily series 130 years old.
@@ -185,7 +189,7 @@ def occurrences_within(
     deadline = own_deadline if deadline is None else min(deadline, own_deadline)
     # One past the cap, to tell a series that ends there from one cut short.
     for visited, occurrence in enumerate(islice(rule, MAX_OCCURRENCES_VISITED + 1), start=1):
-        if occurrence > end_range:
+        if occurrence >= end_range:
             return starts
         if visited > MAX_OCCURRENCES_VISITED:
             logger.warning("Recurrence of calendar event %s hit the expansion cap", event_id)
@@ -349,9 +353,12 @@ def expand_recurring_event(
         return []
 
     duration = event.end_time - event.start_time if event.end_time else None
+    # An occurrence that began before the range but hasn't ended overlaps it.
+    starts = occurrence_starts(event, start_range - (duration or timedelta(0)), end_range, deadline)
     return [
         (occ_start, occ_start + duration if duration else None)
-        for occ_start in occurrence_starts(event, start_range, end_range, deadline)
+        for occ_start in starts
+        if occ_start >= start_range or (duration and occ_start + duration > start_range)
     ]
 
 
@@ -390,8 +397,23 @@ def by_account(events: list[CalendarEvent]) -> list[list[CalendarEvent]]:
     ]
 
 
+def day_range(start: datetime, end: datetime, tz: str) -> tuple[datetime, datetime]:
+    """The days of the zone ``tz`` that [start, end) touches, as all-day events
+    store theirs: from midnight UTC of the first to midnight UTC after the last."""
+    zone = ZoneInfo(tz)
+    first = start.astimezone(zone).date()
+    last = max(first, (end - timedelta(microseconds=1)).astimezone(zone).date())
+    return local_midnight(first, "UTC"), local_midnight(last + timedelta(days=1), "UTC")
+
+
+def event_range(event: CalendarEvent, start: datetime, end: datetime, tz: str) -> tuple[datetime, datetime]:
+    """The range to match ``event`` in: an all-day event's dates are compared with
+    the days the range covers on the user's calendar."""
+    return day_range(start, end, tz) if event.all_day else (start, end)
+
+
 def expand_until(
-    events: list[CalendarEvent], start_range: datetime, end_range: datetime, deadline: float
+    events: list[CalendarEvent], start_range: datetime, end_range: datetime, deadline: float, tz: str = "UTC"
 ) -> tuple[list[Occurrence], list[int]]:
     """Occurrences of ``events`` in order until ``deadline``, and the ids of the
     events left unexpanded."""
@@ -401,13 +423,13 @@ def expand_until(
             return occurrences, [e.id for e in events[index:]]
         occurrences.extend(
             (event, start, end)
-            for start, end in expand_or_skip(event, start_range, end_range, deadline)
+            for start, end in expand_or_skip(event, *event_range(event, start_range, end_range, tz), deadline)
         )
     return occurrences, []
 
 
 def expand_within_budget(
-    events: list[CalendarEvent], start_range: datetime, end_range: datetime
+    events: list[CalendarEvent], start_range: datetime, end_range: datetime, tz: str = "UTC"
 ) -> list[Occurrence]:
     """(event, start, end) for each occurrence of the recurring events in the range,
     within QUERY_EXPANSION_BUDGET_SECONDS.
@@ -424,7 +446,7 @@ def expand_within_budget(
     for index, group in enumerate(groups):
         now = time.monotonic()
         share = now + (deadline - now) / (len(groups) - index)
-        found, left = expand_until(group, start_range, end_range, share)
+        found, left = expand_until(group, start_range, end_range, share, tz)
         occurrences += found
         skipped += left
     if skipped:
@@ -455,15 +477,15 @@ def event_to_dict(
     meeting_link = metadata.get("meeting_link")
 
     return EventDict(
-        id=event.id,  # type: ignore
-        event_title=event.event_title or "",  # type: ignore
+        id=event.id,
+        event_title=event.event_title or "",
         start_time=st.isoformat() if st else "",
         end_time=et.isoformat() if et else None,
-        all_day=event.all_day or False,  # type: ignore
-        location=event.location,  # type: ignore
-        calendar_name=event.calendar_name,  # type: ignore
-        recurrence_rule=event.recurrence_rule,  # type: ignore
-        calendar_account_id=event.calendar_account_id,  # type: ignore
+        all_day=event.all_day or False,
+        location=event.location,
+        calendar_name=event.calendar_name,
+        recurrence_rule=event.recurrence_rule,
+        calendar_account_id=event.calendar_account_id,
         attendees=attendees,
         meeting_link=meeting_link,
     )
@@ -477,15 +499,17 @@ def get_events_in_range(
     user_ids: list[int] | None = None,
     *,
     access_filter: AccessFilter | None,
+    tz: str = "UTC",
 ) -> list[EventDict]:
-    """Get all calendar events (including expanded recurring) in a date range.
+    """Get all calendar events (including expanded recurring) that overlap a date range.
 
     Args:
         session: Database session
         start_date: Start of the date range (inclusive)
-        end_date: End of the date range (inclusive)
+        end_date: End of the date range (exclusive)
         limit: Maximum number of events to return
         user_ids: If provided, only return events from calendars owned by these users
+        tz: The user's IANA zone, whose days all-day events are matched against
         access_filter: The caller's access filter; None means no filtering
             (admins only)
 
@@ -501,7 +525,7 @@ def get_events_in_range(
         ``PATCH /calendar-accounts/{id}`` to restore visibility.
     """
     # Build base query with access and optional user filtering
-    def apply_user_filter(query):  # type: ignore[no-untyped-def]
+    def apply_user_filter(query):
         query = apply_access_filter_to_query(query, access_filter)
         if user_ids is None:
             return query
@@ -515,9 +539,19 @@ def get_events_in_range(
         )
 
     # Get non-recurring events in range
+    day_start, day_end = day_range(start_date, end_date, tz)
+    timed = and_(
+        CalendarEvent.all_day.isnot(True),
+        CalendarEvent.start_time < end_date,
+        or_(CalendarEvent.start_time >= start_date, CalendarEvent.end_time > start_date),
+    )
+    all_day = and_(
+        CalendarEvent.all_day.is_(True),
+        CalendarEvent.start_time < day_end,
+        func.coalesce(CalendarEvent.end_time, CalendarEvent.start_time + timedelta(days=1)) > day_start,
+    )
     non_recurring_query = session.query(CalendarEvent).filter(
-        CalendarEvent.start_time >= start_date,
-        CalendarEvent.start_time <= end_date,
+        or_(timed, all_day),
         CalendarEvent.recurrence_rule.is_(None),
     )
     non_recurring = apply_user_filter(non_recurring_query).all()
@@ -536,7 +570,7 @@ def get_events_in_range(
             results.append((e.start_time, event_to_dict(e)))
 
     # Expand recurring events
-    for e, occ_start, occ_end in expand_within_budget(recurring, start_date, end_date):
+    for e, occ_start, occ_end in expand_within_budget(recurring, start_date, end_date, tz):
         results.append((occ_start, event_to_dict(e, occ_start, occ_end)))
 
     # Sort by start time and apply limit
@@ -548,32 +582,20 @@ def parse_date_range(
     start_date: str | None = None,
     end_date: str | None = None,
     days: int = 7,
+    *,
+    tz: str,
 ) -> tuple[datetime, datetime]:
-    """Parse date range from string inputs.
-
-    Args:
-        start_date: ISO format start date (defaults to now); naive values are UTC
-        end_date: ISO format end date (defaults to start + days); naive values are UTC
-        days: Number of days if end_date not specified
-
-    Returns:
-        Tuple of (start_datetime, end_datetime)
+    """The range [start, end) in UTC that ISO dates or datetimes describe on the
+    wall clock of the IANA zone ``tz``: a bare start date begins that day, a
+    bare end date includes its day. No start means now, no end ``days`` later.
 
     Raises:
-        ValueError: If date format is invalid
+        ValueError: If a date is invalid
     """
-    if start_date:
-        range_start = parse_iso_datetime_utc(start_date)
-        if range_start is None:
-            raise ValueError(f"Invalid start_date format: {start_date}")
-    else:
-        range_start = datetime.now(timezone.utc)
-
-    if end_date:
-        range_end = parse_iso_datetime_utc(end_date)
-        if range_end is None:
-            raise ValueError(f"Invalid end_date format: {end_date}")
-    else:
-        range_end = range_start + timedelta(days=days)
-
+    range_start = parse_local(start_date, tz) if start_date else now_utc()
+    if range_start is None:
+        raise ValueError(f"Invalid start_date format: {start_date}")
+    range_end = parse_local(end_date, tz, whole_day=True) if end_date else range_start + timedelta(days=days)
+    if range_end is None:
+        raise ValueError(f"Invalid end_date format: {end_date}")
     return range_start, range_end

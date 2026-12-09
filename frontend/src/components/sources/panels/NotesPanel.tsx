@@ -4,7 +4,7 @@ import { useCallback, useEffect, useState } from 'react'
 import { useAuth } from '@/hooks/useAuth'
 import { ApiError } from '@/hooks/apiError'
 import { useNotesSource, type NotesGitSetup, type NotesSource, type SSHProbe } from '@/hooks/useNotesSource'
-import { Badge, Button, Card, ConfirmButton, ConfirmDialog, CopyButton, DetailList, Disclosure, ErrorState, Field, FormActions, Hint, Input, LoadingState, Notice, RefreshButton, Section, Select, Textarea, useActionNotice } from '@/components/shared/ui'
+import { Badge, Button, Card, ConfirmButton, ConfirmDialog, CopyButton, DetailList, Disclosure, ErrorState, Field, FormActions, Hint, Input, LoadingState, NewTabLink, Notice, RefreshButton, Section, Select, Textarea, useActionNotice } from '@/components/shared/ui'
 import { formatUserDateTime } from '@/utils/timezones'
 import { useSourcesContext } from '../context'
 import { formatRelativeTime } from '../shared'
@@ -33,8 +33,10 @@ const SSHConfig = ({ git, remote, onSaved, onDirty }: GitFormProps & { remote: s
   const [probing, setProbing] = useState(false)
   const [keyId, setKeyId] = useState(git.ssh?.key_id?.toString() ?? '')
   const [hostKeys, setHostKeys] = useState(git.ssh?.remote_url === remote ? git.ssh.host_keys : '')
+  // Host keys carry no hostname, so keys shown for one remote must never be saved as another's trust.
+  useEffect(() => setHostKeys(git.ssh?.remote_url === remote ? git.ssh.host_keys : ''), [remote, git.ssh])
   const [busy, setBusy] = useState(false)
-  const { run, notice } = useActionNotice()
+  const { run, notice } = useActionNotice({ floating: true })
   const [loadError, setLoadError] = useState<string | null>(null)
   const load = useCallback(async () => {
     try { setKeys(await list()); setLoadError(null) }
@@ -57,7 +59,7 @@ const SSHConfig = ({ git, remote, onSaved, onDirty }: GitFormProps & { remote: s
     <Field label="SSH key" hint="Select one of your personal or instance keys. Notes will use it for shared vault sync.">
       <Select value={keyId} onChange={e => setKeyId(e.target.value)}><option value="">No SSH key selected</option>{keys.map(key => <option key={key.id} value={key.id}>{key.name}</option>)}</Select>
     </Field>
-    <a href="/ssh-keys">Import or manage SSH keys</a>
+    <NewTabLink href="/ssh-keys" className="text-sm text-primary underline">Import or manage SSH keys</NewTabLink>
     <Button onClick={load}>Refresh keys</Button>
     {publicKey && <Field label="Public key" hint="Register this key with your Git account or repository, with push access."><div className="flex items-start gap-2"><code className="min-w-0 flex-1 break-all text-xs">{publicKey}</code><CopyButton text={publicKey} /></div></Field>}
     {keyId ? <>
@@ -101,7 +103,10 @@ const SSHConfig = ({ git, remote, onSaved, onDirty }: GitFormProps & { remote: s
   </div>
 }
 
-const GitForm = ({ git, onSaved }: GitFormProps) => {
+type Run = ReturnType<typeof useActionNotice>['run']
+
+// `run` is the panel's: a save that changes the remote remounts this form, which would drop its own notice.
+const GitForm = ({ git, onSaved, run }: GitFormProps & { run: Run }) => {
   const { setUpNotesGit, clearNotesGitToken } = useNotesSource()
   const [remote, setRemote] = useState(git.remote_url ?? '')
   const [branch, setBranch] = useState(git.branch ?? 'main')
@@ -112,7 +117,6 @@ const GitForm = ({ git, onSaved }: GitFormProps) => {
   const [token, setToken] = useState('')
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<ApiError | null>(null)
-  const { run, notice } = useActionNotice()
 
   const https = remote.trim().startsWith('https://')
 
@@ -148,7 +152,6 @@ const GitForm = ({ git, onSaved }: GitFormProps) => {
         message={`Sync this vault to ${remote.trim()} on branch ${branch.trim()}? This can upload the entire vault history to that destination. The saved access token is cleared when changing the remote unless you enter a new token.`}
         confirmLabel="Change destination" onCancel={() => setConfirming(false)} onConfirm={() => save(true)} />}
       <form onSubmit={e => { e.preventDefault(); if (destinationChanged) setConfirming(true); else void save() }} className="space-y-4">
-        {notice}
         <Field label="Remote URL" hint="https://host/owner/repo.git, or git@host:owner/repo.git for ssh." error={error?.fields.remote_url}>
           <Input value={remote} onChange={e => setRemote(e.target.value)} spellCheck={false} autoComplete="off" required />
         </Field>
@@ -174,7 +177,7 @@ const GitForm = ({ git, onSaved }: GitFormProps) => {
             </Field>
           )
         ) : (
-          <SSHConfig key={remote.trim()} git={git} remote={remote.trim()} onSaved={onSaved} onDirty={setSSHDirty} />
+          <SSHConfig git={git} remote={remote.trim()} onSaved={onSaved} onDirty={setSSHDirty} />
         )}
         <FormActions>
           {git.token.set && !git.token.locked && (
@@ -193,7 +196,7 @@ export const NotesPanel = () => {
   const { refreshCounts } = useSourcesContext()
   const [source, setSource] = useState<NotesSource | null>(null)
   const [loadError, setLoadError] = useState<string | null>(null)
-  const { run, notice } = useActionNotice()
+  const { run, notice } = useActionNotice({ floating: true })
   const isAdmin = hasScope('admin') || hasScope('*')
 
   const load = useCallback(async () => {
@@ -232,7 +235,7 @@ export const NotesPanel = () => {
         {sync && !sync.ok && <Notice tone="error" className="mt-3">{sync.hint ?? `The sync failed at ${sync.failed_step}.`}</Notice>}
       </Card>
       {isAdmin && <NotesSyncSettings />}
-      {source.git && <GitForm key={source.git.remote_url ?? ''} git={source.git} onSaved={saved} />}
+      {source.git && <GitForm key={source.git.remote_url ?? ''} git={source.git} onSaved={saved} run={run} />}
     </Section>
   )
 }

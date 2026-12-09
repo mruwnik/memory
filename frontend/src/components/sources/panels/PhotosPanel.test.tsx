@@ -30,7 +30,7 @@ const photo = (over: Record<string, unknown> = {}) => ({
 // apiCall router keyed by endpoint substring
 const routePhotos = (photos: unknown[], uploadInit?: { ok: boolean; json?: unknown }) => {
   apiCall.mockImplementation(async (endpoint: string) => {
-    if (endpoint === '/photos') return mockResponse({ json: photos })
+    if (endpoint.startsWith('/photos?')) return mockResponse({ json: photos })
     if (endpoint === '/photos/upload') {
       return mockResponse(uploadInit ?? { ok: true, json: {} })
     }
@@ -51,10 +51,22 @@ describe('PhotosPanel - load states', () => {
     expect(screen.getByText('Loading...')).toBeInTheDocument()
   })
 
-  it('shows empty state with zero count when no photos', async () => {
+  it('shows empty state when no photos', async () => {
     renderWithUser(<PhotosPanel />)
     expect(await screen.findByText('No photos indexed yet')).toBeInTheDocument()
-    expect(screen.getByText('0 photos')).toBeInTheDocument()
+  })
+
+  it('pages through photos with Next', async () => {
+    routePhotos(Array.from({ length: 100 }, (_, i) => photo({ id: i, filename: `p${i}.jpg` })))
+    const { user } = renderWithUser(<PhotosPanel />)
+    await screen.findByText('p0.jpg')
+
+    await user.click(screen.getByRole('button', { name: 'Next' }))
+
+    await waitFor(() => expect(apiCall.mock.calls.map(c => c[0]).filter(e => e.startsWith('/photos?'))).toEqual([
+      '/photos?limit=100&offset=0',
+      '/photos?limit=100&offset=100',
+    ]))
   })
 
   it('shows error state when fetch is not ok and retries', async () => {
@@ -67,12 +79,11 @@ describe('PhotosPanel - load states', () => {
     expect(await screen.findByText('No photos indexed yet')).toBeInTheDocument()
   })
 
-  it('renders a populated photo grid with filename, count, camera and date', async () => {
+  it('renders a populated photo grid with filename, camera and date', async () => {
     routePhotos([photo(), photo({ id: 2, filename: 'cat.png', camera: null })])
     renderWithUser(<PhotosPanel />)
     expect(await screen.findByText('beach.jpg')).toBeInTheDocument()
     expect(screen.getByText('cat.png')).toBeInTheDocument()
-    expect(screen.getByText('2 photos')).toBeInTheDocument()
     expect(screen.getByText('Pixel 8')).toBeInTheDocument()
   })
 
@@ -91,6 +102,17 @@ describe('PhotosPanel - load states', () => {
 })
 
 describe('PhotosPanel - upload flow', () => {
+  it('keeps the grid and reports in a notice when a reload fails', async () => {
+    routePhotos([photo()])
+    const { user } = renderWithUser(<PhotosPanel />)
+    await screen.findByText('beach.jpg')
+    apiCall.mockResolvedValue(mockResponse({ status: 500, json: {} }))
+    await user.click(screen.getByRole('button', { name: /Refresh/ }))
+
+    expect(await screen.findByText(/Couldn't refresh the photos/)).toBeInTheDocument()
+    expect(screen.getByText('beach.jpg')).toBeInTheDocument()
+  })
+
   it('uploads each selected file and shows a success banner then reloads', async () => {
     const { user } = renderWithUser(<PhotosPanel />)
     await screen.findByText('No photos indexed yet')
@@ -107,15 +129,24 @@ describe('PhotosPanel - upload flow', () => {
     expect(uploadCalls[0][1].body).toBeInstanceOf(FormData)
   })
 
-  it('shows the server detail message when an upload fails', async () => {
-    routePhotos([], { ok: false, json: { detail: 'file too large' } })
+  it('uploads past a failed file, names it with the reason, and reloads', async () => {
+    apiCall.mockImplementation(async (endpoint: string, init?: RequestInit) => {
+      if (endpoint.startsWith('/photos?')) return mockResponse({ json: [] })
+      const file = (init!.body as FormData).get('file') as File
+      if (file.name === 'big.jpg') return mockResponse({ ok: false, status: 413, text: '<html>Request Entity Too Large</html>' })
+      if (file.name === 'odd.jpg') return mockResponse({ ok: false, status: 400, json: { detail: 'Invalid file type' } })
+      return mockResponse({ json: {} })
+    })
     const { user } = renderWithUser(<PhotosPanel />)
     await screen.findByText('No photos indexed yet')
 
     const input = document.querySelector('input[type="file"]') as HTMLInputElement
-    await user.upload(input, new File(['a'], 'a.jpg', { type: 'image/jpeg' }))
+    await user.upload(input, ['big.jpg', 'a.jpg', 'odd.jpg'].map(name => new File(['a'], name, { type: 'image/jpeg' })))
 
-    expect(await screen.findByText('file too large')).toBeInTheDocument()
+    expect(await screen.findByText('Not uploaded: big.jpg (Upload failed (413)); odd.jpg (Invalid file type)')).toBeInTheDocument()
+    expect(screen.getByText('1 photo(s) uploaded successfully')).toBeInTheDocument()
+    expect(apiCall.mock.calls.filter(c => c[0] === '/photos/upload')).toHaveLength(3)
+    expect(apiCall.mock.calls.filter(c => c[0].startsWith('/photos?'))).toHaveLength(2)
   })
 })
 

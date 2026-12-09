@@ -1,5 +1,6 @@
 import asyncio
 import hashlib
+import ipaddress
 import json
 import os
 import re
@@ -18,14 +19,14 @@ import pytest
 import qdrant_client
 import qdrant_client.models as qdrant_models
 import voyageai
-from sqlalchemy import create_engine, event, make_url, text
+from sqlalchemy import create_engine, event, make_url, select, text
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session, sessionmaker, undefer
 from sqlalchemy.pool import NullPool
 from testcontainers.community.qdrant import QdrantContainer
 
 from memory.agents import call, subscriptions
-from memory.common import instance_settings, metrics, module_settings, qdrant as qdrant_module, settings, summarizer
+from memory.common import instance_settings, mail_connect, metrics, module_settings, qdrant as qdrant_module, settings, ssrf, summarizer
 from memory.common.db.models import EmailAccount, Event, LLMProviderKey, SourceItem
 from memory.common.llms import registry
 from tests.memory.agents.fakes import FakeAnthropic, FakeOpenAI, ScriptedProvider
@@ -58,6 +59,12 @@ def pytest_configure(config):
     config.addinivalue_line("markers", "integration: marks integration tests")
     config.addinivalue_line("markers", "live: calls paid external APIs; needs --run-live")
     config.addinivalue_line("markers", "db: marks tests that require database")
+    config.addinivalue_line(
+        "markers", "stores_items(*types): the test fails unless it stores items of these types, each with its item event"
+    )
+    config.addinivalue_line(
+        "markers", "real_dns: the SSRF resolver is left alone (the test fakes socket.getaddrinfo itself)"
+    )
     config.addinivalue_line(
         "markers",
         "qdrant: marks tests that require a qdrant container. Auto-applied to "
@@ -395,8 +402,8 @@ def test_db():
         drop_stale_test_databases()
         test_db_url = create_test_database(test_db_name)
     except OperationalError as e:
-        pytest.skip(f"Failed to create test database: {e}")
-        raise
+        # Fail, not skip: a skip here exits 0 with every DB test unrun.
+        pytest.fail(f"Failed to create test database: {e}", pytrace=False)
 
     # Reset the connection module's cached globals
     db_connection._engine = None
@@ -652,7 +659,7 @@ def tracking_sessions():
 
 
 @contextmanager
-def mcp_auth_context(session_token: str, scopes: list[str] | None = None):
+def mcp_auth_context(session_token: str, scopes: list[str] | None = None, claims: dict | None = None):
     """Set up FastMCP auth context for testing.
 
     This sets the auth_context_var that FastMCP's get_access_token() reads from,
@@ -662,12 +669,13 @@ def mcp_auth_context(session_token: str, scopes: list[str] | None = None):
     gives the credential (``system_scopes``), so an ``admin_session`` is admin.
     A session can't be narrowed in production: pass ``scopes`` only with an API
     key's token.
+    ``claims`` marks the caller, e.g. ``{RUN_CLAIM: ...}`` for a run's tool calls.
 
     Usage:
         with mcp_auth_context(admin_session.token):
             result = await some_mcp_tool(...)
     """
-    from fastmcp.server.auth.auth import AccessToken  # type: ignore[reportPrivateImportUsage]
+    from fastmcp.server.auth.auth import AccessToken
     from mcp.server.auth.middleware.auth_context import auth_context_var
     from mcp.server.auth.middleware.bearer_auth import AuthenticatedUser
     from memory.api.auth import lookup_principal, system_scopes
@@ -685,6 +693,7 @@ def mcp_auth_context(session_token: str, scopes: list[str] | None = None):
         token=session_token,
         client_id="test-client",
         scopes=scopes,
+        claims=claims or {},
     )
     auth_user = AuthenticatedUser(access_token)
     token = auth_context_var.set(auth_user)
@@ -1046,7 +1055,7 @@ def mock_voyage_client():
     def embeder(chunks, *args, **kwargs):
         return Mock(embeddings=[[0.1] * 1024] * len(chunks))
 
-    real_client = voyageai.Client  # type: ignore[reportPrivateImportUsage]
+    real_client = voyageai.Client  # pyright: ignore[reportPrivateImportUsage]
     with patch.object(voyageai, "Client") as mock_client:
         client = mock_client()
         client.real_client = real_client
@@ -1110,48 +1119,29 @@ def mock_discord_client():
         yield
 
 
+# A globally routable address (example.com's) the fake resolver gives every test hostname.
+FAKE_PUBLIC_IP = ipaddress.ip_address("93.184.216.34")
+
+
+def fake_resolve_hostname(hostname: str) -> list[ipaddress.IPv4Address | ipaddress.IPv6Address]:
+    if hostname == "localhost":
+        return [ipaddress.ip_address("127.0.0.1"), ipaddress.ip_address("::1")]
+    return [FAKE_PUBLIC_IP]
+
+
 @pytest.fixture(autouse=True)
-def _stub_ssrf_validation():
-    """Stub validate_public_url so tests don't hit real DNS resolution.
-
-    Production blocks non-public IPs; in tests every URL we use is fictitious
-    so the check would always reject — turn it into a no-op. Tests that
-    specifically want to verify SSRF rejection patch the function themselves
-    at their own call site (which takes precedence over this autouse stub).
-    """
-    import importlib
-    from memory.common import ssrf
-
-    def noop(url):
-        return None
-
-    # Patch every module that imports it by-name so the binding inside that
-    # module sees the no-op (`from memory.common.ssrf import validate_public_url`
-    # is the common pattern).
-    #
-    # NOTE: only modules WITHOUT dedicated SSRF-rejection tests belong here.
-    # Modules whose rejection behaviour is asserted elsewhere (calendar/email
-    # account validators, oauth, lesswrong) must keep the real validator;
-    # their happy-path tests stub it file-locally instead.
-    targets = [
-        (ssrf, "validate_public_url"),
-    ]
-    for module_name in (
-        "memory.api.article_feeds",
-        "memory.workers.tasks.blogs",
+def fake_dns(request):
+    """Resolve hostnames without the network. The SSRF validators still run
+    for real, refusing IP literals and localhost, so a call site's rejection
+    test fails if the site drops its check."""
+    if request.node.get_closest_marker("real_dns"):
+        yield
+        return
+    with (
+        patch.object(ssrf, "resolve_hostname", fake_resolve_hostname),
+        # mail_connect dials the addresses it resolves, so it binds the resolver by name.
+        patch.object(mail_connect, "resolve_hostname", fake_resolve_hostname),
     ):
-        try:
-            mod = importlib.import_module(module_name)
-        except ImportError:
-            continue
-        if hasattr(mod, "validate_public_url"):
-            targets.append((mod, "validate_public_url"))
-
-    from contextlib import ExitStack
-
-    with ExitStack() as stack:
-        for mod, attr in targets:
-            stack.enter_context(patch.object(mod, attr, noop))
         yield
 
 
@@ -1219,6 +1209,24 @@ def item_events(db) -> list[tuple[int | None, str | None, list[str] | None]]:
     """(item_id, action, changes) of every item event, oldest first."""
     db.expire_all()
     return [(e.item_id, e.action, e.changes) for e in db.query(Event).filter(Event.kind == "item").order_by(Event.id)]
+
+
+@pytest.hookimpl(wrapper=True)
+def pytest_runtest_call(item):
+    """A test marked stores_items(*types) must store items of those types, each
+    with the item event subscriptions match on. A hand-rolled store path that
+    forgets it leaves subscriptions on that type silent."""
+    result = yield
+    marker = item.get_closest_marker("stores_items")
+    if marker is None:
+        return result
+    db = item.funcargs["db_session"]
+    db.expire_all()
+    stored = dict(db.execute(select(SourceItem.id, SourceItem.type).where(SourceItem.type.in_(marker.args))).tuples().all())
+    with_events = set(db.scalars(select(Event.item_id).where(Event.kind == "item", Event.item_id.in_(stored))))
+    assert set(stored.values()) == set(marker.args), "the test stored no item of some marked type"
+    assert {i: t for i, t in stored.items() if i not in with_events} == {}
+    return result
 
 
 def raw_events(db) -> list[Event]:

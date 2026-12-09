@@ -201,20 +201,20 @@ def add_discord_message(
 
         if existing:
             existing_msg = existing
-            existing_msg.content = content  # type: ignore
+            existing_msg.content = content
             if edited_at_dt:
                 existing_msg.edited_at = edited_at_dt
             if images is not None:
                 # An image whose download failed this time keeps its earlier copy.
                 held = set(existing_msg.images or []) | set(saved_image_paths)
                 names = (discord_attachments.stored_image_name(url, message_id) for url in images)
-                existing_msg.images = [name for name in names if name in held] or None  # type: ignore
+                existing_msg.images = [name for name in names if name in held] or None
             if embeds is not None:
-                existing_msg.embeds = embeds or None  # type: ignore
+                existing_msg.embeds = embeds or None
             if attachments is not None:
-                existing_msg.attachments = attachments or None  # type: ignore
+                existing_msg.attachments = attachments or None
             if reactions is not None:
-                existing_msg.reactions = reactions  # type: ignore
+                existing_msg.reactions = reactions
 
             return safe_process_discord_message(
                 existing_msg,
@@ -292,14 +292,14 @@ def edit_discord_message(
             return {"status": "error", "error": "Message not found", "message_id": message_id}
         if is_stale_edit(message, edited_at_dt):
             return create_task_result(message, "already_exists", message_id=message_id)
-        message.content = content  # type: ignore
+        message.content = content
         if edited_at_dt:
             message.edited_at = edited_at_dt
         return safe_process_discord_message(message, session, message_id=message_id, operation="editing")
 
 
-# A reaction can be processed before its message is stored; retry a few times
-# before dropping it.
+# A reaction can be processed before its message is stored, or while the
+# database is unavailable; retry a few times before dropping it.
 RETRIES = 3
 RETRY_SECONDS = 30
 
@@ -334,13 +334,14 @@ def update_reactions(
                 return {"status": "updated", "message_id": message_id}
             if exists:
                 return {"status": "ignored", "message_id": message_id}
+        status = "not_found"
     except sqlalchemy_exc.OperationalError:
-        logger.info("Reaction update for Discord message %s hit a lock conflict; retrying", message_id)
-        update_reactions.apply_async(kwargs=retry_kwargs, countdown=1)
-        return {"status": "retrying", "message_id": message_id}
+        # A lock conflict, or Postgres restarting or out of connections.
+        logger.info("Reaction update for Discord message %s hit a database error", message_id)
+        status = "failed"
 
     if attempt >= RETRIES:
-        return {"status": "not_found", "message_id": message_id}
+        return {"status": status, "message_id": message_id}
     update_reactions.apply_async(
         kwargs=retry_kwargs, countdown=RETRY_SECONDS * (attempt + 1)
     )

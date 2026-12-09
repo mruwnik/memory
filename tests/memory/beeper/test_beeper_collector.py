@@ -9,6 +9,7 @@ from typing import Any
 import pytest
 import pytest_asyncio
 import redis
+from kombu.exceptions import OperationalError
 from websockets.asyncio.server import ServerConnection, serve
 from websockets.datastructures import Headers
 from websockets.http11 import Response
@@ -172,9 +173,9 @@ async def test_app_state_of_another_beeper_user_stops_collecting(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("minutes_ago, syncs", [(None, 1), (1, 0), (10, 1)])
-async def test_a_reconnect_reconciles_unless_a_reconcile_just_ran(
-    db_session, regular_user, socket_server, no_celery_dispatch, quick_retries, minutes_ago, syncs
+@pytest.mark.parametrize("minutes_ago, delays", [(None, [0, 5]), (1, [4]), (10, [0, 5])])
+async def test_a_reconnect_reconciles_now_or_once_the_last_reconcile_is_old_enough(
+    db_session, regular_user, socket_server, no_celery_dispatch, quick_retries, minutes_ago, delays
 ):
     last = None if minutes_ago is None else datetime.now(timezone.utc) - timedelta(minutes=minutes_ago)
     account = add_account(db_session, regular_user, socket_server.url, last_reconcile_at=last)
@@ -184,7 +185,57 @@ async def test_a_reconnect_reconciles_unless_a_reconcile_just_ran(
     await until(lambda: len(socket_server.subscriptions) >= 3)
     task.cancel()
 
-    assert len(calls(no_celery_dispatch, SYNC_BEEPER_ACCOUNT)) == syncs
+    syncs = calls(no_celery_dispatch, SYNC_BEEPER_ACCOUNT)
+    assert [round(c.get("countdown", 0) / 60) for c in syncs] == delays
+    assert {tuple(c["args"]) for c in syncs} == {(account.id,)}
+
+
+@pytest.mark.asyncio
+async def test_a_failed_publish_keeps_the_socket_and_reconciles_the_lost_event(
+    db_session, regular_user, socket_server, no_celery_dispatch, quick_retries
+):
+    recent = datetime.now(timezone.utc) - timedelta(minutes=1)
+    account = add_account(db_session, regular_user, socket_server.url, last_reconcile_at=recent)
+    socket_server.events = [domain_event("message.upserted", 1), domain_event("message.upserted", 2)]
+    published = []
+
+    def send_task(name, **kwargs):
+        if kwargs.get("kwargs", {}).get("event", {}).get("seq") == 1:
+            raise OperationalError("broker restarting")
+        published.append((name, kwargs.get("countdown")))
+
+    no_celery_dispatch.side_effect = send_task
+    task = asyncio.create_task(AccountCollector(AccountInfo(account.id, socket_server.url, TOKEN)).run())
+
+    await until(lambda: (HANDLE_BEEPER_EVENT, None) in published)
+    task.cancel()
+
+    assert len(socket_server.authorizations) == 1
+    assert (SYNC_BEEPER_ACCOUNT, None) in published
+
+
+@pytest.mark.asyncio
+async def test_a_refused_reconnect_sync_is_retried(
+    db_session, regular_user, socket_server, no_celery_dispatch, quick_retries
+):
+    """Redis often restarts with ingest-hub, so the reconnect's own sync is the likeliest to be refused."""
+    account = add_account(db_session, regular_user, socket_server.url, last_reconcile_at=None)
+    socket_server.events = [domain_event("message.upserted", 1)]
+    refused, published = [], []
+
+    def send_task(name, **kwargs):
+        if name == SYNC_BEEPER_ACCOUNT and not refused:
+            refused.append(name)
+            raise OperationalError("broker restarting")
+        published.append(name)
+
+    no_celery_dispatch.side_effect = send_task
+    task = asyncio.create_task(AccountCollector(AccountInfo(account.id, socket_server.url, TOKEN)).run())
+
+    await until(lambda: SYNC_BEEPER_ACCOUNT in published)
+    task.cancel()
+
+    assert refused == [SYNC_BEEPER_ACCOUNT]
 
 
 @pytest.mark.asyncio

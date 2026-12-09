@@ -1,5 +1,5 @@
 """Generic content ingestion: the /ingest/upload endpoint (token-bound) plus
-the shared helper that lands bytes and dispatches the right bucket task.
+the shared helper that lands a staged upload and dispatches the right bucket task.
 
 The helper ``land_and_dispatch`` is reused by the MCP add_content tool so both
 paths share the same content-based routing from ``ingest_routing``.
@@ -13,11 +13,12 @@ import time
 import redis
 
 from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi.concurrency import run_in_threadpool
 from pydantic import BaseModel
 from sqlalchemy.orm import Session as DBSession
 
 from memory.api import ingest_tokens
-from memory.api.request_body import read_request_body_with_cap
+from memory.api.request_body import Staged, stage_request_body
 from memory.common import ingest_routing
 from memory.common.db.connection import get_session
 from memory.common.db.models import JobType
@@ -39,26 +40,23 @@ class IngestResponse(BaseModel):
 def land_and_dispatch(
     db: DBSession,
     *,
-    content: bytes,
+    staged: Staged,
     intent: ingest_tokens.IngestTokenPayload,
 ) -> IngestResponse:
-    """Route ``content`` to a bucket, write it to that bucket's storage dir, and
-    dispatch its Celery task.
+    """Route a finished upload to a bucket, move it to that bucket's storage dir,
+    and dispatch its Celery task.
 
-    Routing inspects the bytes (``ingest_routing.detect_bucket``) rather than
-    trusting the declared type. Raises ValueError if content exceeds the chosen
-    bucket's cap; cleans up the written file if task dispatch fails.
+    Routing inspects the file (``ingest_routing.detect_bucket``) rather than
+    trusting the declared type. Raises ValueError if it exceeds the chosen
+    bucket's cap; removes the stored file if task dispatch fails.
     """
-    spec = ingest_routing.detect_bucket(intent.type, content)
+    spec = ingest_routing.detect_bucket(intent.type, staged.path)
 
-    if len(content) > spec.max_bytes:
+    if staged.size > spec.max_bytes:
         raise ValueError(f"Content too large (max {spec.max_bytes} bytes)")
 
-    spec.storage_dir.mkdir(parents=True, exist_ok=True)
-    digest = hashlib.sha256(content).hexdigest()[:12]
-    safe_name = f"{digest}_{intent.user_id}_{pathlib.Path(intent.filename).name}"
-    file_path = spec.storage_dir / safe_name
-    file_path.write_bytes(content)
+    safe_name = f"{staged.digest}_{intent.user_id}_{pathlib.Path(intent.filename).name}"
+    file_path = staged.keep(spec.storage_dir, safe_name)
 
     task_kwargs = build_task_kwargs(spec, file_path, intent)
     try:
@@ -140,9 +138,9 @@ async def ingest_upload(
     needs a new link from add_content.
 
     The add_content tool documents the call as a PUT; POST is accepted too so
-    either verb reaches the same handler. The raw request body is read under a
-    generous cap (the bucket and its specific cap are resolved from the bytes
-    in ``land_and_dispatch``), then dispatched as a Celery task.
+    either verb reaches the same handler. The raw request body is written to disk
+    under a generous cap as it arrives (the bucket and its specific cap are
+    resolved from the file in ``land_and_dispatch``), then dispatched as a Celery task.
     """
     try:
         intent = ingest_tokens.verify_token(token)
@@ -158,8 +156,9 @@ async def ingest_upload(
     if not claimed:
         raise HTTPException(status_code=409, detail="Upload link already used")
 
-    content = await read_request_body_with_cap(request, ingest_routing.max_ingest_bytes())
-    try:
-        return land_and_dispatch(db, content=content, intent=intent)
-    except ValueError as e:
-        raise HTTPException(status_code=413, detail=str(e))
+    with Staged(ingest_routing.max_ingest_bytes()) as staged:
+        await stage_request_body(request, staged)
+        try:
+            return await run_in_threadpool(land_and_dispatch, db, staged=staged, intent=intent)
+        except ValueError as e:
+            raise HTTPException(status_code=413, detail=str(e))

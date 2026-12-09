@@ -15,6 +15,8 @@ from memory.common.ssrf import (
     validate_public_url,
 )
 
+pytestmark = pytest.mark.real_dns
+
 
 @pytest.mark.parametrize(
     "ip",

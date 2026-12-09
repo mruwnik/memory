@@ -42,10 +42,12 @@ from memory.agents.subscriptions import (
     backlog_limit,
     drop_state,
     dry_run,
+    item_claims,
     lift_throttle,
     redispatch,
     resume_from_trip,
     send_due,
+    within_reach,
 )
 from memory.api.auth import token_api_key
 from memory.api.MCP.access import get_mcp_current_user
@@ -61,7 +63,7 @@ from memory.api.MCP.servers.notification_targets import resolve_and_validate_tar
 from memory.api.MCP.visibility import READ_ONLY, require_scopes, visible_when
 from memory.common import settings
 from memory.common.dates import parse_wall_clock_utc
-from memory.common.db.connection import DBSession, make_session
+from memory.common.db.connection import DBSession, busy_after_lock_timeout, make_session
 from memory.common.db.models import (
     AgentDefinition,
     AgentRun,
@@ -147,6 +149,10 @@ def find(db: DBSession, user_id: int, subscription_id: int | None, name: str | N
     return None if found is None else owned(db, found, user_id)
 
 
+class NameTaken(ValueError):
+    """Another of the user's subscriptions has the name."""
+
+
 def checked_name(db: DBSession, user_id: int, name: str, subscription_id: int) -> str:
     """`name` stripped, refused if empty, another subscription's default or already
     another of the user's subscriptions'."""
@@ -161,7 +167,7 @@ def checked_name(db: DBSession, user_id: int, name: str, subscription_id: int) -
         Subscription.user_id == user_id, Subscription.name == name, Subscription.id != subscription_id
     )
     if db.scalar(select(taken.exists())):
-        raise ValueError(f"you already have a subscription named '{name}'")
+        raise NameTaken(f"you already have a subscription named '{name}'")
     return name
 
 
@@ -290,6 +296,8 @@ def checked_raw(db: DBSession, user_id: int, config: dict[str, Any]) -> dict[str
 
 def checked_config(kind: str, config: dict[str, Any], handler: dict[str, Any], cron_changed: bool) -> dict[str, Any]:
     if kind == CRON:
+        if extra := sorted(set(config) - {"cron", "input"}):
+            raise ValueError(f'invalid cron source: a cron\'s source is {{"cron", "input"}}, not {", ".join(extra)}')
         cron = check_cron(config["cron"]) if cron_changed else config["cron"]
         try:
             parsed = CronConfig(cron=cron, input=checked_input(handler, config.get("input")))
@@ -309,11 +317,15 @@ def checked_config(kind: str, config: dict[str, Any], handler: dict[str, Any], c
 
 def merged_source(stored: dict[str, Any], given: dict[str, Any], handler: dict[str, Any]) -> dict[str, Any]:
     """`given` over the stored source, a filter key by key, since a dropped key would
-    widen what matches. Only an agent runs with an input."""
+    widen what matches, and a batch delivery's window and size likewise unless the
+    mode changes. Only an agent runs with an input."""
     merged = stored | given
-    for part in ("filter", "raw"):
+    for part in ("filter", "raw", "delivery"):
         if isinstance(stored.get(part), dict) and isinstance(given.get(part), dict):
             merged[part] = stored[part] | given[part]
+    stored_mode = (stored.get("delivery") or {}).get("mode")
+    if isinstance(given.get("delivery"), dict) and given["delivery"].get("mode", stored_mode) != stored_mode:
+        merged["delivery"] = given["delivery"]
     if "agent" not in handler and "input" not in given:
         merged.pop("input", None)
     return merged
@@ -404,8 +416,9 @@ async def upsert(
     worker can subscribe itself on every start. subscription_id names one to update
     or rename; create_only=true refuses instead of updating one already named so. On
     update, omitted arguments keep their values, a `source` given in
-    part is merged into the stored one (a filter field by field: give a field its
-    empty value, [], false or null, to clear it), and so is a notify handler's. A filter subscription's
+    part is merged into the stored one (a filter field by field: [] clears a list,
+    false a flag, null only regex and exclude_own; a batch delivery's window_sec and
+    max_items likewise, unless its mode changes), and so is a notify handler's. A filter subscription's
     handler stays an agent or a queue; a cron's may move between agent and notify.
 
     handler, exactly one of:
@@ -423,22 +436,33 @@ async def upsert(
       the subject. Needs 'schedule:write'.
 
     source, exactly one of:
-    - {"filter": {...}, "delivery", "template", "on_edit", "on_changes"}: items
-      stored from now on that match (agent and queue handlers). filter fields:
+    - {"filter": {...}, "delivery", "template", "on_edit", "on_changes", "on_remove"}:
+      items stored from now on that match (agent and queue handlers). filter fields:
       source_types, tags_any, channel_ids, exclude_channel_ids, text_contains, regex,
       authors_any, exclude_authors, known_people_only, changed_by_any,
-      exclude_changed_by, exclude_own, repos, mentions_me, threads_im_in, dms_to_me;
-      set fields must all hold, and within a list any value matches. delivery:
-      {"mode": "per_item"} (default) or {"mode": "batch", "window_sec", "max_items"}.
+      exclude_changed_by, exclude_own, repos, mentions_me, threads_im_in, dms_to_me,
+      linked_to_me (also match items you may read only because someone else's item
+      names you, e.g. as a meeting attendee or mail correspondent; off by default);
+      set fields must all hold, and within a list any value matches; at least one of
+      source_types, tags_any, channel_ids, text_contains, regex, repos, mentions_me,
+      authors_any, changed_by_any, threads_im_in or dms_to_me must be set (the
+      exclude_* fields and known_people_only only narrow). book_section and
+      email_attachment items match only a filter whose source_types names them. Lists take up to 50
+      values, regex up to 500 characters. delivery: {"mode": "per_item"} (default)
+      or {"mode": "batch", "window_sec" (60-86400, default 3600), "max_items" (1-200,
+      default 50)}.
       template: the delivery's text, with {items}, {items_json} and, per item,
       {item.<field>} (an unknown field is refused, listing the valid ones); text people
       wrote arrives inside <untrusted_item_<id>> blocks, the id named on the input's
       first line. on_edit: an item already
-      delivered is delivered again when it changes; on_changes limits that to edits
-      reporting one of: edited, commits, comments, review, checks, checks_complete,
+      delivered is delivered again when it changes; on_changes (needs on_edit) limits
+      that to deliveries reporting one of: new, edited, commits, comments, review, checks, checks_complete,
       state, labels, assignees, draft, title, due, priority. An item stored before
       the subscription matches once its sync reports news about it (commits,
-      comments, review, checks_complete or state). Our own bots' posts, your own
+      comments, review, checks_complete or state), but only if it was first stored
+      in the last 30 days or the subscription still has a delivery of it on record
+      (deliveries are forgotten after 30 days); subscription_test reports `too_old`
+      otherwise. Our own bots' posts, your own
       Slack and Discord messages other than direct messages to your own bots and
       apps (except for queue handlers; set filter.exclude_own) and items the
       subscription's runs reported posting never match. on_remove: an item the subscription was delivered is delivered again
@@ -459,7 +483,8 @@ async def upsert(
       AGENT_MAX_RUNS_PER_HOUR, which 0 restores, at most
       AGENT_MAX_DELIVERIES_PER_HOUR) and backlog_max (default 1000
       waiting, which 0 restores): deliveries over either are shed at once, recorded
-      as failed runs. Unclaimed ones expire after 7 days. The queue can't change.
+      as failed runs. Unclaimed ones expire after 7 days, as a filter source's
+      pending deliveries do. The queue can't change.
     - {"cron": "<5 fields>", "input"}: a tick each time it is due, in your
       timezone (meta_get_user), at most every MIN_CRON_INTERVAL_MINUTES (agent and
       notify handlers). An agent's input is required; its run's trigger_ref has the
@@ -478,7 +503,7 @@ async def upsert(
     no limit), coalesce ("latest": a new event for an item, or its order_by
     key, replaces its waiting delivery), and for queue handlers order_by ("item",
     the default, "thread" or "none": a later delivery with the same key waits for
-    the earlier one to end). Over a cap, deliveries wait an hour and are then shed;
+    the earlier one to end; not applied to batch deliveries). Over a cap, deliveries wait an hour and are then shed;
     you're notified once per episode, which ends after two hours with nothing held
     back; `state.throttled` describes the latest episode and clears at the first
     delivery after it ends. Changing max_per_hour or backlog_max ends the episode
@@ -491,12 +516,57 @@ async def upsert(
     if one was used), for good; an API key can change only what it created. One
     whose credentials or handler stop working disables itself and notifies you;
     enable it again with enabled=true, adding resume=true (filter sources) to also
-    get what it missed while disabled, as far back as events are kept. To pause,
-    pass only the subscription and enabled=false; that always works. At most
+    get what it missed while disabled, as far back as events are kept. That choice
+    is made once: enabling without resume starts from now and forgets the trip, and
+    resume on an enabled subscription is refused. A filter subscription's pending
+    deliveries end after 7 days (expired, or skipped:disabled while it is paused),
+    so what waits behind a longer pause is gone.
+    To pause, pass only the subscription and enabled=false; that works even after
+    its handler or access broke, but an API key can pause only what it created
+    unless that key no longer works. At most
     AGENT_MAX_SUBSCRIPTIONS_PER_USER subscriptions can be enabled at once. The response's
     `warnings` lists an agent's tools that write or reach outside memory, which a
     filter subscription exposes to whatever content arrives.
     """
+    def attempt():
+        return save(
+            name=name,
+            handler=handler,
+            source=source,
+            subscription_id=subscription_id,
+            enabled=enabled,
+            resume=resume,
+            max_per_hour=max_per_hour,
+            backlog_max=backlog_max,
+            coalesce=coalesce,
+            order_by=order_by,
+            create_only=create_only,
+        )
+
+    try:
+        return await attempt()
+    except NameTaken:
+        # Workers subscribe themselves on start, often together: the name was free when
+        # this call looked, so it updates the one another call just made, as a later call would.
+        if create_only or subscription_id is not None:
+            raise
+        return await attempt()
+
+
+async def save(
+    *,
+    name: str | None,
+    handler: dict | None,
+    source: dict | None,
+    subscription_id: int | None,
+    enabled: bool | None,
+    resume: bool,
+    max_per_hour: int | None,
+    backlog_max: int | None,
+    coalesce: Literal["none", "latest"] | None,
+    order_by: Literal["item", "thread", "none"] | None,
+    create_only: bool,
+) -> dict:
     user_id, _ = caller()
     token, scopes = caller_token()
     shaping = dict(max_per_hour=max_per_hour, backlog_max=backlog_max, coalesce=coalesce, order_by=order_by)
@@ -510,6 +580,8 @@ async def upsert(
         renaming = existing is not None and subscription_id is not None and name is not None
         if resume and enabled is not True:
             raise ValueError("resume only applies when enabling a tripped subscription: pass enabled=true")
+        if resume and existing is not None and existing.enabled:
+            raise ValueError("resume only applies when enabling a tripped subscription; this one is already enabled")
         changes = (handler, source, *shaping.values())
         # Pausing never re-checks the handler or access: it must work after they're lost.
         if existing is not None and enabled is False and not renaming and all(c is None for c in changes):
@@ -602,7 +674,7 @@ async def upsert(
         except IntegrityError as e:
             if "subscriptions_user_name_key" not in str(e.orig):
                 raise
-            raise ValueError(f"you already have a subscription named '{subscription.name}'") from e
+            raise NameTaken(f"you already have a subscription named '{subscription.name}'") from e
         warnings = await exposure_warnings(spec) if spec is not None and kind == INGEST else []
         saved = shown(subscription) | {"warnings": warnings}
         subscription_id = subscription.id
@@ -729,6 +801,7 @@ async def fetch(
     the ended ones), or a cron source's ticks with `missed` and their `result` (sent, done
     with the run_id, failed with the error, or skipped:<reason>; none until
     delivered). `runs`: the runs it started or its workers claimed, with their status.
+    Each list holds up to `limit` entries, at most 100.
     """
     user_id, _ = caller()
     limit = max(1, min(limit, MAX_HISTORY))
@@ -782,16 +855,19 @@ async def test(
     the item is now. subscription_id names one of yours; a `source` given with it
     is merged into the stored one as subscription_upsert would, and not saved.
     Without subscription_id, a filter `source` and an agent or queue `handler` are
-    tried as a new subscription made with your credential. `failed` names the first
+    tried as a new subscription made with your credential; the handler and its scopes
+    are not checked, so subscription_upsert may still refuse it. `failed` names the first
     check it fails, else null: a filter field (source_types, tags_any, channel_ids,
     exclude_channel_ids, exclude_authors, authors_any, repos, mentions_me,
     dms_to_me, text_contains, regex), regex_timeout (the regex took too long on it,
     which counts as no match), or own_authors (our bots' and syncs' posts),
     readable (the subscription's credential can't read it), exclude_own (your
     own message, other than a direct message to your own bot or app), threads_im_in, known_people_only, posted (one of its runs reported posting it),
-    credentials (its key no longer works) or config (it no longer validates). Whether
-    an event would count (active_since, on_edit, on_changes, changed_by_any) is not
-    checked."""
+    credentials (its key no longer works) or config (it no longer validates).
+    `too_old` is true when the item was first stored more than 30 days ago and the
+    subscription has no delivery of it on record (deliveries are forgotten after 30
+    days): no event about it can match then, news included. Whether an event would count otherwise (active_since,
+    on_edit, on_changes, changed_by_any) is not checked."""
     user_id, _ = caller()
     token, scopes = caller_token()
     if not reads_filters(set(scopes)):
@@ -854,7 +930,14 @@ def try_item(
         if item is None or not accessible_ids(db, db.get_one(User, user_id), key, [item_id]):
             raise ValueError(f"unknown item {item_id}")
         failed = dry_run(db, subscription, item)
-        return {"subscription_id": subscription_id, "item_id": item_id, "matches": failed is None, "failed": failed}
+        delivered = subscription.id in item_claims(db, item_id)
+        return {
+            "subscription_id": subscription_id,
+            "item_id": item_id,
+            "matches": failed is None,
+            "failed": failed,
+            "too_old": not delivered and not within_reach(item.inserted_at),
+        }
 
 
 @subscription_mcp.tool()
@@ -866,7 +949,12 @@ async def delete(subscription_id: int | None = None, timer_id: int | None = None
         raise ValueError("give exactly one of subscription_id or timer_id")
     user_id, _ = caller()
     token, _ = caller_token()
-    with make_session() as db:
+    return await asyncio.to_thread(delete_or_cancel, subscription_id, timer_id, user_id, token)
+
+
+def delete_or_cancel(subscription_id: int | None, timer_id: int | None, user_id: int, token: str) -> dict:
+    what = f"subscription {subscription_id}" if subscription_id is not None else f"timer {timer_id}"
+    with make_session() as db, busy_after_lock_timeout(db, what):
         key = token_api_key(token, db)
         if subscription_id is not None:
             subscription = owned(db, subscription_id, user_id)

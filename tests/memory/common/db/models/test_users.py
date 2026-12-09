@@ -367,11 +367,20 @@ def test_api_key_serialize(db_session):
         user_id=user.id,
         name="Serialized Key",
         key_type=APIKeyType.MCP,
+        expires_at=datetime(2026, 12, 15, 9, tzinfo=timezone.utc),
     )
+    api_key.last_used_at = datetime(2026, 12, 1, 2, tzinfo=timezone.utc)
     db_session.add(api_key)
     db_session.commit()
+    db_session.refresh(api_key)
 
     serialized = api_key.serialize()
+    # The columns are naive UTC; a browser reads an ISO string without an offset as local time.
+    assert (serialized["expires_at"], serialized["last_used_at"]) == (
+        "2026-12-15T09:00:00+00:00",
+        "2026-12-01T02:00:00+00:00",
+    )
+    assert serialized["created_at"].endswith("+00:00")
     assert serialized["id"] == api_key.id
     assert serialized["name"] == "Serialized Key"
     assert serialized["key_type"] == APIKeyType.MCP

@@ -137,29 +137,6 @@ describe('useSlack channels', () => {
   })
 })
 
-describe('useSlack users', () => {
-  it('listUsers without search omits the search param but still includes the "?"', async () => {
-    const fetchMock = mockJson([{ id: 'u1', username: 'bob' }])
-    const r = await setup().listUsers('w1')
-    expect(r).toEqual([{ id: 'u1', username: 'bob' }])
-    const { url } = callTo(fetchMock, '/slack/workspaces/w1/users')
-    expect(url).toContain('/slack/workspaces/w1/users?')
-    expect(url).not.toContain('search=')
-  })
-
-  it('listUsers with search URL-encodes the query', async () => {
-    const fetchMock = mockJson([])
-    await setup().listUsers('w1', 'john doe')
-    const { url } = callTo(fetchMock, '/slack/workspaces/w1/users')
-    expect(url).toContain('search=john+doe')
-  })
-
-  it('listUsers throws on non-ok', async () => {
-    mockJson({}, 500)
-    await expect(setup().listUsers('w1')).rejects.toThrow('Failed to fetch users')
-  })
-})
-
 describe('useSlack auth precondition', () => {
   it('rejects when no access token cookie is present', async () => {
     clearCookies()

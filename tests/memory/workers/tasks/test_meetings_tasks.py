@@ -8,6 +8,7 @@ from unittest.mock import call, patch
 import anthropic
 import httpx2
 import pytest
+from kombu.exceptions import OperationalError
 from sqlalchemy import update
 
 from memory.agents import subscriptions
@@ -32,7 +33,7 @@ from memory.common.db.models.events import Event
 from memory.common.db.models.source_items import Meeting
 from memory.common.celery_app import REPROCESS_MEETING
 from memory.common.db.models.source_item import Chunk, SourceItem
-from memory.workers.tasks import meetings
+from memory.workers.tasks import maintenance, meetings
 from memory.common.content_processing import create_content_hash
 from memory.common.people import find_or_create_person, make_identifier
 from memory.common.transcripts import meeting_external_id
@@ -215,11 +216,11 @@ def test_find_person_by_name_with_whitespace(mock_make_session, qdrant):
 @pytest.mark.parametrize(
     "date_str, expected",
     [
-        ("2026-10-22", datetime(2026, 10, 22)),
-        ("2026-10-21", datetime(2026, 10, 21)),
-        ("2026-10-29T10:30:00", datetime(2026, 10, 29, 10, 30)),
-        ("October 30, 2026", datetime(2026, 10, 30)),
-        ("2028-10-21", datetime(2028, 10, 21)),
+        ("2026-10-22", datetime(2026, 10, 22, tzinfo=timezone.utc)),
+        ("2026-10-21", datetime(2026, 10, 21, tzinfo=timezone.utc)),
+        ("2026-10-29T10:30:00", datetime(2026, 10, 29, 10, 30, tzinfo=timezone.utc)),
+        ("October 30, 2026", datetime(2026, 10, 30, tzinfo=timezone.utc)),
+        ("2028-10-21", datetime(2028, 10, 21, tzinfo=timezone.utc)),
         ("2025-01-01", None),
         ("2026-10-20", None),
         ("2028-10-23", None),
@@ -803,6 +804,34 @@ def test_link_attendees_records_the_meetings_creator_on_new_people(db_session, r
     assert [(p.creator_id, p.creator_trusted) for p in meeting.attendees] == [(regular_user.id, False)]
 
 
+@pytest.mark.parametrize(
+    "pairs, expected",
+    [
+        # Someone known by name only (from Slack, say) before their first emailed meeting
+        ([("john@corp.example", "John Smith")], ["john_smith_john_corp_example"]),
+        # Two people sharing a name in one meeting
+        (
+            [("li@a.example", "Li Wei"), ("li@b.example", "Li Wei")],
+            ["li_wei", "li_wei_li_b_example"],
+        ),
+        # A name that slugs to nothing
+        ([("x@corp.example", "🙂")], ["x_corp_example"]),
+    ],
+)
+def test_paired_attendees_whose_name_is_taken_get_their_own_person(
+    db_session, regular_user, pairs, expected
+):
+    db_session.add(Person(identifier="john_smith", display_name="John Smith", aliases=["John Smith"]))
+    meeting = meeting_for(db_session, regular_user.id)
+
+    meetings.link_attendees(db_session, meeting, attendee_pairs=pairs)
+    db_session.flush()
+
+    assert sorted((p.identifier, p.contact_info["email"]) for p in meeting.attendees) == sorted(
+        zip(expected, [email for email, _ in pairs])
+    )
+
+
 def test_extraction_runs_on_the_creators_key(db_session, regular_user, llm_key, scripted_llm):
     scripted_llm.script = [submitted(EXTRACTED)]
     meeting = meeting_for(db_session, regular_user.id)
@@ -830,6 +859,24 @@ def test_undated_meetings_are_dated_by_when_they_were_brought_in(db_session, reg
         "Meeting date: Thursday 2026-10-22T15:00:00+00:00\n"
     )
     assert task.due_date.date() == datetime(2026, 11, 1).date()
+
+
+@pytest.mark.transactional_db
+def test_extraction_holds_no_transaction_during_the_llm_call(db_session, regular_user, llm_key):
+    # Postgres kills a session left idle in a transaction for over a minute,
+    # and extracting a long meeting can take that long.
+    meeting = meeting_for(db_session, regular_user.id)
+    db_session.commit()
+    open_during_call = []
+
+    def extract(*args):
+        open_during_call.append(db_session.in_transaction())
+        return EXTRACTED
+
+    with patch("memory.workers.tasks.meetings.call_extraction_llm", side_effect=extract):
+        result = meetings.extract_and_update_meeting(db_session, meeting)
+
+    assert (open_during_call, result["status"]) == ([False], "success")
 
 
 def test_meetings_without_a_key_are_kept_unextracted(db_session, regular_user, scripted_llm):
@@ -916,6 +963,41 @@ def test_a_retitled_task_keeps_its_action_item_and_the_new_title_gets_its_own_ta
     assert ([t.task_title for t in created], set(titles), titles["Send report"]) == (["X"], {"Send report", "X"}, task.id)
 
 
+@pytest.mark.parametrize(
+    "tags, first, rerun, embed_status",
+    [
+        (["meeting", "action-item"], {}, {"description": "Send report", "priority": "low"}, "STORED"),
+        (
+            ["meeting", "action-item"],
+            {"due_date": "2026-12-24"},
+            {"description": "Send report", "priority": "low", "due_date": "2026-12-24"},
+            "STORED",
+        ),
+        (["meeting", "action-item"], {}, {"description": "send  report.", "priority": "low"}, "RAW"),
+        (["meeting", "action-item"], {}, {"description": "Send report", "priority": "urgent"}, "RAW"),
+        (["meeting", "action-item"], {}, {"description": "Send report", "priority": "low", "due_date": "2026-12-24"}, "RAW"),
+        # Tags someone set while the task was pending are overwritten.
+        (["meeting", "action-item", "mine"], {}, {"description": "Send report", "priority": "low"}, "RAW"),
+    ],
+)
+def test_a_rerun_that_changes_a_kept_task_reembeds_it(
+    regular_user, mock_make_session, qdrant, tags, first, rerun, embed_status
+):
+    # Its chunk text and Qdrant payload carry the title, due date, priority and tags.
+    meeting = meeting_for(mock_make_session, regular_user.id)
+    meetings.sync_action_item_tasks(
+        mock_make_session, meeting, [{"description": "Send report", "priority": "low"} | first]
+    )
+    task = mock_make_session.query(Task).one()
+    task.embed_status = "STORED"
+    task.tags = tags
+    mock_make_session.commit()
+
+    meetings.sync_action_item_tasks(mock_make_session, meeting, [rerun])
+
+    assert task.embed_status == embed_status
+
+
 def test_action_items_that_differ_only_in_case_and_spacing_make_one_task(regular_user, mock_make_session, qdrant):
     meeting = meeting_for(mock_make_session, regular_user.id)
 
@@ -957,6 +1039,7 @@ def test_keyless_meeting_is_embedded_with_extraction_skipped(
 # ============================================================================
 
 
+@pytest.mark.stores_items("meeting")
 def test_process_meeting_success(
     scripted_llm, llm_key, regular_user, sample_extraction_response, sample_transcript, mock_make_session, qdrant
 ):
@@ -987,6 +1070,17 @@ def test_process_meeting_success(
     assert meeting.summary == sample_extraction_response["summary"]
     assert meeting.extraction_status == "complete"
     assert meeting.size == len(meeting.content.encode())
+
+
+@pytest.mark.stores_items("task")
+def test_action_items_get_their_events_when_the_raw_item_sweep_embeds_them(
+    scripted_llm, llm_key, regular_user, sample_extraction_response, sample_transcript, mock_make_session, qdrant
+):
+    scripted_llm.script = [submitted(sample_extraction_response)]
+    meetings.process_meeting(creator_id=regular_user.id, transcript=sample_transcript, external_id="sweep-1")
+
+    for (task_id,) in mock_make_session.query(Task.id):
+        maintenance.reingest_item(task_id, "task")
 
 
 def test_synced_meeting_visible_to_account_owner_not_to_non_member(
@@ -1303,6 +1397,47 @@ def test_cleanup_stuck_meetings_retries_a_lost_meeting_once(
     assert reprocesses_sent(no_celery_dispatch) == [
         call(REPROCESS_MEETING, kwargs={"item_id": meeting.id, "retry": True})
     ] * retried
+
+
+def test_a_rerun_the_broker_refused_is_retried_by_the_next_sweep(db_session, regular_user, no_celery_dispatch):
+    refused, sent = meeting_for(db_session, regular_user.id), meeting_for(db_session, regular_user.id)
+    for meeting in (refused, sent):
+        meeting.extraction_status = "processing"
+    db_session.commit()
+    for meeting in (refused, sent):
+        backdate(db_session, meeting, 2)
+
+    def publish(name, kwargs):
+        if kwargs["item_id"] == refused.id:
+            raise OperationalError("broker restarting")
+
+    no_celery_dispatch.side_effect = publish
+    first = meetings.cleanup_stuck_meetings()
+    no_celery_dispatch.side_effect = None
+    second = meetings.cleanup_stuck_meetings()
+
+    assert (first["retried"], second["retried"], second["failed"]) == ([sent.id], [refused.id], [])
+    db_session.expire_all()
+    assert (refused.extraction_status, sent.extraction_status) == ("retrying", "retrying")
+
+
+def test_a_refused_rerun_keeps_a_meeting_that_finished_meanwhile(db_session, regular_user, no_celery_dispatch):
+    """The publish can retry for a while, long enough for a merely slow worker to finish."""
+    meeting = meeting_for(db_session, regular_user.id)
+    meeting.extraction_status = "processing"
+    db_session.commit()
+    backdate(db_session, meeting, 2)
+
+    def publish(name, kwargs):
+        meeting.extraction_status = "complete"
+        db_session.commit()
+        raise OperationalError("broker restarting")
+
+    no_celery_dispatch.side_effect = publish
+    meetings.cleanup_stuck_meetings()
+
+    db_session.expire_all()
+    assert meeting.extraction_status == "complete"
 
 
 @pytest.mark.parametrize(

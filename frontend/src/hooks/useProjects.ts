@@ -92,51 +92,53 @@ export interface ProjectFilters {
   search?: string
 }
 
-type ProjectResult = { project?: Project; error?: string }
+type ProjectResult = { project?: Project }
 
-// MCP tools report failures as `{error}` in a normal result, so turn them into throws.
-const unwrap = <T extends { error?: string }>(result: T[] | undefined, fallback: string): T => {
+const unwrap = <T,>(result: T[] | undefined, fallback: string): T => {
   const r = result?.[0]
-  if (!r || r.error) throw new Error(r?.error || fallback)
+  if (!r) throw new Error(fallback)
   return r
 }
+
+const PROJECT_PAGE = 500
 
 export const useProjects = () => {
   const { mcpCall } = useMCP()
 
-  const listProjects = useCallback(async (options: ProjectFilters = {}): Promise<Project[]> => {
-    const result = await mcpCall<{ projects: Project[]; count: number; error?: string }[]>('projects_list_all', {
-      state: options.state,
-      parent_id: options.parent_id,
-      include_teams: options.include_teams ?? false,
-      limit: options.limit,
-      offset: options.offset,
-      search: options.search,
-    })
-    if (result?.[0]?.error) {
-      throw new Error(result[0].error)
+  // Pickers and the Projects page need every project (every GitHub milestone is one, so an org passes 100
+  // quickly): without an explicit limit, keep paging until a short page.
+  const fetchAll = useCallback(async <T,>(field: 'projects' | 'tree', args: Record<string, unknown>, limit?: number, offset?: number): Promise<T[]> => {
+    const page = async (pageOffset: number | undefined, pageLimit: number | undefined) => {
+      const result = await mcpCall<Partial<Record<'projects' | 'tree', T[]>>[]>('projects_list_all', {
+        ...args, limit: pageLimit, offset: pageOffset,
+      })
+      return result?.[0]?.[field] || []
     }
-    return result?.[0]?.projects || []
+    if (limit !== undefined) return page(offset, limit)
+    const all: T[] = []
+    for (let start = offset ?? 0; ; start += PROJECT_PAGE) {
+      const items = await page(start, PROJECT_PAGE)
+      all.push(...items)
+      if (items.length < PROJECT_PAGE) return all
+    }
   }, [mcpCall])
 
-  const getProjectTree = useCallback(async (options?: {
+  const listProjects = useCallback((options: ProjectFilters = {}): Promise<Project[]> => fetchAll<Project>('projects', {
+    state: options.state,
+    parent_id: options.parent_id,
+    include_teams: options.include_teams ?? false,
+    search: options.search,
+  }, options.limit, options.offset), [fetchAll])
+
+  const getProjectTree = useCallback((options?: {
     state?: 'open' | 'closed'
-  }): Promise<ProjectTreeNode[]> => {
-    const result = await mcpCall<{ tree: ProjectTreeNode[]; count: number; error?: string }[]>('projects_list_all', {
-      state: options?.state,
-      as_tree: true,
-    })
-    if (result?.[0]?.error) {
-      throw new Error(result[0].error)
-    }
-    return result?.[0]?.tree || []
-  }, [mcpCall])
+  }): Promise<ProjectTreeNode[]> => fetchAll<ProjectTreeNode>('tree', { state: options?.state, as_tree: true }), [fetchAll])
 
   const getProject = useCallback(async (
     id: number,
     options: { includeTeams?: boolean; includeJournal?: boolean } = {}
   ): Promise<{ project: Project | null; journal_entries?: JournalEntry[] }> => {
-    const result = await mcpCall<{ project: Project | null; journal_entries?: JournalEntry[]; error?: string }[]>('projects_fetch', {
+    const result = await mcpCall<{ project: Project | null; journal_entries?: JournalEntry[] }[]>('projects_fetch', {
       project_id: id,
       include_teams: options.includeTeams ?? false,
       include_journal: options.includeJournal ?? false,

@@ -10,7 +10,6 @@ const makePerson = (overrides: Partial<Person> = {}): Person => ({
   display_name: 'Alice Chen',
   aliases: ['ali'],
   contact_info: { email: 'a@x.com', phone: '555' },
-  tags: ['work'],
   created_at: null,
   ...overrides,
 })
@@ -87,7 +86,6 @@ describe('PersonFormModal create submission', () => {
     render(<PersonFormModal {...baseProps} />)
     await user.type(screen.getByLabelText(/Display name/), 'Bob Smith')
     await user.type(screen.getByLabelText(/Aliases/), 'bobby , b.smith , ')
-    await user.type(screen.getByLabelText(/Tags/), 'work, eng')
     await user.type(screen.getByLabelText('Email'), 'bob@x.com')
     await user.type(screen.getByLabelText('GitHub'), '@bsmith')
     await user.type(screen.getByLabelText(/Add a note/), 'met at conf')
@@ -98,7 +96,6 @@ describe('PersonFormModal create submission', () => {
       identifier: 'bob_smith',
       display_name: 'Bob Smith',
       aliases: ['bobby', 'b.smith'],
-      tags: ['work', 'eng'],
       content: 'met at conf',
       contact_info: { email: 'bob@x.com', github: '@bsmith' },
     })
@@ -113,7 +110,6 @@ describe('PersonFormModal create submission', () => {
       identifier: 'bob',
       display_name: 'Bob',
       aliases: [],
-      tags: [],
       content: undefined,
       contact_info: undefined,
     })
@@ -136,7 +132,7 @@ describe('PersonFormModal edit mode', () => {
     expect(idInput).toHaveValue('alice_chen')
     expect(idInput).toBeDisabled()
     expect(screen.getByLabelText(/Aliases/)).toHaveValue('ali')
-    expect(screen.getByLabelText(/Tags/)).toHaveValue('work')
+    expect(screen.queryByLabelText(/Tags/)).not.toBeInTheDocument()
     expect(screen.getByLabelText('Email')).toHaveValue('a@x.com')
   })
 
@@ -157,7 +153,6 @@ describe('PersonFormModal edit mode', () => {
     expect(baseProps.onSubmit).toHaveBeenCalledWith({
       display_name: 'Alice Chen',
       aliases: { al2: true, ali: null },
-      tags: ['work'],
       content: undefined,
       contact_info: {},
     })

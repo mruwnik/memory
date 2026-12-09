@@ -27,7 +27,6 @@ from memory.common.project import client as _client
 from memory.common.project.errors import (
     GithubClientUnavailableError,
     InvalidRepoPathError,
-    MilestoneCreationFailedError,
     ProjectAccessDeniedError,
     ProjectIdGenerationError,
     RepoCreationFailedError,
@@ -188,7 +187,7 @@ def create_standalone_project(
     Raises:
         ProjectIdGenerationError: if the unique-ID retry loop fails.
     """
-    logger.info(f"Creating standalone project: {title}")
+    logger.info("Creating a standalone project")
 
     project = create_project_with_retry(
         session,
@@ -375,18 +374,19 @@ def create_milestone_project(
     doc_url: str | None,
     create_repo: bool = False,
     private: bool = True,
+    create_milestone: bool = False,
 ) -> ProjectCreationResult:
     """Create a project backed by a GitHub milestone.
 
-    The milestone is created if it doesn't exist.
-    Optionally creates the repo on GitHub if create_repo=True.
+    The milestone is created on GitHub only if create_milestone=True, and the
+    repo only if create_repo=True.
 
     Raises:
         InvalidRepoPathError, GithubClientUnavailableError, RepoCreationFailedError,
-        RepoNotFoundOnGithubError, MilestoneCreationFailedError,
-        ProjectIdGenerationError.
+        RepoNotFoundOnGithubError, MilestoneNotFoundOnGithubError,
+        MilestoneCreationFailedError, ProjectIdGenerationError.
     """
-    logger.info(f"Creating milestone-level project: {repo_path} / {milestone_title}")
+    logger.info(f"Creating a milestone-level project in {repo_path}")
 
     client, repo_obj, github_repo_created, tracking_created, owner, repo_name = (
         _ensure_repo_for_create(
@@ -394,12 +394,9 @@ def create_milestone_project(
         )
     )
 
-    # Ensure milestone exists (create if needed)
-    milestone_data, was_created = client.ensure_milestone(
-        owner, repo_name, milestone_title, description=description
+    milestone_data, was_created = _client.milestone_on_github(
+        client, owner, repo_name, milestone_title, create_milestone, description
     )
-    if not milestone_data:
-        raise MilestoneCreationFailedError(milestone_title)
 
     # Auto-parent to repo project if no parent specified
     if parent_id is None:

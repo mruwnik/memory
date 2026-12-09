@@ -13,6 +13,10 @@ from sqlalchemy import func
 from memory.common.access_control import UserLike, has_admin_scope
 from memory.common.db.models.sources import GithubAccount, GithubRepo
 from memory.common.github import GithubClient, GithubCredentials
+from memory.common.project.errors import (
+    MilestoneCreationFailedError,
+    MilestoneNotFoundOnGithubError,
+)
 
 
 logger = logging.getLogger(__name__)
@@ -28,8 +32,8 @@ def account_credentials(account: GithubAccount) -> GithubCredentials:
     )
 
 
-def account_client(account: GithubAccount) -> GithubClient:
-    return GithubClient(account_credentials(account))
+def account_client(account: GithubAccount, max_rate_limit_wait: float = 0) -> GithubClient:
+    return GithubClient(account_credentials(account), max_rate_limit_wait=max_rate_limit_wait)
 
 
 def repo_name_matches(owner: str, name: str) -> Any:
@@ -59,19 +63,15 @@ def can_bind_repo(binder: UserLike, client: GithubClient, repo: GithubRepo) -> b
     return client.fetch_repository_info(cast(str, repo.owner), cast(str, repo.name)) is not None
 
 
-def get_github_client(
+def github_account(
     session: Any, repo_path: str, user_id: int
-) -> tuple[GithubClient, GithubRepo | None]:
-    """Get authenticated GithubClient for a repository path.
+) -> tuple[GithubAccount, GithubRepo | None]:
+    """The GitHub account to reach ``repo_path`` ("owner/repo") with: the one
+    tracking the repo among the user's accounts, else the user's first active
+    account, with the GithubRepo (None in the second case).
 
-    Args:
-        session: Database session
-        repo_path: Repository path in "owner/repo" format
-        user_id: ID of the authenticated user
-
-    Returns:
-        Tuple of (GithubClient, GithubRepo or None). GithubRepo is None when
-        the repository is not explicitly tracked but the user has a GitHub account.
+    Database only, so the client (an App account fetches an installation token)
+    can be built with no transaction open.
 
     Raises:
         ValueError: If credentials unavailable for user
@@ -82,38 +82,36 @@ def get_github_client(
 
     owner, name = parts
 
-    # Try to find the repo in the user's accounts first
     repo = (
         session.query(GithubRepo)
         .join(GithubAccount)
         .filter(repo_name_matches(owner, name), GithubAccount.user_id == user_id)
         .first()
     )
+    if repo:
+        account = repo.account
+        if not account or not account.active:
+            raise ValueError(f"No active credentials for {repo_path}")
+        return account, repo
 
-    # If repo not tracked by user, find any active account for the user
-    if not repo:
-        # Get user's first active account
-        account = (
-            session.query(GithubAccount)
-            .filter(
-                GithubAccount.user_id == user_id,
-                GithubAccount.active == True,  # noqa: E712
-            )
-            .first()
+    account = (
+        session.query(GithubAccount)
+        .filter(
+            GithubAccount.user_id == user_id,
+            GithubAccount.active == True,  # noqa: E712
         )
-        if not account:
-            raise ValueError(
-                "No GitHub account configured. Please add a GitHub account first."
-            )
+        .first()
+    )
+    if not account:
+        raise ValueError("No GitHub account configured. Please add a GitHub account first.")
+    return account, None
 
-        # Return None for repo since we're using a generic account
-        # The caller will need to handle this case
-        return account_client(account), None
 
-    account = repo.account
-    if not account or not account.active:
-        raise ValueError(f"No active credentials for {repo_path}")
-
+def get_github_client(
+    session: Any, repo_path: str, user_id: int
+) -> tuple[GithubClient, GithubRepo | None]:
+    """`github_account`, with an authenticated client for the account."""
+    account, repo = github_account(session, repo_path, user_id)
     return account_client(account), repo
 
 
@@ -199,3 +197,29 @@ def ensure_github_repo(
     )
 
     return new_repo, github_repo_created, True
+
+
+def milestone_on_github(
+    client: GithubClient,
+    owner: str,
+    name: str,
+    title: str,
+    create_milestone: bool,
+    description: str | None = None,
+) -> tuple[dict[str, Any], bool]:
+    """The milestone titled ``title`` and whether this call created it. Only
+    ``create_milestone`` lets it write to GitHub.
+
+    Raises:
+        MilestoneNotFoundOnGithubError: missing and create_milestone is False.
+        MilestoneCreationFailedError: creating it failed.
+    """
+    if create_milestone:
+        found, created = client.ensure_milestone(owner, name, title, description=description)
+        if not found:
+            raise MilestoneCreationFailedError(title)
+        return found, created
+    found = next((ms for ms in client.fetch_milestones(owner, name) if ms["title"] == title), None)
+    if found is None:
+        raise MilestoneNotFoundOnGithubError(title, owner, name)
+    return cast(dict[str, Any], found), False

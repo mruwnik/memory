@@ -1,4 +1,3 @@
-import datetime
 import os
 import pathlib
 import re
@@ -10,11 +9,6 @@ import pytest
 
 REPO_ROOT = pathlib.Path(__file__).parents[2]
 SIGNERS = '* namespaces="git" ssh-ed25519 AAAAnew signer@example.com'
-CREDS = {
-    "AWS_ACCESS_KEY_ID": "ASIAFAKEKEY",
-    "AWS_SECRET_ACCESS_KEY": "fake-secret-9d2",
-    "AWS_SESSION_TOKEN": "fake-token-41c",
-}
 
 # Parameters live as files under $FAKE_SSM; credentials come from the CLI's own
 # chain, as on the instance. FAKE_FAIL is a comma list: ssm, upload.
@@ -26,24 +20,24 @@ case "$1 $2" in
         fails ssm && exit 1
         name=$(sed -n 's/.*--name \\([^ ]*\\).*/\\1/p' <<<"$*")
         cat "$FAKE_SSM/${name##*/}" || exit 1 ;;
-    "configure export-credentials")
-        # FAKE_CRED_EXPIRIES: one expiry per call, the last one repeating.
-        n=$(cat "$FAKE_LOG.creds" 2>/dev/null || echo 0)
-        echo $((n + 1)) > "$FAKE_LOG.creds"
-        IFS=, read -ra expiries <<<"${FAKE_CRED_EXPIRIES:-2099-01-01T00:00:00Z}"
-        ((n < ${#expiries[@]})) || n=$((${#expiries[@]} - 1))
-        printf 'AWS_ACCESS_KEY_ID=ASIAFAKEKEY\\nAWS_SECRET_ACCESS_KEY=fake-secret-9d2\\n'
-        printf 'AWS_SESSION_TOKEN=fake-token-41c\\nAWS_CREDENTIAL_EXPIRATION=%s\\n' "${expiries[n]}" ;;
     "s3 cp"|"s3 sync") fails upload && exit 1 ;;
+    "s3api list-objects-v2") fails list && exit 1; echo "${FAKE_BACKUP_SETS:-1}" ;;
 esac
 exit 0
 """
-# FAKE_FAIL steps: databases (the backup service run), files (the worker run).
+# FAKE_FAIL steps: databases (the backup service run), qdrant (that run after
+# the Postgres dump), files (the worker run).
 FAKE_COMPOSE = """#!/usr/bin/env bash
 echo "compose ${*//$'\\n'/ } | key=${AWS_ACCESS_KEY_ID:-} max=${MAX_BACKUPS:-}" >> "$FAKE_LOG"
 fails() { [[ ,${FAKE_FAIL:-}, == *,$1,* ]]; }
 case "$*" in
-    *" backup") fails databases && exit 1 ;;
+    *" backup")
+        fails databases && exit 1
+        for a in "$@"; do [[ $a == *:/out ]] && out=${a%:/out}; done
+        echo dump > "$out/postgres-20250102.sql.gz.enc"
+        fails qdrant && exit 1
+        echo snapshot > "$out/qdrant-20250102.snapshot.enc" ;;
+    *"exec -T postgres psql"*) fails psql && exit 1; echo "${FAKE_HAS_ITEMS:-t}" ;;
     *"--entrypoint python worker"*)
         fails files && exit 1
         for a in "$@"; do [[ $a == *:/out ]] && out=${a%:/out}; done
@@ -367,23 +361,21 @@ def test_update_fails_without_touching_config_when_ssm_is_unreachable(host):
     assert call_lines(host, "update.sh") == []
 
 
-def test_backup_passes_role_credentials_only_to_the_database_backup(host):
+# Containers are kept off the instance role, whose credentials read every SSM
+# secret: the backup container writes its dumps out and the host uploads them.
+def test_no_container_gets_the_role_credentials(host):
     code, output = nightly(host, "nightly-backup")
 
     assert code == 0, output
     compose = call_lines(host, "compose")
     (db_run,) = [c for c in compose if c.split(" | ")[0].endswith(" backup")]
-    (worker_run,) = [c for c in compose if "worker" in c]
-    for name in CREDS:
-        assert f"-e {name}" in db_run
-        assert f"-e {name}" not in worker_run
-    assert "key=ASIAFAKEKEY" in db_run
-    assert "key= " in worker_run
-    for value in CREDS.values():
-        assert value not in output
-    # The role can't delete; the bucket lifecycle expires old backups.
-    assert "max=0" in db_run
-    assert all(c.endswith("| key=") for c in call_lines(host, "aws s3"))
+    assert "-e BACKUP_OUTPUT_DIR=/out" in db_run
+    assert not [c for c in compose if "-e AWS_" in c or "ASIAFAKEKEY" in c]
+    assert not call_lines(host, "aws configure")
+    log = calls(host)
+    for name in ["postgres-20250102.sql.gz.enc", "qdrant-20250102.snapshot.enc"]:
+        assert re.search(rf"^aws s3 cp \S+/{name} s3://bucket/pfx/databases/{name} ", log, re.M)
+    assert not list((host.parent / "state").glob("backup-stage.*"))
 
 
 def test_backup_uploads_files_under_the_workers_keys(host):
@@ -396,6 +388,14 @@ def test_backup_uploads_files_under_the_workers_keys(host):
     assert f"{host}/memory_files/ebooks s3://bucket/pfx/ebooks" in sync
     assert "--delete" not in sync
     assert not list((host.parent / "state").glob("backup-stage.*"))
+
+
+def test_a_failed_qdrant_snapshot_still_ships_the_postgres_dump(host):
+    code, output = nightly(host, "nightly-backup", FAKE_FAIL="qdrant")
+
+    assert code != 0, output
+    assert re.search(r"^aws s3 cp \S+/postgres-20250102\.sql\.gz\.enc s3://", calls(host), re.M)
+    assert (host.parent / "state" / "last-backup").read_text().split()[0] == "failed"
 
 
 def test_backup_writes_ok_marker(host):
@@ -415,33 +415,25 @@ def test_backup_writes_failed_marker(host, step):
     assert call_lines(host, "compose") and any("worker" in c for c in call_lines(host, "compose"))
 
 
-def iso_in(seconds):
-    t = datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(seconds=seconds)
-    return t.strftime("%Y-%m-%dT%H:%M:%SZ")
-
-
-# A backup can outlast credentials that are close to expiring.
+# A box rebuilt on an empty volume must not back its emptiness up over the
+# real backups before anyone restores them.
 @pytest.mark.parametrize(
-    "expiries, wait, ok, fetches",
+    "env, ok, marker",
     [
-        ([iso_in(600), iso_in(6 * 3600)], "60", True, 2),  # refreshed while waiting
-        ([iso_in(600)], "0", False, 1),  # never refreshed
+        ({"FAKE_HAS_ITEMS": "t"}, True, "ok"),
+        ({"FAKE_HAS_ITEMS": "f", "FAKE_BACKUP_SETS": "0"}, True, "ok"),  # a new instance
+        ({"FAKE_HAS_ITEMS": "f", "FAKE_BACKUP_SETS": "1"}, False, "failed"),
+        ({"FAKE_FAIL": "psql"}, False, "failed"),
+        ({"FAKE_HAS_ITEMS": "f", "FAKE_FAIL": "list"}, False, "failed"),
     ],
 )
-def test_backup_waits_for_fresh_credentials(host, expiries, wait, ok, fetches):
-    code, output = nightly(
-        host,
-        "nightly-backup",
-        FAKE_CRED_EXPIRIES=",".join(expiries),
-        CRED_WAIT_SECONDS=wait,
-        CRED_POLL_SECONDS="0",
-    )
+def test_backup_of_an_empty_database_never_overwrites_existing_backups(host, env, ok, marker):
+    code, output = nightly(host, "nightly-backup", **env)
 
     assert (code == 0) == ok, output
-    assert (host.parent / "calls.log.creds").read_text().strip() == str(fetches)
-    db_runs = [c for c in call_lines(host, "compose") if c.split(" | ")[0].endswith(" backup")]
-    assert len(db_runs) == int(ok)
-    assert ("did not refresh" in output) == (not ok)
+    assert (host.parent / "state" / "last-backup").read_text().split()[0] == marker
+    assert bool(call_lines(host, "aws s3 cp") or call_lines(host, "aws s3 sync")) == ok
+    assert any(c.split(" | ")[0].endswith(" backup") for c in call_lines(host, "compose")) == ok
 
 
 def test_encrypt_snippet_produces_what_restore_decrypts(tmp_path):

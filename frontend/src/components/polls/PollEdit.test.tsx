@@ -27,6 +27,9 @@ function makePoll(overrides: Partial<Poll> = {}): Poll {
     datetime_start: '2024-01-15T09:00:00.000Z',
     datetime_end: '2024-01-15T17:00:00.000Z',
     slot_duration_minutes: 30,
+    window_timezone: null,
+    window_start_hour: null,
+    window_end_hour: null,
     response_count: 0,
     created_at: '2024-01-01T00:00:00.000Z',
     closes_at: null,
@@ -113,10 +116,24 @@ describe('PollEdit - loading and error states', () => {
 
 describe('PollEdit - populated form', () => {
   it('prefills the form with the loaded poll values', async () => {
-    mockEdit({ loadResult: makePoll({ title: 'My Meeting', description: 'Agenda' }) })
+    mockEdit({
+      loadResult: makePoll({
+        title: 'My Meeting',
+        description: 'Agenda',
+        datetime_start: '2024-01-15T01:00:00.000Z',
+        datetime_end: '2024-01-17T06:00:00.000Z',
+        window_timezone: 'Asia/Tokyo',
+        window_start_hour: 10,
+        window_end_hour: 15,
+      }),
+    })
     renderEdit()
     expect(await screen.findByDisplayValue('My Meeting')).toBeInTheDocument()
     expect(screen.getByDisplayValue('Agenda')).toBeInTheDocument()
+    expect(screen.getByLabelText('Timezone')).toHaveValue('Asia/Tokyo')
+    expect(screen.getByDisplayValue('2024-01-17')).toBeInTheDocument()
+    expect(screen.getByDisplayValue('10:00 AM')).toBeInTheDocument()
+    expect(screen.getByDisplayValue('3:00 PM')).toBeInTheDocument()
   })
 
   it('renders the status selector reflecting the current status', async () => {
@@ -177,12 +194,13 @@ describe('PollEdit - submission', () => {
     expect(await screen.findByText('Results page')).toBeInTheDocument()
   })
 
-  it('sends the updated title and poll_id to the upsert call', async () => {
+  it('sends the updated title, cleared description and poll_id to the upsert call', async () => {
     const fetchMock = mockEdit({ updateResult: { id: 42 } })
     const { user } = renderEdit()
     const title = await screen.findByDisplayValue('Editable Poll')
     await user.clear(title)
     await user.type(title, 'Patched Title')
+    await user.clear(screen.getByDisplayValue('Some description'))
     await user.click(screen.getByRole('button', { name: 'Save changes' }))
     await waitFor(() => {
       const call = fetchMock.mock.calls.find(
@@ -191,8 +209,103 @@ describe('PollEdit - submission', () => {
       expect(call).toBeTruthy()
       const body = String(call?.[1]?.body)
       expect(body).toContain('Patched Title')
+      expect(body).toContain('"description":""')
       expect(body).toContain('"poll_id":42')
     })
+  })
+
+  const sentStatus = (fetchMock: ReturnType<typeof mockEdit>) => {
+    const call = fetchMock.mock.calls.find(([u, init]) => mcpToolFromRequest(u, init) === 'polling_upsert_poll')
+    return call && JSON.parse(String(call[1]?.body)).params.arguments
+  }
+
+  // Resending "finalized" would let a routine edit move the chosen meeting time.
+  it.each(['open', 'finalized', 'cancelled'])('leaves an unchanged status (%s) out of the save', async (loaded) => {
+    const fetchMock = mockEdit({
+      loadResult: makePoll({ status: loaded as 'open', finalized_time: '2024-01-15T15:00:00.000Z' }),
+      updateResult: { id: 42 },
+    })
+    const { user } = renderEdit()
+    await user.type(await screen.findByDisplayValue('Editable Poll'), '!')
+    await user.click(screen.getByRole('button', { name: 'Save changes' }))
+    await waitFor(() => expect(sentStatus(fetchMock)).toBeTruthy())
+    expect(sentStatus(fetchMock)).not.toHaveProperty('status')
+  })
+
+  // A window ending on a month's last day east of UTC is where a resend used to move it.
+  const monthEndPoll = () =>
+    makePoll({
+      datetime_start: '2026-01-31T00:00:00.000Z',
+      datetime_end: '2026-01-31T08:00:00.000Z',
+      window_timezone: 'Asia/Tokyo',
+      window_start_hour: 9,
+      window_end_hour: 17,
+    })
+
+  // Without a daily window, the form shows its start and end hours; saving them would impose one.
+  it.each([
+    ['a daily window', monthEndPoll],
+    ['no daily window', () => makePoll()],
+  ])('leaves the window out of a save that did not change it, for a poll with %s', async (_, poll) => {
+    const fetchMock = mockEdit({ loadResult: poll(), updateResult: { id: 42 } })
+    const { user } = renderEdit()
+    await user.type(await screen.findByDisplayValue('Editable Poll'), '!')
+    await user.click(screen.getByRole('button', { name: 'Save changes' }))
+    await waitFor(() => expect(sentStatus(fetchMock)).toBeTruthy())
+    expect(Object.keys(sentStatus(fetchMock)).filter(key => /^(datetime|window)_/.test(key))).toEqual([])
+  })
+
+  // 8 days of 8 hours in 15-minute slots: 256, over the cap, as a poll made before it or through the MCP tool can be.
+  const oversizedPoll = () =>
+    makePoll({
+      datetime_start: '2024-01-15T09:00:00.000Z',
+      datetime_end: '2024-01-22T17:00:00.000Z',
+      window_timezone: 'UTC',
+      window_start_hour: 9,
+      window_end_hour: 17,
+      slot_duration_minutes: 15,
+    })
+
+  it('saves a title change to a poll over the slot cap, leaving the grid out', async () => {
+    const fetchMock = mockEdit({ loadResult: oversizedPoll(), updateResult: { id: 42 } })
+    const { user } = renderEdit()
+    await user.type(await screen.findByDisplayValue('Editable Poll'), '!')
+    expect(screen.getByLabelText('Time slot duration')).not.toHaveAccessibleDescription(/time slots/)
+    await user.click(screen.getByRole('button', { name: 'Save changes' }))
+    await waitFor(() => expect(sentStatus(fetchMock)).toBeTruthy())
+    expect(sentStatus(fetchMock)).not.toHaveProperty('slot_duration')
+  })
+
+  it.each([
+    ['End hour', '18'],
+    ['Start hour', '8'],
+  ])('blocks a %s change that leaves the poll over the slot cap', async (label, value) => {
+    mockEdit({ loadResult: oversizedPoll() })
+    const { user } = renderEdit()
+    await user.selectOptions(await screen.findByLabelText(label), value)
+    expect(screen.getByRole('button', { name: 'Save changes' })).toBeDisabled()
+  })
+
+  it('sends the whole window once an hour changes', async () => {
+    const fetchMock = mockEdit({ loadResult: monthEndPoll(), updateResult: { id: 42 } })
+    const { user } = renderEdit()
+    await user.selectOptions(await screen.findByLabelText('End hour'), '18')
+    await user.click(screen.getByRole('button', { name: 'Save changes' }))
+    await waitFor(() =>
+      expect(sentStatus(fetchMock)).toMatchObject({
+        datetime_start: '2026-01-31T00:00:00.000Z',
+        datetime_end: '2026-01-31T09:00:00.000Z',
+        window_end_hour: 18,
+      }),
+    )
+  })
+
+  it('sends a status the owner picked', async () => {
+    const fetchMock = mockEdit({ updateResult: { id: 42 } })
+    const { user } = renderEdit()
+    await user.selectOptions(await screen.findByLabelText('Status'), 'closed')
+    await user.click(screen.getByRole('button', { name: 'Save changes' }))
+    await waitFor(() => expect(sentStatus(fetchMock)).toMatchObject({ status: 'closed' }))
   })
 
   it('shows an error banner and stays on the form when update fails', async () => {

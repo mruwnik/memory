@@ -180,3 +180,10 @@ describe('SessionBreakdownChart', () => {
     expect(screen.getByText(/Low usage:/)).toBeInTheDocument()
   })
 })
+
+describe('SessionBreakdownChart for screen readers', () => {
+  it('names the chart and points to the session table', () => {
+    render(<SessionBreakdownChart data={makeResponse(tenSessions)} />)
+    expect(screen.getByRole('img', { name: /Sessions by total tokens.*Session details/ })).toBeInTheDocument()
+  })
+})

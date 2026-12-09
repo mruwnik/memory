@@ -5,9 +5,9 @@ from datetime import datetime, timedelta, timezone
 import pytest
 from sqlalchemy import text
 
-from memory.common import settings
+from memory.common import paths, settings
 from memory.common.access_control import get_accessible_source_item_by_filename
-from memory.common.db.models import MiscDoc, Note, Photo, Report, User
+from memory.common.db.models import Book, BookSection, MiscDoc, Note, Photo, Report, User
 from memory.common.db.models.source_items import GoogleDoc
 from memory.common.db.models.sources import GoogleAccount, GoogleFolder
 from memory.workers.tasks.google_drive import _create_google_doc, _update_existing_doc
@@ -53,7 +53,7 @@ def test_drive_doc_titled_as_a_path_unlocks_nothing(member_client, db_session, u
     write_file("notes/.git/config", '[remote "origin"]\n\turl = https://bob:hunter2@git.example.com/v.git\n')
     folder = make_folder(db_session, user)
     for n, title in enumerate(("notes/private.md", "notes/.git/config")):
-        doc = _create_google_doc(folder, drive_file_data(f"drive-{n}", title))  # type: ignore[arg-type]
+        doc = _create_google_doc(folder, drive_file_data(f"drive-{n}", title))  # pyright: ignore[reportArgumentType]
         db_session.add(doc)
         db_session.flush()
         doc.apply_inherited_access_control()
@@ -62,17 +62,17 @@ def test_drive_doc_titled_as_a_path_unlocks_nothing(member_client, db_session, u
     note = member_client.get("/files/notes/private.md")
     config = member_client.get("/files/notes/.git/config")
 
-    assert (note.status_code, config.status_code) == (403, 404), (note.text, config.text)
+    assert (note.status_code, config.status_code) == (404, 404), (note.text, config.text)
 
 
 def test_drive_docs_keep_no_filename(db_session, user):
     folder = make_folder(db_session, user)
-    doc = _create_google_doc(folder, drive_file_data("drive-1", "notes/a.md"))  # type: ignore[arg-type]
+    doc = _create_google_doc(folder, drive_file_data("drive-1", "notes/a.md"))  # pyright: ignore[reportArgumentType]
     db_session.add(doc)
     db_session.flush()
 
     renamed = drive_file_data("drive-1", "notes/b.md") | {"content_hash": "changed"}
-    _update_existing_doc(db_session, doc, folder, renamed)  # type: ignore[arg-type]
+    _update_existing_doc(db_session, doc, folder, renamed)  # pyright: ignore[reportArgumentType]
 
     assert (doc.filename, doc.title) == (None, "notes/b.md")
 
@@ -114,7 +114,7 @@ def test_hidden_segment_is_never_served(client, db_session, user):
 
 def test_type_gate_applies_to_admins(db_session, admin_user):
     write_file("notes/private.md")
-    doc = _create_google_doc(make_folder(db_session, admin_user), drive_file_data("d", "x"))  # type: ignore[arg-type]
+    doc = _create_google_doc(make_folder(db_session, admin_user), drive_file_data("d", "x"))  # pyright: ignore[reportArgumentType]
     db_session.add(doc)
     db_session.flush()
     # A row written before Drive docs stopped keeping a filename.
@@ -148,3 +148,30 @@ def test_model_refuses_unsafe_filename(model, filename):
 )
 def test_model_accepts_stored_filename(model, filename):
     assert model(filename=filename).filename == filename
+
+
+@pytest.mark.parametrize("other_section_creator, status", [("user", 200), ("other", 404)])
+def test_a_book_file_needs_every_section_readable(
+    member_client, db_session, user, other_section_creator, status
+):
+    other = User(id=998, name="Other", email="other-book@example.com", password_hash="x")
+    db_session.add(other)
+    db_session.flush()
+    filename = paths.to_db_filename(settings.EBOOK_STORAGE_DIR / "whole.epub")
+    write_file(filename, "every chapter")
+    book = Book(title="Whole", file_path=filename)
+    db_session.add(book)
+    db_session.flush()
+    creators = {"user": user.id, "other": other.id}
+    db_session.add_all([
+        BookSection(
+            book_id=book.id, section_title=title, modality="book", sha256=title.encode() * 16,
+            filename=filename, creator_id=creator, sensitivity="basic",
+        )
+        for title, creator in [("ch1", user.id), ("ch2", creators[other_section_creator])]
+    ])
+    db_session.commit()
+
+    response = member_client.get(f"/files/{filename}")
+
+    assert response.status_code == status, response.text

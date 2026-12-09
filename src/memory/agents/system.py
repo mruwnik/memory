@@ -161,11 +161,9 @@ HYDE = SystemAgent(
 
 QUERY_ANALYSIS_PROMPT = """Analyze this search query and extract structured information.
 
-The user is searching a personal knowledge base; the content types it holds are listed with the query.
+The user is searching a personal knowledge base.
 
 Guidelines:
-- Restrict modalities only when the query names a content type ("that email
-  from...", "the book about..."); otherwise return empty modalities to search all
 - Remove meta-language like "there was something about", "I remember reading"
 - For recalled_content: if you recognize the topic, suggest specific titles/essays
   that might be relevant (e.g., "predetermined conclusions" -> "The Bottom Line")
@@ -183,16 +181,6 @@ Guidelines:
 QUERY_ANALYSIS_SCHEMA = {
     "type": "object",
     "properties": {
-        "modalities": {
-            "type": "array",
-            "items": {"type": "string"},
-            "description": "Content types to search (empty = search all); only those listed with the query",
-        },
-        "sources": {
-            "type": "array",
-            "items": {"type": "string"},
-            "description": "Specific sources/authors mentioned",
-        },
         "cleaned_query": {
             "type": "string",
             "description": "Query with meta-language removed",
@@ -217,8 +205,6 @@ QUERY_ANALYSIS_SCHEMA = {
         },
     },
     "required": [
-        "modalities",
-        "sources",
         "cleaned_query",
         "query_variants",
         "recalled_content",
@@ -231,7 +217,7 @@ QUERY_ANALYSIS_SCHEMA = {
 QUERY_ANALYSIS = SystemAgent(
     slug="system:query-analysis",
     title="Search: query analysis",
-    description="Picks content types, date ranges and alternative phrasings from a search query.",
+    description="Picks date ranges and alternative phrasings from a search query.",
     use="search",
     system_prompt=QUERY_ANALYSIS_PROMPT,
     max_output_tokens=1024,

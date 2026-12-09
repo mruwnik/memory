@@ -318,6 +318,10 @@ VALID_GROUP_BY_COLUMNS = {
 }
 
 
+# Buckets start on UTC midnights, so a day bucket is a UTC day.
+BUCKET_ORIGIN = datetime(2000, 1, 1, tzinfo=timezone.utc)
+
+
 @router.get("/metrics")
 def get_aggregated_metrics(
     metric: str = Query(..., description="Metric name (e.g., token.usage, cost.usage)"),
@@ -351,14 +355,7 @@ def get_aggregated_metrics(
     resolved_user_id = resolve_user_filter(user_id, user, db)
     from_time, to_time = time_window(from_time, to_time, timedelta(days=7))
 
-    if granularity >= 1440:
-        trunc_interval = "day"
-    elif granularity >= 60:
-        trunc_interval = "hour"
-    else:
-        trunc_interval = "minute"
-
-    trunc_func = func.date_trunc(trunc_interval, TelemetryEvent.timestamp, "UTC")
+    trunc_func = func.date_bin(timedelta(minutes=granularity), TelemetryEvent.timestamp, BUCKET_ORIGIN)
 
     group_columns = [trunc_func]
     select_columns = [

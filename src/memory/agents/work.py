@@ -106,17 +106,23 @@ def move_to_workers(run: AgentRun) -> None:
     run.max_cost_usd, run.provider_key_id = Decimal(0), None
 
 
-def sweep_worker_runs() -> dict[str, int]:
+def release_lapsed() -> int:
     with make_session() as db:
         lapsed = release_expired_leases(db)
         db.commit()
+    return lapsed
 
+
+def server_first_to_workers() -> int:
     with make_session() as db:
         to_workers = due_to_move(db, "server_first", EXECUTOR_SERVER)
         for run in to_workers:
             move_to_workers(run)
         db.commit()
+    return len(to_workers)
 
+
+def runner_first_to_server() -> int:
     with make_session() as db:
         to_server = due_to_move(db, "runner_first", EXECUTOR_WORKERS)
         for run in to_server:
@@ -125,7 +131,10 @@ def sweep_worker_runs() -> dict[str, int]:
         db.commit()
     for run_id in moved:
         dispatch(run_id)
+    return len(to_server)
 
+
+def expire_unclaimed() -> int:
     with make_session() as db:
         expired = unclaimed_past_retention(db)
         now = datetime.now(timezone.utc)
@@ -133,13 +142,26 @@ def sweep_worker_runs() -> dict[str, int]:
             run.status, run.finished_at = RunStatus.FAILED.value, now
             run.error = "no worker claimed it within its retention"
         db.commit()
+    return len(expired)
 
-    counts = {
-        "lapsed": lapsed,
-        "to_workers": len(to_workers),
-        "to_server": len(to_server),
-        "expired": len(expired),
-    }
+
+SWEEP_STEPS = {
+    "lapsed": release_lapsed,
+    "to_workers": server_first_to_workers,
+    "to_server": runner_first_to_server,
+    "expired": expire_unclaimed,
+}
+
+
+def sweep_worker_runs() -> dict[str, int]:
+    counts = {}
+    for name, step in SWEEP_STEPS.items():
+        # One broken run or step must not stop the others, retention expiry above all.
+        try:
+            counts[name] = step()
+        except Exception:
+            logger.exception("worker-run sweep step %s failed", name)
+            counts[name] = 0
     if any(counts.values()):
         logger.info("swept worker runs: %s", counts)
     return counts

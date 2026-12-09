@@ -1,6 +1,7 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest'
 import { renderWithRouter, screen, within } from '@/test/utils'
 import { KeysPage } from './index'
+import { AddKeyForm } from './KeysPage'
 import type { ProviderKey } from '@/hooks/useAgents'
 
 const hasScope = vi.fn()
@@ -21,7 +22,7 @@ const providerKey = (overrides: Partial<ProviderKey> = {}): ProviderKey => ({
   last_used_at: null, max_cost_usd_per_day: null, created_at: null, updated_at: null, ...overrides,
 })
 
-const listed = (anthropic: ProviderKey[]) => ({ providers: { anthropic, openai: [] } })
+const listed = (anthropic: ProviderKey[]) => ({ providers: { anthropic, openai: [] }, default_daily_cost_usd: '7.00' })
 
 beforeEach(() => {
   hasScope.mockReturnValue(false)
@@ -74,6 +75,17 @@ describe('KeysPage', () => {
     expect(screen.getByText(/anthropic rejected this key/)).toBeInTheDocument()
     expect(screen.getByText(/\$5\.00\/day cap/)).toBeInTheDocument()
     expect(screen.getByText('No OpenAI keys')).toBeInTheDocument()
+  })
+
+  it('says no default cap on the add form before the default has loaded', () => {
+    renderWithRouter(<AddKeyForm initialProvider="anthropic" defaultCap="" onSave={vi.fn()} />)
+    expect(screen.queryByText(/\$0\.00/)).not.toBeInTheDocument()
+  })
+
+  it("shows the server's default daily cap for a key without its own", async () => {
+    listKeys.mockResolvedValue(listed([providerKey()]))
+    renderWithRouter(<KeysPage />)
+    expect(await screen.findByText(/\$7\.00\/day default cap/)).toBeInTheDocument()
   })
 
   it('shows the key check error on the add form', async () => {

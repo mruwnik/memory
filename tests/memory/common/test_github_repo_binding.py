@@ -6,6 +6,7 @@ access. So binding someone else's repo needs GitHub access to it, and the
 sync files only into projects its owner shares, even when the owner is an admin.
 """
 
+import contextlib
 from datetime import datetime, timedelta
 
 import pytest
@@ -13,22 +14,13 @@ import pytest
 from memory.agents import raw_events
 from memory.api.MCP.servers.projects import upsert
 from memory.common.access_control import owner_may_file_into_project
-from memory.common.db import connection as db_connection
 from memory.common.db.models import APIKey, Event, HumanUser, Person, UserSession
 from memory.common.db.models.events import record_raw_event
 from memory.common.db.models.sources import GithubAccount, GithubRepo, Project, Team, team_members
 from memory.common.github import GithubClient
+from memory.common.project.errors import RepoNotFoundOnGithubError
 from memory.workers.tasks import github
 from tests.conftest import mcp_auth_context
-
-
-@pytest.fixture(autouse=True)
-def reset_db_cache():
-    db_connection._engine = None
-    db_connection._session_factory = None
-    yield
-    db_connection._engine = None
-    db_connection._session_factory = None
 
 
 def github_user(db_session, email: str, scopes: list[str]) -> HumanUser:
@@ -103,7 +95,10 @@ async def test_a_user_without_github_access_cannot_bind_someone_elses_repo(
     bob = github_user(db_session, "bob@example.com", ["read", "write", "projects"])
     github_answers(monkeypatch, None)
 
-    assert await bind(db_session, bob, repo_arg) == []
+    with pytest.raises(RepoNotFoundOnGithubError):
+        await bind(db_session, bob, repo_arg)
+    db_session.expire_all()
+    assert db_session.query(Project).filter(Project.repo_id.isnot(None)).count() == 0
 
 
 @pytest.mark.asyncio
@@ -136,12 +131,15 @@ async def test_the_tracker_or_an_admin_binds_without_asking_github(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "key_scopes, bound_count",
-    [(["read", "write", "projects"], 0), (["*"], 1)],
+    "key_scopes, expectation, bound_count",
+    [
+        (["read", "write", "projects"], pytest.raises(RepoNotFoundOnGithubError), 0),
+        (["*"], contextlib.nullcontext(), 1),
+    ],
     ids=["narrowed key", "admin key"],
 )
 async def test_an_admins_narrowed_key_binds_only_what_github_lets_it(
-    db_session, monkeypatch, alice_repo, key_scopes, bound_count
+    db_session, monkeypatch, alice_repo, key_scopes, expectation, bound_count
 ):
     admin = github_user(db_session, "root@example.com", ["*"])
     team = team_of(db_session, "roots", admin)
@@ -150,7 +148,7 @@ async def test_an_admins_narrowed_key_binds_only_what_github_lets_it(
     db_session.commit()
     github_answers(monkeypatch, None)
 
-    with mcp_auth_context(key.key, scopes=key_scopes):
+    with mcp_auth_context(key.key, scopes=key_scopes), expectation:
         await upsert.fn(repo="victim/secret", team_ids=[team.id])
     db_session.expire_all()
 

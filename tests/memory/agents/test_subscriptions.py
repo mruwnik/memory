@@ -41,6 +41,7 @@ from memory.common.db.models import (
     HumanUser,
     MailMessage,
     Person,
+    Task,
     SlackChannel,
     SlackMessage,
     SlackWorkspace,
@@ -78,6 +79,10 @@ def facts(**overrides):
         ({"filter": {"source_types": ["nope"]}}, "unknown source types"),
         ({"filter": {"regex": "("}}, "regex does not compile"),
         ({"filter": {"regex": "a" * 501}}, "at most 500"),
+        # The engine unrolls counted repeats when it compiles: this one takes about 300 MB.
+        ({"filter": {"regex": "(?:a{1000}){1000}"}}, "regex is too large"),
+        ({"filter": {"regex": r"\p{L}{1000}\p{L}{1000}"}}, "regex is too large"),
+        ({"filter": {"regex": "a{4294967295}"}}, "regex is too large"),
         (
             {"filter": {"tags_any": ["x"]}, "delivery": {"mode": "batch", "window_sec": 5}},
             "greater than or equal to 60",
@@ -119,6 +124,8 @@ def test_on_changes_can_name_what_syncs_report(change):
         ({"text_contains": ["nothing"]}, False),
         ({"regex": r"Agent\s+Runs"}, True),
         ({"regex": r"^Runs"}, False),
+        ({"regex": r"\p{Lu}\w+\s+Runs"}, True),
+        ({"regex": r"A.{0,5000}Runs"}, True),
         ({"tags_any": ["ai"], "exclude_authors": ["ALICE"]}, False),
         ({"tags_any": ["ai"], "text_contains": ["nothing"]}, False),
         ({"repos": ["EquiStamp/Memory"]}, True),
@@ -300,6 +307,22 @@ def test_github_facts_carry_the_repo():
     item = GithubPR(kind="pr", repo_path="EquiStamp/Memory", author="al")
 
     assert item_facts(item).repo == "equistamp/memory"
+
+
+@pytest.mark.parametrize("source_type", ["book_section", "email_attachment"])
+@pytest.mark.parametrize(
+    "f,expected",
+    [
+        ({"tags_any": ["ai"]}, "source_types"),
+        ({"text_contains": ["agent"]}, "source_types"),
+        ({"source_types": ["blog_post"]}, "source_types"),
+        ({"source_types": ["book_section", "email_attachment"]}, None),
+        ({"source_types": ["book_section", "email_attachment"], "tags_any": ["ai"]}, None),
+    ],
+)
+def test_sections_and_attachments_only_match_a_filter_naming_their_type(source_type, f, expected):
+    # One book is hundreds of sections: a filter written before they had events mustn't start firing on each.
+    assert failed_filter(IngestFilter.model_validate(f), facts(source_type=source_type)) == expected
 
 
 @pytest.mark.parametrize(
@@ -576,6 +599,30 @@ def test_items_the_owner_cannot_read_never_match(
     no_celery_dispatch.assert_not_called()
 
 
+@pytest.mark.parametrize(
+    "made_by_owner, linked_to_me, fires",
+    [
+        # Another user's item that names the owner (as attendee, correspondent): theirs to send.
+        (False, False, False),
+        (False, True, True),
+        (True, False, True),
+    ],
+)
+def test_items_readable_only_through_a_person_link_match_on_opt_in(
+    db_session, regular_user, no_celery_dispatch, made_by_owner, linked_to_me, fires
+):
+    me = Person(identifier="me", display_name="Me", user_id=regular_user.id)
+    db_session.add(me)
+    d = make_definition(db_session, regular_user)
+    make_subscription(db_session, d, filter={"tags_any": ["ai"], "linked_to_me": linked_to_me})
+    post = blog_post(db_session, project_id=None)
+    post.creator_id = regular_user.id if made_by_owner else None
+    post.people.append(me)
+    db_session.commit()
+
+    assert bool(route_item(db_session, post.id)) is fires
+
+
 def discord_message(db, author_id, bot_token="tok", content="ai news", owner=None):
     bot = DiscordBot(
         id=200, application_id=200, name="ourbot", created_by_user_id=owner and owner.id
@@ -749,8 +796,7 @@ def test_content_versions_follow_what_an_agent_sees():
     post = BlogPost(title="T", content="body")
     retitled = BlogPost(title="T2", content="body")
     slack = SlackMessage(content="hi <@U1>", resolved_content="hi @al")
-    # Slack edits replace content but leave resolved_content as it was.
-    slack_edited = SlackMessage(content="bye <@U1>", resolved_content="hi @al")
+    slack_edited = SlackMessage(content="bye <@U1>", resolved_content="bye @al")
 
     assert content_version(post) == content_version(BlogPost(title="T", content="body"))
     assert content_version(post) != content_version(retitled)
@@ -909,6 +955,34 @@ def test_on_changes_limits_which_edits_fire(
         ["comments", "commits"],
         ["new", "state"],
     ]
+
+
+@pytest.mark.parametrize(
+    "change, tag",
+    [
+        (lambda task: setattr(task, "status", "done"), "state"),
+        (lambda task: setattr(task, "priority", "urgent"), "priority"),
+        (lambda task: setattr(task, "task_title", "Pay rent today"), "title"),
+        (lambda task: setattr(task, "due_date", datetime(2030, 1, 1, tzinfo=timezone.utc)), "due"),
+        (lambda task: task.people.append(Person(identifier="alice", display_name="Alice")), "assignees"),
+    ],
+)
+def test_a_task_change_reaches_an_on_edit_subscription_that_saw_the_task(
+    db_session, admin_user, no_celery_dispatch, change, tag
+):
+    subscription = make_subscription(db_session, make_definition(db_session, admin_user), on_edit=True)
+    task = Task(
+        task_title="Pay rent", status="pending", tags=["ai"], sha256=unique_sha256("task"), modality="task",
+        embed_status="STORED", creator_id=admin_user.id,
+    )
+    db_session.add(task)
+    db_session.commit()
+    first = route_item(db_session, task.id, changes=["new"])
+
+    change(task)
+    db_session.commit()
+
+    assert (first, route_item(db_session, task.id, changes=[tag])) == ([subscription.id], [subscription.id])
 
 
 def test_a_batch_holds_each_version_of_an_item_edited_while_waiting(
@@ -1379,6 +1453,57 @@ def test_what_a_subscriptions_runs_posted_never_triggers_it_again(
     matched = route_item(db_session, message.id)
 
     assert (poster.id in matched, other.id in matched) == (poster_fires, True)
+
+
+@pytest.mark.parametrize("offset, poster_fires", [(0, False), (1000, True)])
+def test_an_item_a_queue_worker_reports_by_id_never_triggers_its_subscription(
+    db_session, admin_user, no_celery_dispatch, offset, poster_fires
+):
+    # A queue worker's own tool calls carry no run, so a note or task it writes
+    # is known to be its own only from its report
+    d = make_definition(db_session, admin_user)
+    poster, other = make_subscription(db_session, d), make_subscription(db_session, d)
+    message = slack_message(db_session, admin_user, "U_OTHER")
+    posted_run(db_session, poster, [{"item_id": message.id + offset}])
+
+    matched = route_item(db_session, message.id)
+
+    assert (poster.id in matched, other.id in matched) == (poster_fires, True)
+
+
+@pytest.mark.parametrize("caused_by_writer, writer_fires", [(True, False), (False, True)])
+def test_what_a_subscriptions_own_run_wrote_never_triggers_it_again(
+    db_session, admin_user, no_celery_dispatch, caused_by_writer, writer_fires
+):
+    d = make_definition(db_session, admin_user)
+    writer, other = make_subscription(db_session, d), make_subscription(db_session, d)
+    run = posted_run(db_session, writer, None)
+    message = slack_message(db_session, admin_user, "U_OTHER")
+
+    matched = route_item(db_session, message.id, caused_by_run=run.id if caused_by_writer else None)
+
+    assert (writer.id in matched, other.id in matched) == (writer_fires, True)
+
+
+@pytest.mark.parametrize("depth", [1, 2])
+def test_what_a_subscription_runs_descendant_wrote_never_triggers_it_again(
+    db_session, admin_user, no_celery_dispatch, depth
+):
+    d = make_definition(db_session, admin_user)
+    writer, other = make_subscription(db_session, d), make_subscription(db_session, d)
+    run = posted_run(db_session, writer, None)
+    for generation in range(1, depth + 1):
+        run = AgentRun(
+            user_id=admin_user.id, spec=SPEC, input="x", trigger_kind="agent", trigger_ref={},
+            max_cost_usd=1, status="done", parent_run_id=run.id, depth=generation,
+        )
+        db_session.add(run)
+        db_session.commit()
+    message = slack_message(db_session, admin_user, "U_OTHER")
+
+    matched = route_item(db_session, message.id, caused_by_run=run.id)
+
+    assert (writer.id in matched, other.id in matched) == (False, True)
 
 
 def test_a_regex_is_checked_by_the_engine_that_matches_it():

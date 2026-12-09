@@ -38,7 +38,7 @@ def test_generate_semantic_text_partial_evidence(
         subject="subject",
         observation_type="type",
         content="content",
-        evidence=evidence,  # type: ignore
+        evidence=evidence,  # pyright: ignore[reportArgumentType]
     )
     expected = f"Subject: subject | Type: type | Observation: content{expected_suffix}"
     assert result == expected
@@ -49,7 +49,7 @@ def test_generate_semantic_text_none_evidence():
         subject="subject",
         observation_type="type",
         content="content",
-        evidence=None,  # type: ignore
+        evidence=None,
     )
     assert result == "Subject: subject | Type: type | Observation: content"
 
@@ -68,7 +68,7 @@ def test_generate_semantic_text_invalid_evidence_types(invalid_evidence: Any):
         subject="subject",
         observation_type="type",
         content="content",
-        evidence=invalid_evidence,  # type: ignore
+        evidence=invalid_evidence,
     )
     assert result == "Subject: subject | Type: type | Observation: content"
 
@@ -79,7 +79,7 @@ def test_generate_semantic_text_empty_strings():
         subject="",
         observation_type="",
         content="",
-        evidence=evidence,  # type: ignore
+        evidence=evidence,  # pyright: ignore[reportArgumentType]
     )
     assert result == "Subject:  | Type:  | Observation:  | Quote:  | Context: "
 

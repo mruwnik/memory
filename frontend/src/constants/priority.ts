@@ -15,10 +15,19 @@ export const PRIORITY_TONES: Record<string, Tone> = {
   low: 'neutral',
 }
 
+/** When a task is due, as a local Date. A due date set without a time is stored
+ * as midnight UTC, and means that calendar day in every timezone. */
+export const dueAt = (dueDate: string): Date => {
+  const date = new Date(dueDate)
+  const midnightUtc =
+    date.getUTCHours() === 0 && date.getUTCMinutes() === 0 && date.getUTCSeconds() === 0 && date.getUTCMilliseconds() === 0
+  return midnightUtc ? new Date(date.getUTCFullYear(), date.getUTCMonth(), date.getUTCDate()) : date
+}
+
 /** "Overdue", "Today", "Tomorrow" or a short date, with the tone to show it in. */
 export const dueLabel = (dueDate: string, now = new Date()): { text: string; tone: Tone } => {
   const day = (d: Date) => new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime()
-  const date = new Date(dueDate)
+  const date = dueAt(dueDate)
   const days = Math.round((day(date) - day(now)) / 86400000)
   if (days < 0) return { text: 'Overdue', tone: 'danger' }
   if (days === 0) return { text: 'Today', tone: 'warning' }

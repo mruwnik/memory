@@ -188,6 +188,20 @@ describe('Tasks page', () => {
     expect(await within(screen.getByRole('dialog')).findByText('save broke')).toBeInTheDocument()
   })
 
+  it.each([
+    ['2026-12-10T00:00:00+00:00', '2026-12-10'],
+    // A due time is an instant: 03:00 UTC on the 11th is the evening of the 10th in New York.
+    ['2026-12-11T03:00:00+00:00', '2026-12-10'],
+  ])('shows due %s as the local day %s when editing', async (due, shown) => {
+    vi.stubEnv('TZ', 'America/New_York')
+    listTasks.mockResolvedValue([makeTask({ id: 4, task_title: 'old', due_date: due })])
+    const user = userEvent.setup()
+    renderWithRouter(<Tasks />)
+    await user.click(await screen.findByRole('button', { name: 'Edit' }))
+    const value = (within(screen.getByRole('dialog')).getByLabelText('Due date') as HTMLInputElement).value
+    expect(value).toBe(shown)
+  })
+
   it('leaves an unchanged due date alone when saving', async () => {
     listTasks.mockResolvedValue([makeTask({ id: 4, task_title: 'old', due_date: '2026-01-01T09:30:00Z' })])
     const user = userEvent.setup()

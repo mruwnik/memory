@@ -28,12 +28,13 @@ export const ProjectsPanel = () => {
   const { listPeople } = usePeople()
 
   const { addJournalEntry } = useJournal()
-  const { run, notice } = useActionNotice()
+  const { run, notice } = useActionNotice({ floating: true })
 
   const [projects, setProjects] = useState<Project[]>([])
   const [tree, setTree] = useState<ProjectTreeNode[]>([])
   const [availableTeams, setAvailableTeams] = useState<Team[]>([])
-  const [loading, setLoading] = useState(true)
+  // Only the first load replaces the page; reloads keep the list, the filters' focus and open journals.
+  const [loaded, setLoaded] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const [viewMode, setViewMode] = useState<'tree' | 'list'>(() => {
     const stored = readStorage('projects-view-mode')
@@ -66,12 +67,11 @@ export const ProjectsPanel = () => {
   }, [collapsedNodes])
 
   const loadData = useCallback(async () => {
-    setLoading(true)
     setError(null)
     try {
       const state = stateFilter === 'all' ? undefined : stateFilter
       const [projectsList, treeData, teamsList] = await Promise.all([
-        listProjects({ state, include_teams: true, limit: 500 }),
+        listProjects({ state, include_teams: true }),
         getProjectTree({ state }),
         listTeams(),
       ])
@@ -81,7 +81,7 @@ export const ProjectsPanel = () => {
     } catch (e) {
       setError(e instanceof Error ? e.message : 'Failed to load projects')
     } finally {
-      setLoading(false)
+      setLoaded(true)
     }
   }, [listProjects, getProjectTree, listTeams, stateFilter])
 
@@ -106,6 +106,13 @@ export const ProjectsPanel = () => {
     setEditingProject(null)
     loadData()
   }
+
+  // A stub built from a tree node has no owner or due date, which saving would clear
+  const editUnlisted = (id: number) => run(async () => {
+    const { project } = await getProject(id, {})
+    if (!project) throw new Error('Project not found')
+    setEditingProject(project)
+  })
 
   const handleDelete = (project: Project) => run(async () => {
     await deleteProject(project.id)
@@ -158,8 +165,8 @@ export const ProjectsPanel = () => {
       title="Projects"
       actions={<Button variant="primary" onClick={() => setShowCreateModal(true)}>New project</Button>}
       width="wide"
-      loading={loading}
-      error={error}
+      loading={!loaded}
+      error={loaded && projects.length === 0 && tree.length === 0 ? error : null}
       onRetry={loadData}
     >
       <Toolbar>
@@ -177,6 +184,7 @@ export const ProjectsPanel = () => {
       </Toolbar>
 
       {notice}
+      {error && (projects.length > 0 || tree.length > 0) && <Notice tone="error" onRetry={loadData}>{error}</Notice>}
 
       {projects.length === 0 ? (
         <EmptyState
@@ -192,6 +200,7 @@ export const ProjectsPanel = () => {
             <ProjectTree
               nodes={filteredTree}
               onEdit={setEditingProject}
+              onEditUnlisted={editUnlisted}
               onDelete={handleDelete}
               onManageTeams={setManagingTeams}
               projects={projects}
@@ -278,6 +287,7 @@ export const ProjectsPanel = () => {
 interface ProjectTreeProps {
   nodes: ProjectTreeNode[]
   onEdit: (project: Project) => void
+  onEditUnlisted: (id: number) => void
   onDelete: (project: Project) => void
   onManageTeams: (project: Project) => void
   projects: Project[]
@@ -289,7 +299,7 @@ interface ProjectTreeProps {
   addJournalEntry: (targetId: number, content: string, targetType: 'project') => Promise<{ status: string; entry: JournalEntry }>
 }
 
-const ProjectTree = ({ nodes, onEdit, onDelete, onManageTeams, projects, collapsedNodes, onToggleCollapse, inheritedOwner, depth = 0, getProject, addJournalEntry }: ProjectTreeProps) => {
+const ProjectTree = ({ nodes, onEdit, onEditUnlisted, onDelete, onManageTeams, projects, collapsedNodes, onToggleCollapse, inheritedOwner, depth = 0, getProject, addJournalEntry }: ProjectTreeProps) => {
   if (nodes.length === 0) return null
 
   const rows = nodes.map(node => {
@@ -318,7 +328,7 @@ const ProjectTree = ({ nodes, onEdit, onDelete, onManageTeams, projects, collaps
       <ProjectRow
         key={node.id}
         project={projectData}
-        onEdit={() => onEdit(projectData)}
+        onEdit={() => (project ? onEdit(project) : onEditUnlisted(node.id))}
         onDelete={() => onDelete(projectData)}
         onManageTeams={() => onManageTeams(projectData)}
         inheritedOwner={inheritedOwner}
@@ -337,6 +347,7 @@ const ProjectTree = ({ nodes, onEdit, onDelete, onManageTeams, projects, collaps
             <ProjectTree
               nodes={node.children}
               onEdit={onEdit}
+              onEditUnlisted={onEditUnlisted}
               onDelete={onDelete}
               onManageTeams={onManageTeams}
               projects={projects}
@@ -578,6 +589,16 @@ const ProjectFormModal = ({
   const [error, setError] = useState<string | null>(null)
   const [teamsError, setTeamsError] = useState<string | null>(null)
 
+  // The list's state filter can hide the current parent; it still has to show as the selected option.
+  const { getProject } = useProjects()
+  const currentParentId = project?.parent_id ?? null
+  const parentHidden = currentParentId !== null && !projects.some(p => p.id === currentParentId)
+  const [hiddenParentTitle, setHiddenParentTitle] = useState<string | null>(null)
+  useEffect(() => {
+    if (!parentHidden || currentParentId === null) return
+    getProject(currentParentId).then(r => setHiddenParentTitle(r.project?.title ?? null), () => {})
+  }, [parentHidden, currentParentId, getProject])
+
   // Get valid parent options (exclude self and descendants)
   const getValidParents = () => {
     if (!isEditing) {
@@ -614,6 +635,8 @@ const ProjectFormModal = ({
 
     try {
       const dueOnISO = formData.due_on ? `${formData.due_on}T00:00:00Z` : null
+      // The stored time of day isn't shown, so an unchanged day is not resent.
+      const changedDueOn = formData.due_on !== (project?.due_on?.slice(0, 10) ?? '') ? dueOnISO : undefined
 
       const data: ProjectCreate | ProjectUpdate = isEditing
         ? {
@@ -621,18 +644,21 @@ const ProjectFormModal = ({
             ...(isGithubBacked
               ? {
                   parent_id: formData.parent_id,
+                  clear_parent: formData.parent_id === null && !!project?.parent_id,
                   owner_id: formData.owner_id,
-                  due_on: dueOnISO,
+                  due_on: changedDueOn,
                   clear_due_on: !formData.due_on && !!project?.due_on,
                   doc_url: formData.doc_url || null,
                 }
               : {
                   title: formData.title || undefined,
-                  description: formData.description || null,
+                  // null means "unchanged" to the tool, so an emptied box must send "".
+                  description: formData.description,
                   state: formData.state,
                   parent_id: formData.parent_id,
+                  clear_parent: formData.parent_id === null && !!project?.parent_id,
                   owner_id: formData.owner_id,
-                  due_on: dueOnISO,
+                  due_on: changedDueOn,
                   clear_due_on: !formData.due_on && !!project?.due_on,
                   doc_url: formData.doc_url || null,
                 }),
@@ -708,6 +734,7 @@ const ProjectFormModal = ({
             })}
           >
             <option value="">None (top-level)</option>
+            {parentHidden && <option value={currentParentId ?? ''}>{hiddenParentTitle ?? `Project #${currentParentId}`}</option>}
             {validParents.map(p => (
               <option key={p.id} value={p.id}>
                 {p.title}
@@ -791,7 +818,7 @@ const ProjectTeamsModal = ({
   const [allTeams, setAllTeams] = useState<Team[]>([])
   const [loadError, setLoadError] = useState<string | null>(null)
   const [hasChanges, setHasChanges] = useState(false)
-  const { run, notice } = useActionNotice()
+  const { run, notice } = useActionNotice({ floating: true })
 
   const load = useCallback(async () => {
     setLoadError(null)

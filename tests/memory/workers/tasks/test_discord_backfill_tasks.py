@@ -224,26 +224,29 @@ def test_backfill_channel_skips_when_locked(db_session):
     assert result["status"] == "locked"
 
 
-def test_backfill_channel_redispatches_when_not_done(db_session):
+@pytest.mark.parametrize(
+    "run, cursor",
+    [
+        ({"oldest_message_id": 777}, {"before_id": 777}),
+        ({"oldest_message_id": None, "catch_up": [900, 500]}, {"catch_up": [900, 500]}),
+    ],
+)
+def test_backfill_channel_redispatches_when_not_done(db_session, run, cursor):
     make_bot_server_channel(db_session)
     with patch.object(discord_backfill, "resolve_channel_bot",
                       return_value=ACCESS), \
          patch.object(discord_backfill, "distributed_lock", acquired_lock), \
          patch.object(discord_backfill, "backfill_channel_messages",
-                      new=AsyncMock(return_value={
-                          "processed": 5000,
-                          "done": False,
-                          "oldest_message_id": 777,
-                      })), \
+                      new=AsyncMock(return_value={"processed": 5000, "done": False, **run})), \
          patch.object(discord_backfill.backfill_channel, "apply_async") as redispatch:
         result = discord_backfill.backfill_channel(10)
 
     assert result["done"] is False
     redispatch.assert_called_once()
     assert redispatch.call_args.kwargs["args"] == [10]
-    # Continuation carries the cursor (oldest id fetched) in task kwargs, so it
-    # doesn't re-derive MIN from the async ADD queue.
-    assert redispatch.call_args.kwargs["kwargs"] == {"before_id": 777}
+    # Continuation carries its cursor in task kwargs, so it doesn't re-derive
+    # MIN or MAX from the async ADD queue.
+    assert redispatch.call_args.kwargs["kwargs"] == cursor
 
 
 def test_backfill_channel_no_redispatch_when_done(db_session):

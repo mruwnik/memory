@@ -5,7 +5,6 @@ Tests for PostgreSQL full-text search (BM25) functionality.
 import asyncio
 import random
 import threading
-from typing import Any, cast
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -13,7 +12,6 @@ from sqlalchemy import select
 
 from memory.api.search import bm25
 from memory.api.search.types import SearchFilters
-from memory.common import extract
 from memory.common.access_control import (
     AccessCondition,
     AccessFilter,
@@ -61,387 +59,396 @@ def test_build_tsquery_drops_non_word_characters(query, expected):
     assert bm25.build_tsquery(query) == expected
 
 
-class TestBuildTsquery:
-    """Tests for build_tsquery function."""
-
-    def test_simple_query(self):
-        result = bm25.build_tsquery("hello world")
-        assert result == "hello:* & world:*"
-
-    def test_empty_query(self):
-        result = bm25.build_tsquery("")
-        assert result == ""
-
-    def test_whitespace_only(self):
-        result = bm25.build_tsquery("   \n\t   ")
-        assert result == ""
-
-    def test_stopwords_filtered(self):
-        # All stopwords should be filtered out
-        result = bm25.build_tsquery("the and or but in on at")
-        assert result == ""
-
-    def test_mixed_stopwords_and_terms(self):
-        result = bm25.build_tsquery("the quick brown fox")
-        # "the" is a stopword, should be filtered
-        assert result == "quick:* & brown:* & fox:*"
-
-    def test_special_characters_removed(self):
-        # Special tsquery characters should be removed
-        result = bm25.build_tsquery("test&query|special!chars:*<>-\"'()")
-        assert result == "test:* & query:* & special:* & chars:*"
-
-    def test_short_words_filtered(self):
-        # Words < 2 chars should be filtered
-        result = bm25.build_tsquery("a i go to be ok")
-        # "a", "i", "to", "be" are stopwords; "go", "ok" remain
-        assert result == "go:* & ok:*"
-
-    def test_case_insensitive(self):
-        result = bm25.build_tsquery("Hello WORLD Test")
-        assert result == "hello:* & world:* & test:*"
-
-    def test_prefix_wildcard_added(self):
-        result = bm25.build_tsquery("program")
-        assert result == "program:*"
-        # Should match "program", "programs", "programming", etc.
-
-    def test_single_character_words_ignored(self):
-        result = bm25.build_tsquery("x y z test")
-        assert result == "test:*"
-
-    def test_unicode_characters(self):
-        result = bm25.build_tsquery("café naïve résumé")
-        assert result == "café:* & naïve:* & résumé:*"
-
-    def test_numbers_included(self):
-        result = bm25.build_tsquery("python3 v2.0 test123")
-        # Dots are removed, making "v2.0" become "v2.0" as one word
-        assert result == "python3:* & v2.0:* & test123:*"
-
-    def test_email_like_query(self):
-        result = bm25.build_tsquery("user@example.com")
-        # Special chars (@ and .) are replaced with spaces by regex
-        # but the word boundary detection keeps it as one term
-        assert "user@example.com:*" in result or ("user:*" in result and "example:*" in result)
-
-    def test_programming_terms(self):
-        result = bm25.build_tsquery("async/await for loops")
-        # "for" is stopword, "/" is replaced but doesn't split the word
-        assert result == "async/await:* & loops:*"
-
-    def test_hyphenated_words(self):
-        result = bm25.build_tsquery("full-text search")
-        assert result == "full:* & text:* & search:*"
+def test_simple_query():
+    result = bm25.build_tsquery("hello world")
+    assert result == "hello:* & world:*"
 
 
-@pytest.mark.asyncio
-class TestSearchBm25:
-    """Tests for search_bm25 async function."""
+def test_empty_query():
+    result = bm25.build_tsquery("")
+    assert result == ""
 
-    async def test_empty_query_returns_empty(self):
-        result = await bm25.search_bm25("", {"text"}, filters=SUPERADMIN_FILTERS)
-        assert result == {}
 
-    async def test_stopwords_only_returns_empty(self):
-        result = await bm25.search_bm25(
-            "the and or", {"text"}, filters=SUPERADMIN_FILTERS
-        )
-        assert result == {}
+def test_whitespace_only():
+    result = bm25.build_tsquery("   \n\t   ")
+    assert result == ""
 
-    @patch("memory.api.search.bm25.make_session")
-    async def test_basic_search_success(self, mock_make_session):
-        # Setup mock database session
-        mock_db = MagicMock()
-        mock_make_session.return_value.__enter__.return_value = mock_db
 
-        # Mock query results
-        mock_item1 = MagicMock()
-        mock_item1.id = "chunk1"
-        mock_item1.rank = 0.8
+def test_stopwords_filtered():
+    # All stopwords should be filtered out
+    result = bm25.build_tsquery("the and or but in on at")
+    assert result == ""
 
-        mock_item2 = MagicMock()
-        mock_item2.id = "chunk2"
-        mock_item2.rank = 0.4
 
-        mock_db.query.return_value = chained_query_mock([mock_item1, mock_item2])
+def test_mixed_stopwords_and_terms():
+    result = bm25.build_tsquery("the quick brown fox")
+    # "the" is a stopword, should be filtered
+    assert result == "quick:* & brown:* & fox:*"
 
-        result = await bm25.search_bm25(
-            "test query", {"text"}, limit=10, filters=SUPERADMIN_FILTERS
-        )
 
-        # Should normalize scores to 0-1 range
-        # max=0.8, min=0.4, range=0.4
-        # chunk1: (0.8-0.4)/0.4 = 1.0
-        # chunk2: (0.4-0.4)/0.4 = 0.0
-        assert result == {"chunk1": 1.0, "chunk2": 0.0}
+def test_special_characters_removed():
+    # Special tsquery characters should be removed
+    result = bm25.build_tsquery("test&query|special!chars:*<>-\"'()")
+    assert result == "test:* & query:* & special:* & chars:*"
 
-    @patch("memory.api.search.bm25.make_session")
-    async def test_equal_scores_returns_half(self, mock_make_session):
-        # When all scores are equal, should return 0.5 for all
-        mock_db = MagicMock()
-        mock_make_session.return_value.__enter__.return_value = mock_db
 
-        mock_item1 = MagicMock()
-        mock_item1.id = "chunk1"
-        mock_item1.rank = 0.5
+def test_short_words_filtered():
+    # Words < 2 chars should be filtered
+    result = bm25.build_tsquery("a i go to be ok")
+    # "a", "i", "to", "be" are stopwords; "go", "ok" remain
+    assert result == "go:* & ok:*"
 
-        mock_item2 = MagicMock()
-        mock_item2.id = "chunk2"
-        mock_item2.rank = 0.5
 
-        mock_db.query.return_value = chained_query_mock([mock_item1, mock_item2])
+def test_case_insensitive():
+    result = bm25.build_tsquery("Hello WORLD Test")
+    assert result == "hello:* & world:* & test:*"
 
-        result = await bm25.search_bm25("test", {"text"}, filters=SUPERADMIN_FILTERS)
 
-        assert result == {"chunk1": 0.5, "chunk2": 0.5}
+def test_prefix_wildcard_added():
+    result = bm25.build_tsquery("program")
+    assert result == "program:*"
 
-    @patch("memory.api.search.bm25.make_session")
-    async def test_no_results_returns_empty(self, mock_make_session):
-        mock_db = MagicMock()
-        mock_make_session.return_value.__enter__.return_value = mock_db
-        mock_db.query.return_value.filter.return_value.order_by.return_value.limit.return_value.all.return_value = (
-            []
-        )
 
-        result = await bm25.search_bm25(
-            "nonexistent term", {"text"}, filters=SUPERADMIN_FILTERS
-        )
-        assert result == {}
+def test_single_character_words_ignored():
+    result = bm25.build_tsquery("x y z test")
+    assert result == "test:*"
 
-    @patch("memory.api.search.bm25.make_session")
-    async def test_filters_source_ids(self, mock_make_session):
-        mock_db = MagicMock()
-        mock_make_session.return_value.__enter__.return_value = mock_db
-        mock_query = mock_db.query.return_value
 
-        # Make the filter chain return empty results
-        # Chain: filter (initial) → filter (source_ids)
-        mock_query.filter.return_value.filter.return_value.order_by.return_value.limit.return_value.all.return_value = (
-            []
-        )
+def test_unicode_characters():
+    result = bm25.build_tsquery("café naïve résumé")
+    assert result == "café:* & naïve:* & résumé:*"
 
-        filters: SearchFilters = {"source_ids": [1, 2, 3], "access_filter": None}
-        await bm25.search_bm25("test", {"text"}, filters=filters)
 
-        # Verify filter was called with source_ids
-        # (We can't easily verify the exact filter args with SQLAlchemy expressions,
-        # but we can ensure the flow executed)
-        assert mock_query.filter.called
+def test_numbers_included():
+    result = bm25.build_tsquery("python3 v2.0 test123")
+    # Dots are removed, making "v2.0" become "v2.0" as one word
+    assert result == "python3:* & v2.0:* & test123:*"
 
-    @patch("memory.api.search.bm25.make_session")
-    async def test_limit_parameter(self, mock_make_session):
-        mock_db = MagicMock()
-        mock_make_session.return_value.__enter__.return_value = mock_db
-        mock_query = chained_query_mock([])
-        mock_db.query.return_value = mock_query
 
-        await bm25.search_bm25(
-            "test", {"text"}, limit=20, filters=SUPERADMIN_FILTERS
-        )
+def test_email_like_query():
+    result = bm25.build_tsquery("user@example.com")
+    # Special chars (@ and .) are replaced with spaces by regex
+    # but the word boundary detection keeps it as one term
+    assert "user@example.com:*" in result or ("user:*" in result and "example:*" in result)
 
-        # Verify limit was called with 20
-        mock_query.limit.assert_called_once_with(20)
 
-    @patch("memory.api.search.bm25.make_session")
-    async def test_zero_rank_items_excluded(self, mock_make_session):
-        # Items with rank 0 should be excluded from results
-        mock_db = MagicMock()
-        mock_make_session.return_value.__enter__.return_value = mock_db
+def test_programming_terms():
+    result = bm25.build_tsquery("async/await for loops")
+    # "for" is stopword, "/" is replaced but doesn't split the word
+    assert result == "async/await:* & loops:*"
 
-        mock_item1 = MagicMock()
-        mock_item1.id = "chunk1"
-        mock_item1.rank = 0.5
 
-        mock_item2 = MagicMock()
-        mock_item2.id = "chunk2"
-        mock_item2.rank = 0  # Zero rank, should be excluded
-
-        mock_db.query.return_value = chained_query_mock([mock_item1, mock_item2])
-
-        result = await bm25.search_bm25("test", {"text"}, filters=SUPERADMIN_FILTERS)
-
-        # Only chunk1 should be in results
-        assert "chunk1" in result
-        assert "chunk2" not in result
-
-    @patch("memory.api.search.bm25.make_session")
-    async def test_modalities_filter(self, mock_make_session):
-        mock_db = MagicMock()
-        mock_make_session.return_value.__enter__.return_value = mock_db
-        mock_query = mock_db.query.return_value
-        # Chain: single filter (initial)
-        mock_query.filter.return_value.order_by.return_value.limit.return_value.all.return_value = (
-            []
-        )
-
-        await bm25.search_bm25(
-            "test", {"email", "blog", "note"}, filters=SUPERADMIN_FILTERS
-        )
-
-        # Verify filter was called (modalities passed to filter)
-        assert mock_query.filter.called
+def test_hyphenated_words():
+    result = bm25.build_tsquery("full-text search")
+    assert result == "full:* & text:* & search:*"
 
 
 @pytest.mark.asyncio
-class TestSearchBm25Chunks:
-    """Tests for search_bm25_chunks async function."""
+async def test_empty_query_returns_empty():
+    result = await bm25.search_bm25("", {"text"}, filters=SUPERADMIN_FILTERS)
+    assert result == {}
 
-    async def test_empty_data_returns_empty(self):
-        result = await bm25.search_bm25_chunks(
-            [], {"text"}, filters=SUPERADMIN_FILTERS
-        )
-        assert result == {}
 
-    async def test_data_chunks_with_no_strings_returns_empty(self):
-        # DataChunks with only non-string content (using cast to test edge case handling)
-        chunks = [
-            extract.DataChunk(data=cast(Any, [123, 456])),
-            extract.DataChunk(data=cast(Any, [{"key": "value"}])),
-        ]
-        result = await bm25.search_bm25_chunks(
-            chunks, {"text"}, filters=SUPERADMIN_FILTERS
-        )
-        assert result == {}
+@pytest.mark.asyncio
+async def test_stopwords_only_returns_empty():
+    result = await bm25.search_bm25(
+        "the and or", {"text"}, filters=SUPERADMIN_FILTERS
+    )
+    assert result == {}
 
-    @patch("memory.api.search.bm25.search_bm25")
-    async def test_single_query_chunk(self, mock_search_bm25):
-        mock_search_bm25.return_value = {"chunk1": 0.8, "chunk2": 0.4}
 
-        chunks = [extract.DataChunk(data=["test query"])]
-        result = await bm25.search_bm25_chunks(
-            chunks, {"text"}, limit=10, filters=SUPERADMIN_FILTERS
-        )
+@pytest.mark.asyncio
+@patch("memory.api.search.bm25.make_session")
+async def test_basic_search_success(mock_make_session):
+    # Setup mock database session
+    mock_db = MagicMock()
+    mock_make_session.return_value.__enter__.return_value = mock_db
 
-        assert result == {"chunk1": 0.8, "chunk2": 0.4}
-        mock_search_bm25.assert_called_once()
+    # Mock query results
+    mock_item1 = MagicMock()
+    mock_item1.id = "chunk1"
+    mock_item1.rank = 0.8
 
-    @patch("memory.api.search.bm25.search_bm25")
-    async def test_multiple_query_chunks_merged(self, mock_search_bm25):
-        # First query returns chunk1=0.8, chunk2=0.4
-        # Second query returns chunk2=0.9, chunk3=0.5
-        # Result should take max for each chunk
-        mock_search_bm25.side_effect = [
-            {"chunk1": 0.8, "chunk2": 0.4},
-            {"chunk2": 0.9, "chunk3": 0.5},
-        ]
+    mock_item2 = MagicMock()
+    mock_item2.id = "chunk2"
+    mock_item2.rank = 0.4
 
-        chunks = [
-            extract.DataChunk(data=["first query"]),
-            extract.DataChunk(data=["second query"]),
-        ]
-        result = await bm25.search_bm25_chunks(
-            chunks, {"text"}, filters=SUPERADMIN_FILTERS
-        )
+    mock_db.query.return_value = chained_query_mock([mock_item1, mock_item2])
 
-        # Should take max score for each chunk
-        assert result == {"chunk1": 0.8, "chunk2": 0.9, "chunk3": 0.5}
-        assert mock_search_bm25.call_count == 2
+    result = await bm25.search_bm25(
+        "test query", {"text"}, limit=10, filters=SUPERADMIN_FILTERS
+    )
 
-    @patch("memory.api.search.bm25.search_bm25")
-    async def test_timeout_handling(self, mock_search_bm25):
-        # Simulate timeout
-        async def slow_search(*args, **kwargs):
-            await asyncio.sleep(2)
-            return {}
+    # Should normalize scores to 0-1 range
+    # max=0.8, min=0.4, range=0.4
+    # chunk1: (0.8-0.4)/0.4 = 1.0
+    # chunk2: (0.4-0.4)/0.4 = 0.0
+    assert result == {"chunk1": 1.0, "chunk2": 0.0}
 
-        mock_search_bm25.side_effect = slow_search
 
-        chunks = [extract.DataChunk(data=["test"])]
-        result = await bm25.search_bm25_chunks(
-            chunks, {"text"}, timeout=0.1, filters=SUPERADMIN_FILTERS
-        )
+@pytest.mark.asyncio
+@patch("memory.api.search.bm25.make_session")
+async def test_equal_scores_returns_half(mock_make_session):
+    # When all scores are equal, should return 0.5 for all
+    mock_db = MagicMock()
+    mock_make_session.return_value.__enter__.return_value = mock_db
 
-        # Should return empty dict on timeout
-        assert result == {}
+    mock_item1 = MagicMock()
+    mock_item1.id = "chunk1"
+    mock_item1.rank = 0.5
 
-    @patch("memory.api.search.bm25.search_bm25")
-    async def test_exception_handling(self, mock_search_bm25):
-        # First query succeeds, second raises exception
-        mock_search_bm25.side_effect = [
-            {"chunk1": 0.8},
-            ValueError("Database error"),
-        ]
+    mock_item2 = MagicMock()
+    mock_item2.id = "chunk2"
+    mock_item2.rank = 0.5
 
-        chunks = [
-            extract.DataChunk(data=["first"]),
-            extract.DataChunk(data=["second"]),
-        ]
-        result = await bm25.search_bm25_chunks(
-            chunks, {"text"}, filters=SUPERADMIN_FILTERS
-        )
+    mock_db.query.return_value = chained_query_mock([mock_item1, mock_item2])
 
-        # Should still return results from successful query
-        assert result == {"chunk1": 0.8}
+    result = await bm25.search_bm25("test", {"text"}, filters=SUPERADMIN_FILTERS)
 
-    @patch("memory.api.search.bm25.search_bm25")
-    async def test_mixed_content_chunks(self, mock_search_bm25):
-        # DataChunks with mixed string and non-string content (using cast to test edge case handling)
-        mock_search_bm25.return_value = {"chunk1": 0.5}
+    assert result == {"chunk1": 0.5, "chunk2": 0.5}
 
-        chunks = [
-            extract.DataChunk(data=cast(Any, ["text content", 123, {"key": "value"}, "more text"]))
-        ]
-        await bm25.search_bm25_chunks(chunks, {"text"}, filters=SUPERADMIN_FILTERS)
 
-        # Should extract only string content
-        mock_search_bm25.assert_called_once()
-        call_args = mock_search_bm25.call_args
-        query = call_args[0][0]
-        assert query == "text content more text"
+@pytest.mark.asyncio
+@patch("memory.api.search.bm25.make_session")
+async def test_no_results_returns_empty(mock_make_session):
+    mock_db = MagicMock()
+    mock_make_session.return_value.__enter__.return_value = mock_db
+    mock_db.query.return_value.filter.return_value.order_by.return_value.limit.return_value.all.return_value = (
+        []
+    )
 
-    @patch("memory.api.search.bm25.search_bm25")
-    async def test_whitespace_normalization(self, mock_search_bm25):
-        mock_search_bm25.return_value = {}
+    result = await bm25.search_bm25(
+        "nonexistent term", {"text"}, filters=SUPERADMIN_FILTERS
+    )
+    assert result == {}
 
-        chunks = [
-            extract.DataChunk(data=["  lots   of    whitespace  "])
-        ]
-        await bm25.search_bm25_chunks(chunks, {"text"}, filters=SUPERADMIN_FILTERS)
 
-        call_args = mock_search_bm25.call_args
-        query = call_args[0][0]
-        # The implementation joins with spaces but doesn't normalize internal whitespace
-        # It preserves the original spacing
-        assert "lots" in query
-        assert "whitespace" in query
+@pytest.mark.asyncio
+@patch("memory.api.search.bm25.make_session")
+async def test_filters_source_ids(mock_make_session):
+    mock_db = MagicMock()
+    mock_make_session.return_value.__enter__.return_value = mock_db
+    mock_query = mock_db.query.return_value
 
-    @patch("memory.api.search.bm25.search_bm25")
-    async def test_filters_passed_through(self, mock_search_bm25):
-        mock_search_bm25.return_value = {}
+    # Make the filter chain return empty results
+    # Chain: filter (initial) → filter (source_ids)
+    mock_query.filter.return_value.filter.return_value.order_by.return_value.limit.return_value.all.return_value = (
+        []
+    )
 
-        filters: SearchFilters = {"source_ids": [1, 2, 3], "access_filter": None}
-        chunks = [extract.DataChunk(data=["test"])]
-        await bm25.search_bm25_chunks(chunks, {"text"}, filters=filters)
+    filters: SearchFilters = {"source_ids": [1, 2, 3], "access_filter": None}
+    await bm25.search_bm25("test", {"text"}, filters=filters)
 
-        # Verify filters were passed to search_bm25
-        # Function signature is: search_bm25(query, modalities, limit, filters)
-        call_args = mock_search_bm25.call_args
-        assert call_args[0][3] == filters  # 4th positional arg
+    # Verify filter was called with source_ids
+    # (We can't easily verify the exact filter args with SQLAlchemy expressions,
+    # but we can ensure the flow executed)
+    assert mock_query.filter.called
 
-    @patch("memory.api.search.bm25.search_bm25")
-    async def test_limit_passed_through(self, mock_search_bm25):
-        mock_search_bm25.return_value = {}
 
-        chunks = [extract.DataChunk(data=["test"])]
-        await bm25.search_bm25_chunks(
-            chunks, {"text"}, limit=50, filters=SUPERADMIN_FILTERS
-        )
+@pytest.mark.asyncio
+@patch("memory.api.search.bm25.make_session")
+async def test_limit_parameter(mock_make_session):
+    mock_db = MagicMock()
+    mock_make_session.return_value.__enter__.return_value = mock_db
+    mock_query = chained_query_mock([])
+    mock_db.query.return_value = mock_query
 
-        call_args = mock_search_bm25.call_args
-        # Function signature is: search_bm25(query, modalities, limit, filters)
-        assert call_args[0][2] == 50  # 3rd positional arg
+    await bm25.search_bm25(
+        "test", {"text"}, limit=20, filters=SUPERADMIN_FILTERS
+    )
 
-    @patch("memory.api.search.bm25.search_bm25")
-    async def test_modalities_passed_through(self, mock_search_bm25):
-        mock_search_bm25.return_value = {}
+    # Verify limit was called with 20
+    mock_query.limit.assert_called_once_with(20)
 
-        chunks = [extract.DataChunk(data=["test"])]
-        modalities = {"email", "blog", "note"}
-        await bm25.search_bm25_chunks(chunks, modalities, filters=SUPERADMIN_FILTERS)
 
-        call_args = mock_search_bm25.call_args
-        assert call_args[0][1] == modalities
+@pytest.mark.asyncio
+@patch("memory.api.search.bm25.make_session")
+async def test_zero_rank_items_excluded(mock_make_session):
+    # Items with rank 0 should be excluded from results
+    mock_db = MagicMock()
+    mock_make_session.return_value.__enter__.return_value = mock_db
+
+    mock_item1 = MagicMock()
+    mock_item1.id = "chunk1"
+    mock_item1.rank = 0.5
+
+    mock_item2 = MagicMock()
+    mock_item2.id = "chunk2"
+    mock_item2.rank = 0  # Zero rank, should be excluded
+
+    mock_db.query.return_value = chained_query_mock([mock_item1, mock_item2])
+
+    result = await bm25.search_bm25("test", {"text"}, filters=SUPERADMIN_FILTERS)
+
+    # Only chunk1 should be in results
+    assert "chunk1" in result
+    assert "chunk2" not in result
+
+
+@pytest.mark.asyncio
+@patch("memory.api.search.bm25.make_session")
+async def test_modalities_filter(mock_make_session):
+    mock_db = MagicMock()
+    mock_make_session.return_value.__enter__.return_value = mock_db
+    mock_query = mock_db.query.return_value
+    # Chain: single filter (initial)
+    mock_query.filter.return_value.order_by.return_value.limit.return_value.all.return_value = (
+        []
+    )
+
+    await bm25.search_bm25(
+        "test", {"email", "blog", "note"}, filters=SUPERADMIN_FILTERS
+    )
+
+    # Verify filter was called (modalities passed to filter)
+    assert mock_query.filter.called
+
+
+@pytest.mark.asyncio
+async def test_empty_data_returns_empty():
+    result = await bm25.search_bm25_chunks(
+        [], {"text"}, filters=SUPERADMIN_FILTERS
+    )
+    assert result == {}
+
+
+@pytest.mark.asyncio
+@patch("memory.api.search.bm25.search_bm25")
+async def test_single_query_chunk(mock_search_bm25):
+    mock_search_bm25.return_value = {"chunk1": 0.8, "chunk2": 0.4}
+
+    queries = ["test query"]
+    result = await bm25.search_bm25_chunks(
+        queries, {"text"}, limit=10, filters=SUPERADMIN_FILTERS
+    )
+
+    assert result == {"chunk1": 0.8, "chunk2": 0.4}
+    mock_search_bm25.assert_called_once()
+
+
+@pytest.mark.asyncio
+@patch("memory.api.search.bm25.search_bm25")
+async def test_multiple_query_chunks_merged(mock_search_bm25):
+    # First query returns chunk1=0.8, chunk2=0.4
+    # Second query returns chunk2=0.9, chunk3=0.5
+    # Result should take max for each chunk
+    mock_search_bm25.side_effect = [
+        {"chunk1": 0.8, "chunk2": 0.4},
+        {"chunk2": 0.9, "chunk3": 0.5},
+    ]
+
+    queries = [
+        "first query",
+        "second query",
+    ]
+    result = await bm25.search_bm25_chunks(
+        queries, {"text"}, filters=SUPERADMIN_FILTERS
+    )
+
+    # Should take max score for each chunk
+    assert result == {"chunk1": 0.8, "chunk2": 0.9, "chunk3": 0.5}
+    assert mock_search_bm25.call_count == 2
+
+
+@pytest.mark.asyncio
+@patch("memory.api.search.bm25.search_bm25")
+async def test_timeout_handling(mock_search_bm25):
+    # Simulate timeout
+    async def slow_search(*args, **kwargs):
+        await asyncio.sleep(2)
+        return {}
+
+    mock_search_bm25.side_effect = slow_search
+
+    queries = ["test"]
+    result = await bm25.search_bm25_chunks(
+        queries, {"text"}, timeout=0.1, filters=SUPERADMIN_FILTERS
+    )
+
+    # Should return empty dict on timeout
+    assert result == {}
+
+
+@pytest.mark.asyncio
+@patch("memory.api.search.bm25.search_bm25")
+async def test_exception_handling(mock_search_bm25):
+    # First query succeeds, second raises exception
+    mock_search_bm25.side_effect = [
+        {"chunk1": 0.8},
+        ValueError("Database error"),
+    ]
+
+    queries = [
+        "first",
+        "second",
+    ]
+    result = await bm25.search_bm25_chunks(
+        queries, {"text"}, filters=SUPERADMIN_FILTERS
+    )
+
+    # Should still return results from successful query
+    assert result == {"chunk1": 0.8}
+
+
+@pytest.mark.asyncio
+@patch("memory.api.search.bm25.search_bm25")
+async def test_whitespace_normalization(mock_search_bm25):
+    mock_search_bm25.return_value = {}
+
+    queries = [
+        "  lots   of    whitespace  "
+    ]
+    await bm25.search_bm25_chunks(queries, {"text"}, filters=SUPERADMIN_FILTERS)
+
+    call_args = mock_search_bm25.call_args
+    query = call_args[0][0]
+    # The implementation joins with spaces but doesn't normalize internal whitespace
+    # It preserves the original spacing
+    assert "lots" in query
+    assert "whitespace" in query
+
+
+@pytest.mark.asyncio
+@patch("memory.api.search.bm25.search_bm25")
+async def test_filters_passed_through(mock_search_bm25):
+    mock_search_bm25.return_value = {}
+
+    filters: SearchFilters = {"source_ids": [1, 2, 3], "access_filter": None}
+    queries = ["test"]
+    await bm25.search_bm25_chunks(queries, {"text"}, filters=filters)
+
+    # Verify filters were passed to search_bm25
+    # Function signature is: search_bm25(query, modalities, limit, filters)
+    call_args = mock_search_bm25.call_args
+    assert call_args[0][3] == filters  # 4th positional arg
+
+
+@pytest.mark.asyncio
+@patch("memory.api.search.bm25.search_bm25")
+async def test_limit_passed_through(mock_search_bm25):
+    mock_search_bm25.return_value = {}
+
+    queries = ["test"]
+    await bm25.search_bm25_chunks(
+        queries, {"text"}, limit=50, filters=SUPERADMIN_FILTERS
+    )
+
+    call_args = mock_search_bm25.call_args
+    # Function signature is: search_bm25(query, modalities, limit, filters)
+    assert call_args[0][2] == 50  # 3rd positional arg
+
+
+@pytest.mark.asyncio
+@patch("memory.api.search.bm25.search_bm25")
+async def test_modalities_passed_through(mock_search_bm25):
+    mock_search_bm25.return_value = {}
+
+    queries = ["test"]
+    modalities = {"email", "blog", "note"}
+    await bm25.search_bm25_chunks(queries, modalities, filters=SUPERADMIN_FILTERS)
+
+    call_args = mock_search_bm25.call_args
+    assert call_args[0][1] == modalities
 
 
 def test_apply_access_filter_superadmin_applies_only_hidden_exclusion():
@@ -467,45 +474,44 @@ def test_apply_access_filter_empty_matches_nothing():
 
 
 @pytest.mark.asyncio
-class TestSearchBm25PersonFilter:
-    """Tests for person_id filter in BM25 search."""
+@patch("memory.api.search.bm25.make_session")
+async def test_person_id_triggers_source_join(mock_make_session):
+    """Test that person_id filter triggers join with SourceItem."""
+    mock_db = MagicMock()
+    mock_make_session.return_value.__enter__.return_value = mock_db
+    mock_query = mock_db.query.return_value
+    # Chain: filter (initial) → join → filter (person)
+    mock_after_initial = mock_query.filter.return_value
+    mock_join = mock_after_initial.join.return_value
+    mock_join.filter.return_value.order_by.return_value.limit.return_value.all.return_value = []
 
-    @patch("memory.api.search.bm25.make_session")
-    async def test_person_id_triggers_source_join(self, mock_make_session):
-        """Test that person_id filter triggers join with SourceItem."""
-        mock_db = MagicMock()
-        mock_make_session.return_value.__enter__.return_value = mock_db
-        mock_query = mock_db.query.return_value
-        # Chain: filter (initial) → join → filter (person)
-        mock_after_initial = mock_query.filter.return_value
-        mock_join = mock_after_initial.join.return_value
-        mock_join.filter.return_value.order_by.return_value.limit.return_value.all.return_value = []
+    filters: SearchFilters = {"person_id": 42, "access_filter": None}
+    await bm25.search_bm25("test", {"text"}, filters=filters)
 
-        filters: SearchFilters = {"person_id": 42, "access_filter": None}
-        await bm25.search_bm25("test", {"text"}, filters=filters)
+    # Verify join was called (person_id requires source join)
+    assert mock_after_initial.join.called
 
-        # Verify join was called (person_id requires source join)
-        assert mock_after_initial.join.called
 
-    @patch("memory.api.search.bm25.make_session")
-    async def test_person_id_filter_applied(self, mock_make_session):
-        """Test that person_id filter is properly applied to query."""
-        mock_db = MagicMock()
-        mock_make_session.return_value.__enter__.return_value = mock_db
-        mock_query = mock_db.query.return_value
+@pytest.mark.asyncio
+@patch("memory.api.search.bm25.make_session")
+async def test_person_id_filter_applied(mock_make_session):
+    """Test that person_id filter is properly applied to query."""
+    mock_db = MagicMock()
+    mock_make_session.return_value.__enter__.return_value = mock_db
+    mock_query = mock_db.query.return_value
 
-        # Setup the chain: filter (initial) → join → filter (person)
-        mock_after_initial = mock_query.filter.return_value
-        mock_join = mock_after_initial.join.return_value
-        mock_person_filter = mock_join.filter.return_value
-        mock_person_filter.order_by.return_value.limit.return_value.all.return_value = []
+    # Setup the chain: filter (initial) → join → filter (person)
+    mock_after_initial = mock_query.filter.return_value
+    mock_join = mock_after_initial.join.return_value
+    mock_person_filter = mock_join.filter.return_value
+    mock_person_filter.order_by.return_value.limit.return_value.all.return_value = []
 
-        filters: SearchFilters = {"person_id": 42, "access_filter": None}
-        await bm25.search_bm25("test", {"text"}, filters=filters)
+    filters: SearchFilters = {"person_id": 42, "access_filter": None}
+    await bm25.search_bm25("test", {"text"}, filters=filters)
 
-        # The person_id filter adds a filter call after the join
-        # This tests that the flow includes the filter call
-        assert mock_join.filter.called
+    # The person_id filter adds a filter call after the join
+    # This tests that the flow includes the filter call
+    assert mock_join.filter.called
 
 
 # ============================================================================
@@ -990,7 +996,7 @@ def test_apply_access_filter_contributor_cannot_see_higher_sensitivity(
     This test has explicit negative assertions for each sensitivity level.
     """
 
-    _ = source_items_with_access
+    p1_basic = source_items_with_access[0]
 
     # Contributor has basic access only
     access_filter = AccessFilter(
@@ -1006,21 +1012,8 @@ def test_apply_access_filter_contributor_cannot_see_higher_sensitivity(
     filtered_query = apply_access_filter(query, access_filter)
     results = filtered_query.all()
 
-    # Only basic items should be returned
-    assert len(results) == 1
-    assert results[0].sensitivity == "basic"
-
-    # NEGATIVE ASSERTIONS: Query all items from project and verify internal/confidential not returned
-    all_project_items = db_session.query(SourceItem).filter(
-        SourceItem.project_id == project.id
-    ).all()
-    returned_ids = {item.id for item in results}
-
-    for item in all_project_items:
-        if item.sensitivity == "internal":
-            assert item.id not in returned_ids, "Contributor saw internal item!"
-        if item.sensitivity == "confidential":
-            assert item.id not in returned_ids, "Contributor saw confidential item!"
+    # Exactly the basic item: not project 1's internal or confidential ones
+    assert [item.id for item in results] == [p1_basic.id]
 
 
 # --- search_bm25 fail-closed on missing access_filter ---
@@ -1041,7 +1034,7 @@ async def test_search_bm25_raises_on_missing_access_filter_key():
         await bm25.search_bm25(
             "query",
             {"text"},
-            filters={"person_id": 5},  # type: ignore[typeddict-item]
+            filters={"person_id": 5},
         )
 
 
@@ -1050,9 +1043,9 @@ async def test_search_bm25_chunks_raises_on_missing_access_filter():
     """Outer entry-point search_bm25_chunks also fail-closes."""
     with pytest.raises(ValueError, match="`access_filter`"):
         await bm25.search_bm25_chunks(
-            [extract.DataChunk(data=["q"])],
+            ["q"],
             {"text"},
-            filters={"min_size": 100},  # type: ignore[typeddict-item]
+            filters={"min_size": 100},
         )
 
 
@@ -1067,17 +1060,20 @@ async def test_search_bm25_explicit_none_access_filter_does_not_raise():
 
 
 @pytest.mark.asyncio
-async def test_search_bm25_queries_db_off_the_event_loop():
-    session_threads = []
+async def test_search_bm25_queries_db_on_the_search_executor_within_its_timeout():
+    """Off the default executor, which MCP auth needs, and stopped by Postgres
+    when the search stops waiting."""
+    sessions = []
 
     def make_session():
-        session_threads.append(threading.get_ident())
         session = MagicMock()
         session.__enter__.return_value.query.return_value = chained_query_mock([])
+        sessions.append((threading.current_thread().name, session.__enter__.return_value))
         return session
 
     with patch.object(bm25, "make_session", side_effect=make_session):
-        await bm25.search_bm25("test", {"text"}, filters=SUPERADMIN_FILTERS)
+        await bm25.search_bm25("test", {"text"}, filters=SUPERADMIN_FILTERS, timeout=2)
 
-    assert session_threads
-    assert threading.get_ident() not in session_threads
+    [(thread, db)] = sessions
+    assert thread.startswith("search-io")
+    assert [str(c.args[0]) for c in db.execute.call_args_list] == ["SET LOCAL statement_timeout = 2000"]

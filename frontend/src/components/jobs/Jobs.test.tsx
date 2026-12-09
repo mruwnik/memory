@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest'
-import { renderWithRouter, screen, waitFor } from '@/test/utils'
+import { fireEvent, renderWithRouter, screen, waitFor } from '@/test/utils'
 import userEvent from '@testing-library/user-event'
 import type { Job } from '@/hooks/useJobs'
 import { Jobs } from './index'
@@ -100,6 +100,14 @@ describe('Jobs page', () => {
     expect(reingestJob).toHaveBeenCalledWith(6)
   })
 
+  it('offers neither Retry nor Reingest for a job whose arguments were only partly recorded', async () => {
+    listJobs.mockResolvedValue([makeJob({ id: 7, status: 'failed', params: { _partial: true } })])
+    renderWithRouter(<Jobs />)
+    await waitFor(() => expect(screen.getByText('ext-1')).toBeInTheDocument())
+    expect(screen.queryByTitle('Retry failed job')).not.toBeInTheDocument()
+    expect(screen.queryByTitle('Re-run this job')).not.toBeInTheDocument()
+  })
+
   it('passes the status filter to listJobs when a filter is selected', async () => {
     const user = userEvent.setup()
     renderWithRouter(<Jobs />)
@@ -139,5 +147,28 @@ describe('Jobs page', () => {
     const before = listJobs.mock.calls.length
     await user.click(screen.getByRole('button', { name: 'Refresh jobs list' }))
     await waitFor(() => expect(listJobs.mock.calls.length).toBeGreaterThan(before))
+  })
+})
+
+describe('Jobs date filter west of UTC', () => {
+  beforeEach(() => {
+    vi.stubEnv('TZ', 'America/New_York')
+  })
+
+  it('sends both edges of the picked days on the local clock', async () => {
+    renderWithRouter(<Jobs />)
+    await waitFor(() => expect(screen.getByText('No jobs found')).toBeInTheDocument())
+
+    fireEvent.change(screen.getByLabelText('From date'), { target: { value: '2026-12-09' } })
+    fireEvent.change(screen.getByLabelText('To date'), { target: { value: '2026-12-09' } })
+
+    await waitFor(() =>
+      expect(listJobs).toHaveBeenLastCalledWith(
+        expect.objectContaining({
+          created_after: '2026-12-09T05:00:00.000Z',
+          created_before: '2026-12-10T04:59:59.000Z',
+        }),
+      ),
+    )
   })
 })

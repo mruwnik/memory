@@ -1,14 +1,14 @@
-import { useState, useEffect, useCallback, useMemo, useRef } from 'react'
+import { useState, useEffect, useCallback, useRef } from 'react'
 import { useSearchParams } from 'react-router-dom'
 import { useAuth } from '../../hooks/useAuth'
 import { usePeople, type Person, type PersonCreate, type PersonUpdate, type Tidbit, type TidbitInput } from '../../hooks/usePeople'
 import { useModule } from '../../hooks/useModule'
-import { useTeams, type Team } from '../../hooks/useTeams'
+import { useTeams, type PersonTeam, type Team } from '../../hooks/useTeams'
 import { useDebounce } from '../../hooks/useDebounce'
 import PersonCard from './PersonCard'
 import PersonFormModal from './PersonFormModal'
 import TidbitFormModal from './TidbitFormModal'
-import { Button, Checkbox, EmptyState, Input, Label, List, Modal, MultiSelect, Notice, Page, RefreshButton, Select, Toolbar, useActionNotice } from '@/components/shared/ui'
+import { Button, Checkbox, EmptyState, Fieldset, Input, List, LoadingState, Modal, Notice, Page, RefreshButton, Select, Toolbar, useActionNotice } from '@/components/shared/ui'
 
 const PAGE_LIMIT = 200
 
@@ -21,17 +21,19 @@ const PeopleManagement = () => {
   const [people, setPeople] = useState<Person[]>([])
   const [capped, setCapped] = useState(false)
   const [loading, setLoading] = useState(true)
+  // Only the first load replaces the page; reloads keep the search box mounted so it keeps focus.
+  const [loaded, setLoaded] = useState(false)
   const [error, setError] = useState<string | null>(null)
+  const [loadError, setLoadError] = useState<string | null>(null)
 
   // Teams cache per person identifier
-  const [personTeams, setPersonTeams] = useState<Record<string, Team[]>>({})
+  const [personTeams, setPersonTeams] = useState<Record<string, PersonTeam[]>>({})
   const [teamsLoading, setTeamsLoading] = useState<Record<string, boolean>>({})
   const [teamsFailed, setTeamsFailed] = useState<Record<string, boolean>>({})
 
   // Search/filter state
   const [searchParams] = useSearchParams()
   const [searchTerm, setSearchTerm] = useState(() => searchParams.get('search') ?? '')
-  const [tagFilter, setTagFilter] = useState<string[]>([])
   const [teamFilter, setTeamFilter] = useState<number | null>(null)
 
   // All teams for filter dropdown
@@ -77,18 +79,11 @@ const PeopleManagement = () => {
   // Expanded card state
   const [expandedIdentifier, setExpandedIdentifier] = useState<string | null>(null)
 
-  // Collect all unique tags from people for the filter (memoized to avoid recomputing on every render)
-  const allTags = useMemo(
-    () => Array.from(new Set(people.flatMap(p => p.tags || []))).sort(),
-    [people]
-  )
-
   const loadPeople = useCallback(async () => {
     setLoading(true)
     try {
       let data = await listPeople({
         search: debouncedSearchTerm || undefined,
-        tags: tagFilter.length > 0 ? tagFilter : undefined,
         limit: PAGE_LIMIT,
       })
       setCapped(data.length >= PAGE_LIMIT)
@@ -101,13 +96,14 @@ const PeopleManagement = () => {
       }
 
       setPeople(data)
-      setError(null)
+      setLoadError(null)
+      setLoaded(true)
     } catch (e) {
-      setError(e instanceof Error ? e.message : 'Failed to load people')
+      setLoadError(e instanceof Error ? e.message : 'Failed to load people')
     } finally {
       setLoading(false)
     }
-  }, [listPeople, listMembers, debouncedSearchTerm, tagFilter, teamFilter])
+  }, [listPeople, listMembers, debouncedSearchTerm, teamFilter])
 
   useEffect(() => {
     loadPeople()
@@ -308,8 +304,11 @@ const PeopleManagement = () => {
           + (capped ? `, from the first ${PAGE_LIMIT} loaded; search to find others` : '')}
         actions={<Button variant="primary" onClick={() => setShowCreateModal(true)}>New person</Button>}
         width="default"
-        loading={loading && people.length === 0}
+        loading={!loaded && !loadError}
+        error={loaded ? null : loadError}
+        onRetry={() => { setLoadError(null); loadPeople() }}
       >
+        {loadError && <Notice tone="error" onRetry={loadPeople}>{loadError}</Notice>}
         {error && <Notice tone="error" onDismiss={() => setError(null)}>{error}</Notice>}
         {notice}
 
@@ -339,13 +338,12 @@ const PeopleManagement = () => {
               ))}
             </Select>
           )}
-          {allTags.length > 0 && (
-            <MultiSelect options={allTags} value={tagFilter} onChange={setTagFilter} placeholder="Any tag" aria-label="Filter by tag" className="sm:w-64" />
-          )}
         </Toolbar>
 
-        {people.length === 0 ? (
-          <EmptyState message={searchTerm || tagFilter.length > 0
+        {people.length === 0 && loading ? (
+          <LoadingState />
+        ) : people.length === 0 ? (
+          <EmptyState message={searchTerm
             ? 'No people found matching your search.'
             : 'No people tracked yet. Add your first person above.'} />
         ) : (
@@ -432,10 +430,7 @@ const PeopleManagement = () => {
               associations will be moved to the primary person. The other records will be deleted.
             </p>
 
-            <div className="mb-4">
-              <Label className="mb-2">
-                Select primary person (to keep):
-              </Label>
+            <Fieldset legend="Person to keep" hint="The others are merged into this one." className="mb-4">
               <div className="space-y-2 max-h-48 overflow-y-auto">
                 {Array.from(selectedForMerge).map(identifier => {
                   const person = people.find(p => p.identifier === identifier)
@@ -464,7 +459,7 @@ const PeopleManagement = () => {
                   )
                 })}
               </div>
-            </div>
+            </Fieldset>
 
             <Notice tone="warning" className="mb-4">
               <div className="flex items-start gap-2">

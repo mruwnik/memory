@@ -5,6 +5,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from memory.common import settings
 from memory.common.settings import (
     OAUTH_REDIRECT_DEFAULTS,
     build_redirect_allowlist,
@@ -58,14 +59,6 @@ def test_secret_env_strips_file_whitespace(monkeypatch, tmp_path):
 
 def test_build_redirect_allowlist_empty_returns_defaults():
     assert build_redirect_allowlist("") == OAUTH_REDIRECT_DEFAULTS
-
-
-@pytest.mark.parametrize(
-    "origin",
-    ["http://localhost", "http://127.0.0.1", "https://claude.ai", "https://claude.com", "https://chatgpt.com", "https://grok.com"],
-)
-def test_build_redirect_allowlist_allows_loopback_and_hosted_connectors_unconfigured(origin):
-    assert origin in build_redirect_allowlist("")
 
 
 def test_build_redirect_allowlist_adds_origin_to_defaults():
@@ -274,3 +267,16 @@ def test_an_out_of_range_notes_sync_interval_refuses_to_start(capsys, interval):
 @pytest.mark.parametrize("interval", [None, 60, 24 * 60 * 60])
 def test_an_in_range_notes_sync_interval_starts(interval):
     require_settings(SimpleNamespace(**{**COMPLETE_SETTINGS, "NOTES_SYNC_INTERVAL": interval}), "worker")
+
+
+def test_every_storage_dir_is_in_the_registry():
+    names = {name for name in vars(settings) if name.endswith(("_STORAGE_DIR", "_SPOOL_DIR"))}
+
+    assert names - {"FILE_STORAGE_DIR"} == set(settings.STORAGE_DIRS)
+
+
+@pytest.mark.parametrize("name", ["SLACK_STORAGE_DIR", "DISCORD_STORAGE_DIR", "SESSIONS_STORAGE_DIR"])
+def test_chat_attachments_and_session_transcripts_are_backed_up_encrypted(name):
+    storage = settings.STORAGE_DIRS[name]
+
+    assert (storage.path in settings.storage_dirs, storage.path in settings.PRIVATE_DIRS) == (True, True)

@@ -5,7 +5,7 @@ import logging
 from datetime import datetime
 from typing import Any, Generator, TYPE_CHECKING
 
-from .core import UNREADABLE
+from .core import UNREADABLE, GithubQueryError
 from .types import (
     GITHUB_API_URL,
     GithubComment,
@@ -552,7 +552,9 @@ class IssuesMixin(GithubClientCore if TYPE_CHECKING else object):
         query = f"""
         query($owner: String!, $repo: String!, $number: Int!) {{
           repository(owner: $owner, name: $repo) {{
+            id
             {field}(number: $number) {{
+              repository {{ id }}
               {fragment}
             }}
           }}
@@ -568,7 +570,11 @@ class IssuesMixin(GithubClientCore if TYPE_CHECKING else object):
             return None
         # repository.<field>
         data = self.checked(f"{owner}/{repo}", data, errors, item_depth=2)
-        return self._extract_nested(data, "repository", field)
+        item = self._extract_nested(data, "repository", field)
+        # An issue transferred away may still answer to its old number, from its new repo.
+        if item and self._extract_nested(item, "repository", "id") != self._extract_nested(data, "repository", "id"):
+            return None
+        return item
 
     def _map_change_type(self, change_type: str) -> str:
         """Map GraphQL PullRequestFileChangeType to REST status."""
@@ -866,6 +872,9 @@ class IssuesMixin(GithubClientCore if TYPE_CHECKING else object):
 
         Returns:
             Dict mapping each (number, kind) to True if exists, False otherwise
+
+        Raises:
+            GithubQueryError: GitHub gave no answer for the repository itself.
         """
         if not items:
             return {}
@@ -893,15 +902,22 @@ class IssuesMixin(GithubClientCore if TYPE_CHECKING else object):
             operation_name="check_items_exist_batch",
         )
 
-        results: dict[tuple[int, str], bool] = {}
-        repo_data = self._extract_nested(data, "repository") or {}
+        # Orphan verification deletes what this calls missing, so only an item
+        # GitHub named NOT_FOUND inside a repository it answered for is missing.
+        # Anything else (no answer, the repo refused or gone) raises.
+        gone = [
+            e for e in errors or []
+            if e.get("type") == "NOT_FOUND" and len(e.get("path") or []) == 2
+        ]
+        repo_name = f"{owner}/{repo}"
+        repo_data = self.checked(repo_name, data, [e for e in errors or [] if e not in gone]).get("repository")
+        if repo_data is None:
+            raise GithubQueryError(f"GitHub didn't answer for {repo_name}")
 
-        for number, kind in items:
-            alias = f"item_{number}_{kind}"
-            item_data = repo_data.get(alias)
-            results[(number, kind)] = item_data is not None and item_data.get("id") is not None
-
-        return results
+        return {
+            (number, kind): (repo_data.get(f"item_{number}_{kind}") or {}).get("id") is not None
+            for number, kind in items
+        }
 
     def get_label_ids(self, owner: str, repo: str, label_names: list[str]) -> list[str]:
         """Resolve label names to GraphQL node IDs."""
@@ -1029,7 +1045,7 @@ class IssuesMixin(GithubClientCore if TYPE_CHECKING else object):
             )
             if response.ok:
                 data = response.json()
-                logger.info(f"Created milestone '{title}' in {owner}/{repo} (#{data.get('number')})")
+                logger.info(f"Created milestone #{data.get('number')} in {owner}/{repo}")
                 return data
             else:
                 logger.error("Failed to create milestone: HTTP %s", response.status_code)
@@ -1046,7 +1062,7 @@ class IssuesMixin(GithubClientCore if TYPE_CHECKING else object):
         *,
         title: str | None = None,
         description: str | None = None,
-        due_on: str | None = UNCHANGED,  # type: ignore[assignment]
+        due_on: str | None = UNCHANGED,
         state: str | None = None,
     ) -> dict[str, Any] | None:
         """Update an existing GitHub milestone.

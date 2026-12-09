@@ -122,94 +122,60 @@ def weekly_recurring_event(db_session, calendar_account) -> CalendarEvent:
 # =============================================================================
 
 
-def test_parse_date_range_with_both_dates():
-    """Test parsing with both start and end date provided."""
-    start, end = parse_date_range("2024-01-15", "2024-01-20")
-
-    assert start.year == 2024
-    assert start.month == 1
-    assert start.day == 15
-    assert end.day == 20
+def utc(*args) -> datetime:
+    return datetime(*args, tzinfo=timezone.utc)
 
 
-def test_parse_date_range_with_iso_format():
-    """Test parsing with full ISO format."""
-    start, end = parse_date_range(
-        "2024-01-15T10:00:00Z",
-        "2024-01-20T18:00:00Z"
-    )
-
-    assert start.hour == 10
-    assert end.hour == 18
-
-
-def test_parse_date_range_with_timezone():
-    """Test parsing with timezone offset."""
-    start, end = parse_date_range(
-        "2024-01-15T10:00:00+00:00",
-        "2024-01-20T18:00:00+00:00"
-    )
-
-    assert start.tzinfo is not None
-    assert end.tzinfo is not None
-
-
-def test_parse_date_range_defaults_to_now():
-    """Test that start defaults to now when not provided."""
-    before = datetime.now(timezone.utc)
-    start, end = parse_date_range(None, None, days=7)
-    after = datetime.now(timezone.utc)
-
-    assert before <= start <= after
-    assert end > start
-
-
-def test_parse_date_range_uses_days():
-    """Test that days parameter is used for end date."""
-    start, end = parse_date_range("2024-01-15", None, days=10)
-
-    assert start.day == 15
-    expected_end = start + timedelta(days=10)
-    assert end.day == expected_end.day
+LA = "America/Los_Angeles"
 
 
 @pytest.mark.parametrize(
-    "start_date, end_date",
+    "start_date, end_date, tz, expected",
     [
-        ("2024-01-15", "2024-01-20"),
-        ("2024-01-15T09:00:00", None),
-        ("2024-01-15", "2024-01-20T18:00:00Z"),
+        # A bare date is that whole day on the user's calendar.
+        ("2026-12-09", "2026-12-09", LA, (utc(2026, 12, 9, 8), utc(2026, 12, 10, 8))),
+        ("2026-12-09", "2026-12-10", LA, (utc(2026, 12, 9, 8), utc(2026, 12, 11, 8))),
+        ("2024-01-15", "2024-01-20", "UTC", (utc(2024, 1, 15), utc(2024, 1, 21))),
+        ("2026-12-09", None, "Asia/Tokyo", (utc(2026, 12, 8, 15), utc(2026, 12, 15, 15))),
+        # A time without an offset is the user's wall clock.
+        ("2026-12-09T17:00:00", "2026-12-09T18:00:00", LA, (utc(2026, 12, 10, 1), utc(2026, 12, 10, 2))),
+        ("2026-12-09T17:00:00Z", "2026-12-09T18:00:00+01:00", LA, (utc(2026, 12, 9, 17), utc(2026, 12, 9, 17))),
     ],
 )
-def test_parse_date_range_naive_input_is_utc(start_date, end_date):
-    start, end = parse_date_range(start_date, end_date)
+def test_parse_date_range_reads_dates_and_times_on_the_users_clock(start_date, end_date, tz, expected):
+    assert parse_date_range(start_date, end_date, tz=tz) == expected
 
-    assert (start.tzinfo, end.tzinfo) == (timezone.utc, timezone.utc)
+
+def test_parse_date_range_defaults_to_now(monkeypatch):
+    monkeypatch.setattr(calendar, "now_utc", lambda: utc(2026, 12, 9, 18))
+
+    assert parse_date_range(None, None, days=7, tz=LA) == (utc(2026, 12, 9, 18), utc(2026, 12, 16, 18))
 
 
 def test_get_events_in_range_date_only_range_expands_recurring(
     db_session, recurring_event
 ):
-    start, end = parse_date_range("2024-01-15", "2024-01-17")
+    start, end = parse_date_range("2024-01-15", "2024-01-17", tz="UTC")
 
     events = get_events_in_range(db_session, start, end, access_filter=None)
 
     assert [e["start_time"] for e in events] == [
         "2024-01-15T09:00:00+00:00",
         "2024-01-16T09:00:00+00:00",
+        "2024-01-17T09:00:00+00:00",
     ]
 
 
 def test_parse_date_range_invalid_start_date():
     """Test error on invalid start date."""
     with pytest.raises(ValueError, match="Invalid start_date"):
-        parse_date_range("not-a-date", None)
+        parse_date_range("not-a-date", None, tz="UTC")
 
 
 def test_parse_date_range_invalid_end_date():
     """Test error on invalid end date."""
     with pytest.raises(ValueError, match="Invalid end_date"):
-        parse_date_range("2024-01-15", "not-a-date")
+        parse_date_range("2024-01-15", "not-a-date", tz="UTC")
 
 
 # =============================================================================
@@ -908,6 +874,55 @@ def test_event_to_dict_no_end_time():
 # =============================================================================
 # Tests for get_events_in_range
 # =============================================================================
+
+
+def calendar_event(db, account, title, start, end, all_day=False, rule=None):
+    event = CalendarEvent(
+        modality="calendar",
+        sha256=title.encode().ljust(32, b"-"),
+        event_title=title,
+        start_time=start,
+        end_time=end,
+        all_day=all_day,
+        calendar_account_id=account.id,
+        recurrence_rule=rule,
+    )
+    db.add(event)
+    db.commit()
+    return event
+
+
+@pytest.mark.parametrize(
+    "range_start, range_end, expected",
+    [
+        # 10:05 on 9 December in Los Angeles: the meeting under way, today's
+        # all-day events, and the conference that began on Monday.
+        (
+            utc(2026, 12, 9, 18, 5),
+            utc(2026, 12, 10, 8),
+            ["holiday 9th", "conference", "standup", "meeting"],
+        ),
+        # 9 December in Los Angeles is 08:00Z on the 9th to 08:00Z on the 10th;
+        # the all-day events are dates on that calendar, not UTC instants.
+        (utc(2026, 12, 9, 8), utc(2026, 12, 10, 8), ["holiday 9th", "conference", "standup", "meeting"]),
+        (utc(2026, 12, 10, 8), utc(2026, 12, 11, 8), ["holiday 10th", "conference", "standup"]),
+    ],
+)
+def test_get_events_in_range_lists_what_overlaps_the_range_on_the_users_calendar(
+    db_session, calendar_account, range_start, range_end, expected
+):
+    a = calendar_account
+    calendar_event(db_session, a, "holiday 9th", utc(2026, 12, 9), utc(2026, 12, 10), all_day=True)
+    calendar_event(db_session, a, "holiday 10th", utc(2026, 12, 10), utc(2026, 12, 11), all_day=True)
+    calendar_event(db_session, a, "conference", utc(2026, 12, 7, 16), utc(2026, 12, 11, 1))
+    calendar_event(db_session, a, "meeting", utc(2026, 12, 9, 18), utc(2026, 12, 9, 19))
+    calendar_event(db_session, a, "standup", utc(2026, 12, 1, 18), utc(2026, 12, 1, 18, 30), rule="FREQ=DAILY")
+    calendar_event(db_session, a, "yesterday", utc(2026, 12, 8, 18), utc(2026, 12, 8, 19))
+
+    events = get_events_in_range(db_session, range_start, range_end, access_filter=None, tz=LA)
+
+    assert sorted(e["event_title"] for e in events) == sorted(expected)
+
 
 
 def test_get_events_in_range_simple(db_session, simple_event):

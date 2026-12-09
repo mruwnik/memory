@@ -64,6 +64,7 @@ describe('NotesPanel', () => {
   it('sets up an https remote with a write-only token', async () => {
     scopes = ['*']
     getNotesSource.mockResolvedValue(source({ git: git() }))
+    setUpNotesGit.mockResolvedValue(source({ git: git({ remote_url: 'https://git.example.com/me/notes.git', has_repo: true }) }))
     const { user } = renderWithUser(<NotesPanel />)
 
     await user.type(await screen.findByLabelText('Remote URL'), 'https://git.example.com/me/notes.git')
@@ -170,6 +171,39 @@ it.each([null, 1])('selects a database SSH key owned by %s and saves host trust 
   expect(screen.getByRole('button', { name: 'Save and sync' })).toBeEnabled()
 })
 
+
+it('keeps the SSH key choice and loads keys once while the remote is typed, and opens key management in a new tab', async () => {
+  scopes = ['*']
+  listKeys.mockResolvedValue([{ id: 7, name: 'My key', user_id: 1, public_key: 'ssh-ed25519 identity' }])
+  getNotesSource.mockResolvedValue(source({ git: git() }))
+  const { user } = renderWithUser(<NotesPanel />)
+  await screen.findByRole('option', { name: 'My key' })
+  await user.selectOptions(screen.getByLabelText('SSH key'), '7')
+
+  await user.type(screen.getByLabelText('Remote URL'), 'git@example.com:notes.git')
+
+  expect(screen.getByLabelText('SSH key')).toHaveValue('7')
+  expect(listKeys).toHaveBeenCalledTimes(1)
+  expect(screen.getByRole('link', { name: /Import or manage SSH keys/ })).toHaveAttribute('target', '_blank')
+})
+
+it('shows a saved remote\'s trusted host keys only while that remote is in the field', async () => {
+  scopes = ['*']
+  const saved = 'git@github.com:me/notes.git'
+  getNotesSource.mockResolvedValue(source({ git: git({ remote_url: saved, ssh: { key_id: 7, public_key: 'ssh-ed25519 identity', remote_url: saved, host_keys: 'ssh-ed25519 host' } }) }))
+  const { user } = renderWithUser(<NotesPanel />)
+  const remote = await screen.findByLabelText('Remote URL')
+  expect(screen.getByLabelText('Trusted SSH host keys')).toHaveValue('ssh-ed25519 host')
+
+  await user.clear(remote)
+  await user.type(remote, 'git@example.com:other.git')
+  expect(screen.getByLabelText('Trusted SSH host keys')).toHaveValue('')
+  expect(screen.getByRole('button', { name: 'Save SSH configuration' })).toBeDisabled()
+
+  await user.clear(remote)
+  await user.type(remote, saved)
+  expect(screen.getByLabelText('Trusted SSH host keys')).toHaveValue('ssh-ed25519 host')
+})
 
 it('probes without saving trust and saves only after confirmation', async () => {
   scopes = ['*']

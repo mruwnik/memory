@@ -1,4 +1,5 @@
 import logging
+from datetime import datetime, timezone
 
 import pytest
 
@@ -7,7 +8,10 @@ from memory.common.beeper import BeeperClient
 from memory.common.celery_app import SYNC_BEEPER_ACCOUNT, SYNC_BEEPER_CHAT
 from memory.common.db.models import BeeperAccount, BeeperChat, BeeperNetwork, HumanUser
 from memory.common.db.models.beeper import BACKFILL_MAX_STALLS
+from memory.common.db.models.events import ITEM, REMOVED, Event
+from memory.common.db.models.source_items import BeeperMessage
 from memory.common.db.models.sources import Project
+from tests.conftest import unique_sha256
 from tests.memory.fake_beeper import HOMESERVER, URL, FakeBeeperServer
 
 EMAIL = "me@example.com"
@@ -170,6 +174,27 @@ def test_delete_signs_out_and_removes_the_account(client, db_session, fake_beepe
     assert response.json()["signed_out"] is True
     assert not fake_beeper.signed_in
     assert db_session.get(BeeperAccount, account_id) is None
+
+
+def test_delete_writes_a_removed_event_for_each_message(client, db_session, fake_beeper):
+    # Messages go by database cascade, which the ORM's removed-event hook never sees.
+    account_id = sign_in(client, fake_beeper)
+    network_id = client.post(f"/beeper/accounts/{account_id}/refresh").json()[1]["id"]
+    chat = BeeperChat(network_id=network_id, chat_id="!c:beeper.local")
+    db_session.add(chat)
+    db_session.flush()
+    message = BeeperMessage(
+        sha256=unique_sha256("bm"), modality="message", chat_id=chat.id, message_id="m1", sent_at=datetime.now(timezone.utc)
+    )
+    db_session.add(message)
+    db_session.commit()
+    message_id = message.id
+    db_session.expunge(message)
+
+    client.delete(f"/beeper/accounts/{account_id}")
+
+    removed = db_session.query(Event.item_id).filter(Event.kind == ITEM, Event.action == REMOVED)
+    assert [i for (i,) in removed] == [message_id]
 
 
 def test_refresh_records_networks_with_the_collect_default(client, db_session, fake_beeper):

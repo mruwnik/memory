@@ -11,17 +11,16 @@ import re
 
 from sqlalchemy import func, text
 
-from memory.api.search.embeddings import require_access_filter
+from memory.api.search.embeddings import require_access_filter, run_search_io
 from memory.api.search.filters import (
     FILTER_REGISTRY,
     SPECIAL_FILTER_KEYS,
     apply_content_filters_sql,
     reject_unknown_filter_keys,
 )
-from memory.api.search.types import SearchFilters
-from memory.common import extract
+from memory.api.search.types import SearchFilters, max_merge
 from memory.common.access_control import apply_access_filter_to_query
-from memory.common.db.connection import make_session
+from memory.common.db.connection import limit_statement_time, make_session
 from memory.common.db.models import Chunk, SourceItem
 
 # BM25 accepts every logical filter: the declarative registry plus the
@@ -81,10 +80,11 @@ async def search_bm25(
     modalities: set[str],
     limit: int = 10,
     filters: SearchFilters | None = None,
+    timeout: float = 10,
 ) -> dict[str, float]:
     """:func:`run_bm25_query` off the event loop, so its blocking DB query
     can't stall the loop (and the ``wait_for`` timers of concurrent stages)."""
-    return await asyncio.to_thread(run_bm25_query, query, modalities, limit, filters)
+    return await run_search_io(run_bm25_query, query, modalities, limit, filters, timeout)
 
 
 def run_bm25_query(
@@ -92,6 +92,7 @@ def run_bm25_query(
     modalities: set[str],
     limit: int = 10,
     filters: SearchFilters | None = None,
+    timeout: float = 10,
 ) -> dict[str, float]:
     """
     Search chunks using PostgreSQL full-text search.
@@ -116,6 +117,8 @@ def run_bm25_query(
         return {}
 
     with make_session() as db:
+        # A broad prefix query ranks every match and can outlast the search
+        limit_statement_time(db, timeout)
         # Build the base query with full-text search
         # ts_rank returns a relevance score based on term frequency
         rank_expr = func.ts_rank(
@@ -174,7 +177,7 @@ def run_bm25_query(
 
 
 async def search_bm25_chunks(
-    data: list[extract.DataChunk],
+    queries: list[str],
     modalities: set[str] | None = None,
     limit: int = 10,
     filters: SearchFilters | None = None,
@@ -183,7 +186,7 @@ async def search_bm25_chunks(
     """
     Search chunks using PostgreSQL full-text search.
 
-    Runs separate searches for each data chunk and merges results,
+    Runs a separate search for each query and merges results,
     similar to how embedding search handles multiple query variants.
 
     ``filters`` MUST carry an ``access_filter`` key (use ``None`` for
@@ -195,11 +198,6 @@ async def search_bm25_chunks(
     filters = require_access_filter(filters, "search_bm25_chunks")
     if modalities is None:
         modalities = set()
-    # Extract query strings from each data chunk
-    queries = [
-        " ".join(c for c in chunk.data if isinstance(c, str))
-        for chunk in data
-    ]
     queries = [q.strip() for q in queries if q.strip()]
 
     if not queries:
@@ -207,7 +205,7 @@ async def search_bm25_chunks(
 
     # Run separate searches for each query in parallel
     async def run_search(query: str) -> dict[str, float]:
-        return await search_bm25(query, modalities, limit, filters)
+        return await search_bm25(query, modalities, limit, filters, timeout)
 
     try:
         results = await asyncio.wait_for(
@@ -217,13 +215,4 @@ async def search_bm25_chunks(
     except asyncio.TimeoutError:
         return {}
 
-    # Merge results - take max score for each chunk across all queries
-    merged: dict[str, float] = {}
-    for result in results:
-        if isinstance(result, BaseException):
-            continue
-        for chunk_id, score in result.items():
-            if chunk_id not in merged or score > merged[chunk_id]:
-                merged[chunk_id] = score
-
-    return merged
+    return max_merge(r for r in results if not isinstance(r, BaseException))

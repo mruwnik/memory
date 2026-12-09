@@ -87,24 +87,13 @@ def _mock_mcp_modules(monkeypatch):
             else:
                 sys.modules[name] = original
 
-from memory.common.db import connection as db_connection  # noqa: E402
 from memory.common.db.models import EmailAccount, UserSession  # noqa: E402
 from memory.common.db.models.users import HumanUser  # noqa: E402
 
 
-def get_fn(tool):  # type: ignore[no-untyped-def]
+def get_fn(tool):
     """Extract underlying function from FunctionTool if wrapped, else return as-is."""
     return getattr(tool, "fn", tool)
-
-
-@pytest.fixture(autouse=True)
-def reset_db_cache():
-    """Reset the cached database engine between tests."""
-    db_connection._engine = None
-    db_connection._session_factory = None
-    yield
-    db_connection._engine = None
-    db_connection._session_factory = None
 
 
 @pytest.fixture

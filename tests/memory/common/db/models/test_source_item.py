@@ -490,6 +490,24 @@ def test_assigning_access_control_marks_the_payload_stale_only_on_change(
     assert item.access_payload_stale is stale
 
 
+@pytest.mark.parametrize("change", ["append", "remove", "assign"])
+def test_changing_people_marks_the_payload_stale(db_session: Session, change):
+    alice, bob = Person(identifier="alice-s", display_name="Alice"), Person(identifier="bob-s", display_name="Bob")
+    item = SourceItem(sha256=unique_sha256(), content="x", modality="email", people=[alice])
+    db_session.add_all([item, bob])
+    db_session.commit()
+    item.access_payload_stale = False
+    db_session.commit()
+
+    {
+        "append": lambda: item.people.append(bob),
+        "remove": lambda: item.people.remove(alice),
+        "assign": lambda: setattr(item, "people", [bob]),
+    }[change]()
+
+    assert item.access_payload_stale is True
+
+
 @pytest.mark.parametrize("meanwhile, stale", [("basic", False), ("internal", True)])
 def test_embed_stored_leaves_the_payload_stale_if_access_moved_meanwhile(
     db_session: Session, meanwhile, stale
@@ -922,13 +940,13 @@ class _FakeMessage:
     # Bind the real methods off SourceItem so we test the actual algorithm,
     # not a hand-rolled clone.
     def resolve_access_control(self):
-        return SourceItem.resolve_access_control(self)  # type: ignore[arg-type]
+        return SourceItem.resolve_access_control(self)  # pyright: ignore[reportArgumentType]
 
     def resolve_creator_id(self):
-        return SourceItem.resolve_creator_id(self)  # type: ignore[arg-type]
+        return SourceItem.resolve_creator_id(self)  # pyright: ignore[reportArgumentType]
 
     def apply_inherited_access_control(self):
-        return SourceItem.apply_inherited_access_control(self)  # type: ignore[arg-type]
+        return SourceItem.apply_inherited_access_control(self)  # pyright: ignore[reportArgumentType]
 
 
 class _FakeSource:

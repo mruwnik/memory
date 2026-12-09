@@ -1,5 +1,5 @@
 import { Link } from 'react-router-dom'
-import { DEFAULT_KEY_DAILY_CAP_USD, providerName, type AgentSpec, type Catalog, type ProviderKey } from '@/hooks/useAgents'
+import { providerName, type AgentSpec, type Catalog, type ProviderKey } from '@/hooks/useAgents'
 import { Field, Notice, Select } from '@/components/shared/ui'
 import { formatCost } from '@/utils/format'
 
@@ -37,7 +37,7 @@ export function KeyPicker({ value, catalog, onChange }: {
   const { ceilings } = catalog
   const keyCap = key?.max_cost_usd_per_day
     ? `${formatCost(key.max_cost_usd_per_day)}/day`
-    : `${formatCost(DEFAULT_KEY_DAILY_CAP_USD)}/day unless this agent sets one`
+    : `${formatCost(ceilings.default_user_key_daily_cost_usd)}/day unless this agent sets one`
   const note = key && `Runs pay with your key '${key.label}'. This agent's caps and the key's daily cap (${keyCap}) apply. Without a max $ per run, a run stops at ${formatCost(ceilings.default_user_key_run_cost_usd)}.`
 
   return (

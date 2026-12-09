@@ -10,6 +10,7 @@ Multi-user design:
 
 import hashlib
 import hmac
+import html
 import json
 import logging
 import re
@@ -17,7 +18,7 @@ import secrets
 import threading
 import time
 from datetime import datetime, timedelta, timezone
-from typing import Annotated, Any, Literal
+from typing import Annotated, Any, Literal, cast
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.responses import HTMLResponse, PlainTextResponse, Response
@@ -28,9 +29,11 @@ from sqlalchemy.orm import Session
 from sqlalchemy.orm.attributes import set_committed_value
 
 from memory.api.auth import (
-    assert_project_membership,
+    apply_set_fields,
     get_interactive_user,
+    placement_checked,
     resolve_user_filter,
+    tree_chains,
 )
 from memory.api.https_url import HttpsUrl, require_chat_url
 from memory.api.request_body import read_request_body_with_cap
@@ -54,8 +57,10 @@ from memory.common.celery_app import (
     UPDATE_SLACK_REACTIONS,
 )
 from memory.common.celery_app import app as celery_app
+from memory.common.crypto import same_secret
 from memory.common.db.connection import get_session
-from memory.common.db.models import User
+from memory.common.db.upsert import add_or_find
+from memory.common.db.models import OAuthClientState, User
 from memory.common.db.models.events import NO_ITEM_TYPE, NOT_COLLECTED, REJECTED, STORED, record_raw_event
 from memory.common.db.models.slack import (
     DEFAULT_SLACK_API_BASE_URL,
@@ -70,18 +75,21 @@ from memory.common.db.models.source_items import SlackMessage
 from memory.common.encryption import decrypt_value
 from memory.common.identity import link_proven_person
 from memory.common.oauth_client import (
+    consume_state,
     generate_state,
     log_corr_id,
-    sign_state,
     store_state,
-    validate_and_consume_state,
 )
 from memory.common.push_health import push_stale
 from memory.common.safe_http import public_http_client
 from memory.common.slack import (
+    SlackAPIError,
+    SlackClient,
     is_public_channel,
     is_slack_ts,
     member_channel_ids,
+    revoke_slack_token,
+    slack_client_for,
     user_has_workspace_membership,
     user_in_channel,
     user_manages_workspace,
@@ -500,18 +508,15 @@ def _resolve_callback_app(db: Session, slack_app_id: int, user: User) -> SlackAp
 
 
 def _consume_oauth_state(db: Session, state: str, user: User) -> None:
-    """Validate the OAuth state row + signature + one-time consumption, and
-    confirm the authenticated session matches the user the state was issued
-    for (CSRF binding fix a5c9746d). Raises 400 / 403 on mismatch."""
-    state_user_id = validate_and_consume_state(db, state, "slack")
-    if not state_user_id:
-        raise HTTPException(
-            status_code=400, detail="Invalid or expired state parameter"
-        )
-    if user.id != state_user_id:
+    """Consume the one-time OAuth state, which must have been issued to this
+    session's user (CSRF binding). Raises 400 / 403 otherwise."""
+    if consume_state(db, state, "slack", cast(int, user.id)):
+        return
+    if db.query(OAuthClientState.id).filter_by(state=state, provider="slack").first():
         raise HTTPException(
             status_code=403, detail="OAuth state was issued for a different session"
         )
+    raise HTTPException(status_code=400, detail="Invalid or expired state parameter")
 
 
 OAUTH_ERROR_CODE = re.compile(r"^[a-z0-9_]{1,64}$")
@@ -581,13 +586,12 @@ def _persist_oauth_credentials(
     """Upsert the SlackWorkspace + SlackUserCredentials row from a successful
     Slack token-exchange response. Computes token expiry with a 5-minute
     buffer, splits scopes, stores encrypted access/refresh tokens."""
-    workspace = db.get(SlackWorkspace, team_id)
-    if workspace is None:
-        workspace = SlackWorkspace(id=team_id, name=team_name, owner_id=user.id)
-        db.add(workspace)
-        db.flush()
-    else:
-        workspace.name = team_name
+    workspace = db.get(SlackWorkspace, team_id) or add_or_find(
+        db,
+        SlackWorkspace(id=team_id, name=team_name, owner_id=user.id),
+        lambda: db.get(SlackWorkspace, team_id),
+    )[0]
+    workspace.name = team_name
 
     token_expires_at = None
     expires_in = authed_user.get("expires_in")
@@ -596,22 +600,22 @@ def _persist_oauth_credentials(
             microsecond=0
         ) + timedelta(seconds=expires_in - 300)
 
-    creds = (
-        db.query(SlackUserCredentials)
-        .filter(
-            SlackUserCredentials.slack_app_id == slack_app.id,
-            SlackUserCredentials.workspace_id == team_id,
-            SlackUserCredentials.user_id == user.id,
+    def find_creds() -> SlackUserCredentials | None:
+        return (
+            db.query(SlackUserCredentials)
+            .filter(
+                SlackUserCredentials.slack_app_id == slack_app.id,
+                SlackUserCredentials.workspace_id == team_id,
+                SlackUserCredentials.user_id == user.id,
+            )
+            .first()
         )
-        .first()
-    )
-    if creds is None:
-        creds = SlackUserCredentials(
-            slack_app_id=slack_app.id,
-            workspace_id=team_id,
-            user_id=user.id,
-        )
-        db.add(creds)
+
+    creds = find_creds() or add_or_find(
+        db,
+        SlackUserCredentials(slack_app_id=slack_app.id, workspace_id=team_id, user_id=user.id),
+        find_creds,
+    )[0]
 
     creds.access_token = authed_user["access_token"]
     creds.refresh_token = authed_user.get("refresh_token")
@@ -664,11 +668,36 @@ def _render_oauth_complete_html(
     return HTMLResponse(content=html_content)
 
 
+def script_json(value: object) -> str:
+    """JSON for a <script> block: a `</script>` inside a string can't end the block."""
+    return json.dumps(value).replace("<", "\\u003c")
+
+
+def render_oauth_failed_html(user_id: int, status_code: int, reason: str) -> HTMLResponse:
+    """The popup's page for a failed callback: tells the wizard why, on the channel it listens on."""
+    html_content = f"""
+    <!DOCTYPE html>
+    <html>
+    <head><title>Slack authorization failed</title></head>
+    <body>
+        <p>Slack authorization failed: {html.escape(reason)}</p>
+        <p>Close this window and press Authorize workspace in Memory to try again.</p>
+        <script>
+            const channel = new BroadcastChannel({script_json(f"slack-oauth-{user_id}")});
+            channel.postMessage({{ type: 'oauth-failed', reason: {script_json(reason)} }});
+            channel.close();
+        </script>
+    </body>
+    </html>
+    """
+    return HTMLResponse(content=html_content, status_code=status_code)
+
+
 @router.get("/callback/{slack_app_id}")
 async def slack_callback_for_app(
     slack_app_id: int,
-    code: str = Query(...),
-    state: str = Query(...),
+    code: str | None = Query(None),
+    state: str | None = Query(None),
     error: str | None = Query(None),
     user: User = Depends(get_interactive_user),
     db: Session = Depends(get_session),
@@ -680,16 +709,28 @@ async def slack_callback_for_app(
     credentials. State is bound to the user's session (CSRF fix
     a5c9746d). Stored credentials carry the path's ``slack_app_id``.
     """
+    try:
+        return await complete_slack_callback(slack_app_id, code, state, error, user, db)
+    except HTTPException as e:
+        # The popup is a page, not an API client: say what failed there and to the wizard.
+        return render_oauth_failed_html(user.id, e.status_code, str(e.detail))
+
+
+async def complete_slack_callback(
+    slack_app_id: int, code: str | None, state: str | None, error: str | None, user: User, db: Session
+) -> HTMLResponse:
     logger.info(
         f"Slack OAuth callback received (multi-app): slack_app_id={slack_app_id}, "
         f"code_corr={log_corr_id(code)}, "
-        f"state_corr={log_corr_id(state)}, len={len(state)}, error={oauth_error_code(error)}"
+        f"state_corr={log_corr_id(state)}, len={len(state or "")}, error={oauth_error_code(error)}"
     )
 
     if error:
         error_code = oauth_error_code(error)
         logger.warning(f"Slack OAuth error from provider: {error_code}")
         raise HTTPException(status_code=400, detail=f"OAuth error: {error_code}")
+    if not code or not state:
+        raise HTTPException(status_code=400, detail="Slack sent no authorization code")
 
     slack_app = _resolve_callback_app(db, slack_app_id, user)
     require_chat_url(slack_app.token_url, user)
@@ -775,18 +816,14 @@ def update_workspace(
     charges the caller; the new owner picks a key."""
     workspace = get_workspace_for_settings(db, workspace_id, user)
 
-    if updates.collect_messages is not None:
-        workspace.collect_messages = updates.collect_messages
-    if updates.event_reconcile_interval_seconds is not None:
-        workspace.event_reconcile_interval_seconds = updates.event_reconcile_interval_seconds
-    if updates.sync_interval_seconds is not None:
-        workspace.sync_interval_seconds = updates.sync_interval_seconds
-    if "project_id" in updates.model_fields_set:
-        if updates.project_id is not None:
-            assert_project_membership(db, user, updates.project_id)
-        workspace.project_id = updates.project_id
-    if updates.sensitivity is not None:
-        workspace.sensitivity = updates.sensitivity
+    apply_set_fields(
+        workspace, updates, ("collect_messages", "event_reconcile_interval_seconds", "sync_interval_seconds")
+    )
+    with placement_checked(db, user, tree_chains(workspace, workspace.channels)):
+        if "project_id" in updates.model_fields_set:
+            workspace.project_id = updates.project_id
+        if updates.sensitivity is not None:
+            workspace.sensitivity = updates.sensitivity
     apply_llm_key(db, user, workspace, updates.llm_key)
     if updates.owner_id is not None and updates.owner_id != workspace.owner_id:
         workspace.owner_id = connected_member_id(db, workspace.id, updates.owner_id)
@@ -806,8 +843,9 @@ def disconnect_workspace(
 ):
     """Disconnect user's credentials from a Slack workspace.
 
-    This removes ALL of the user's credentials for this workspace
-    (across every SlackApp they connected through). The workspace and
+    This revokes at Slack and removes ALL of the user's credentials for this
+    workspace (across every SlackApp they connected through); tokens_revoked
+    says whether Slack confirmed every revoke. The workspace and
     its messages are preserved if there are ingested messages (to
     avoid data loss) or if other users are still connected. A leaving
     owner no longer owns the workspace, and a key of theirs stops paying.
@@ -823,6 +861,7 @@ def disconnect_workspace(
     if not user_creds:
         raise HTTPException(status_code=404, detail="Workspace not found")
 
+    clients = revocation_clients(user_creds)
     for cred in user_creds:
         db.delete(cred)
     db.flush()
@@ -830,6 +869,7 @@ def disconnect_workspace(
     if workspace is not None:
         release_departed_members(db, workspace, {user.id})
     db.commit()
+    tokens_revoked = revoke_tokens(clients)
 
     # Check remaining users and messages
     remaining_users = (
@@ -860,7 +900,27 @@ def disconnect_workspace(
         "workspace_id": workspace_id,
         "workspace_deleted": workspace_deleted,
         "messages_preserved": message_count,
+        "tokens_revoked": tokens_revoked,
     }
+
+
+def revocation_clients(creds: list[SlackUserCredentials]) -> list[SlackClient | None]:
+    """A client per credential, taken before the rows are deleted; None where the
+    app's API URL is off the allowlist now, so there is nowhere to send a revoke."""
+    clients: list[SlackClient | None] = []
+    for cred in creds:
+        try:
+            clients.append(slack_client_for(cred, rate_limit_retries=0))
+        except SlackAPIError:
+            clients.append(None)
+    return clients
+
+
+def revoke_tokens(clients: list[SlackClient | None]) -> bool:
+    """Revoke the tokens at Slack, best effort, so a copy in a backup stops
+    working; whether every one is dead. Called after the delete commits, so a
+    failed delete never leaves a credential whose token is already dead."""
+    return all([client is not None and revoke_slack_token(client) for client in clients])
 
 
 @router.post("/workspaces/{workspace_id}/sync")
@@ -935,12 +995,11 @@ def update_channel(
 
     if "collect_messages" in updates.model_fields_set:
         channel.collect_messages = updates.collect_messages
-    if "project_id" in updates.model_fields_set:
-        if updates.project_id is not None:
-            assert_project_membership(db, user, updates.project_id)
-        channel.project_id = updates.project_id
-    if updates.sensitivity is not None:
-        channel.sensitivity = updates.sensitivity
+    with placement_checked(db, user, [[channel, channel.workspace]]):
+        if "project_id" in updates.model_fields_set:
+            channel.project_id = updates.project_id
+        if updates.sensitivity is not None:
+            channel.sensitivity = updates.sensitivity
 
     db.commit()
     db.refresh(channel)
@@ -1109,12 +1168,14 @@ def delete_slack_app(
 ) -> None:
     """Delete a SlackApp. Owner only.
 
-    Cascades to SlackUserCredentials (per the model's relationship
+    Revokes the app's user tokens at Slack, best effort, then cascades to
+    SlackUserCredentials (per the model's relationship
     cascade='all, delete-orphan'), so deleting the app also disconnects
     every workspace the app was used to authenticate. Users it leaves
     with no credential for a workspace stop owning and paying for it.
     """
     app = get_slack_app_for_owner(db, app_id, user)
+    clients = revocation_clients(list(app.user_credentials))
     disconnected: dict[str, set[int]] = {}
     for cred in app.user_credentials:
         disconnected.setdefault(cred.workspace_id, set()).add(cred.user_id)
@@ -1125,6 +1186,8 @@ def delete_slack_app(
         if workspace is not None:
             release_departed_members(db, workspace, user_ids)
     db.commit()
+    if not revoke_tokens(clients):
+        logger.warning("Slack app %s deleted with tokens Slack did not revoke", app_id)
 
 
 # ---------------------------------------------------------------------------
@@ -1188,8 +1251,7 @@ def _verify_slack_signature(
     """HMAC-SHA256 verification of the Slack request envelope.
 
     Per Slack's docs the basestring is ``v0:{timestamp}:{body}``. The
-    signature header is ``v0=<hex>``. ``hmac.compare_digest`` is used to
-    avoid timing leaks; the ``v0=`` prefix is verified explicitly.
+    signature header is ``v0=<hex>``.
     """
     if not signature_header.startswith("v0="):
         return False
@@ -1200,7 +1262,7 @@ def _verify_slack_signature(
         basestring,
         hashlib.sha256,
     ).hexdigest()
-    return hmac.compare_digest(digest, expected_hex)
+    return same_secret(digest, expected_hex)
 
 
 def app_has_workspace(db: Session, slack_app_id: int, team_id: str | None) -> bool:
@@ -1537,7 +1599,7 @@ async def slack_events(
             stored_nonce = _get_wizard_nonce(slack_app_id)
             if stored_nonce is None:
                 return _uniform_401()
-            if not hmac.compare_digest(stored_nonce, nonce_qs):
+            if not same_secret(stored_nonce, nonce_qs):
                 return _uniform_401()
 
         record("url_verification", NO_ITEM_TYPE)
@@ -1632,12 +1694,11 @@ class SlackAppNonceResponse(BaseModel):
 
 
 class SlackOAuthStateResponse(BaseModel):
-    """Signed OAuth state issued for the wizard's "Open Slack OAuth" step.
+    """OAuth state issued for the wizard's "Open Slack OAuth" step.
 
     The frontend includes ``state`` in the Slack authorize URL; Slack
-    echoes it back to ``/slack/callback/{slack_app_id}`` where
-    ``validate_and_consume_state`` checks the signature and one-time
-    use, and the authenticated user must match the state's ``user_id``.
+    echoes it back to ``/slack/callback/{slack_app_id}``, where
+    ``consume_state`` spends it once, only for the user it was issued to.
     """
 
     state: str
@@ -1740,7 +1801,7 @@ def issue_oauth_state(
     The frontend includes the returned ``state`` as the ``state=`` query
     parameter on the Slack authorize URL. Slack echoes it back to
     ``/slack/callback/{slack_app_id}`` where it's validated against the
-    stored row, signed-state HMAC, and the authenticated user.
+    stored row and the authenticated user.
 
     Owner-only. The state is bound to ``user.id`` so the callback's
     session-vs-state user check (CSRF binding) succeeds.
@@ -1749,7 +1810,7 @@ def issue_oauth_state(
     require_chat_url(app.authorize_url, user)
     raw_state = generate_state()
     store_state(db, raw_state, "slack", user.id)
-    return SlackOAuthStateResponse(state=sign_state(raw_state, user.id))
+    return SlackOAuthStateResponse(state=raw_state)
 
 
 @router.get("/apps/{app_id}/wizard-status", response_model=SlackWizardStatus)

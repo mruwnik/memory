@@ -6,6 +6,7 @@ import stat
 import uuid
 from collections import defaultdict
 from datetime import datetime, timedelta, timezone
+from email.utils import parseaddr
 from typing import Sequence, Any, cast
 
 from celery.backends.database.models import Task as CeleryTaskMeta
@@ -13,7 +14,7 @@ from qdrant_client.http.exceptions import ApiException, UnexpectedResponse
 from sqlalchemy import CursorResult, and_, delete, func, inspect as sa_inspect, or_, update
 from sqlalchemy import BigInteger, exists, literal, select
 from sqlalchemy.dialects.postgresql import insert
-from sqlalchemy.orm import Session as DBSession, aliased, contains_eager, selectinload, with_polymorphic
+from sqlalchemy.orm import Session as DBSession, aliased, defer, selectinload, with_polymorphic
 
 from memory.common import (
     collections,
@@ -38,10 +39,13 @@ from memory.common.celery_app import (
     CLEAN_CHUNK_IMAGES,
     CLEAN_COLLECTION,
     CLEAN_MAIL_HEADERS,
+    REPARSE_MAIL_BODIES,
+    LINK_MAIL_SENDERS,
     CLEANUP_EXPIRED_SESSIONS,
     LINK_USER_PEOPLE,
     DELETE_ORPHANED_SOURCE_ITEMS,
     PURGE_AGENT_RUNS,
+    RUN_AGENT,
     ROUTE_EVENTS,
     RUN_CLOCK,
     NOTIFY_FINISHED_RUNS,
@@ -49,6 +53,7 @@ from memory.common.celery_app import (
     SWEEP_DELIVERIES,
     CLEANUP_OLD_CLAUDE_SESSIONS,
     CLEANUP_OLD_TASK_RESULTS,
+    CLEAN_INCOMING_UPLOADS,
     CLEANUP_OLD_PENDING_JOBS,
     PURGE_OLD_USAGE,
     REINGEST_MISSING_CHUNKS,
@@ -57,7 +62,6 @@ from memory.common.celery_app import (
     REINGEST_EMPTY_SOURCE_ITEMS,
     REINGEST_ALL_EMPTY_SOURCE_ITEMS,
     PROCESS_RAW_ITEMS,
-    PROCESS_RAW_ITEM,
     UPDATE_METADATA_FOR_SOURCE_ITEMS,
     UPDATE_METADATA_FOR_ITEM,
     UPDATE_SOURCE_ACCESS_CONTROL,
@@ -104,13 +108,15 @@ from memory.common.db.models.source_items import (
     Task,
 )
 from memory.common.content_processing import (
+    chunk_ids_by_collection,
     clear_item_chunks,
     delete_vectors,
     process_content_item,
 )
 from memory.common.jobs import LOST_JOB_ERROR, tracked_task
 from memory.common.redis_lock import distributed_lock
-from memory.parsers.email import decode_mime_header
+from memory.common.people import link_people
+from memory.parsers.email import decode_mime_header, parse_email_message
 
 logger = logging.getLogger(__name__)
 
@@ -205,63 +211,26 @@ def reingest_chunk(chunk_id: str, collection: str):
             session.commit()
 
 
-_ITEM_CLASSES: dict[str, type[SourceItem]] | None = None
-
-
-def _build_item_class_map() -> dict[str, type[SourceItem]]:
-    """Build a lookup table of {polymorphic_identity OR class name -> class}.
-
-    Uses SQLAlchemy's public ``inspect()`` API rather than the private
-    ``registry._class_registry`` (which is keyed only by class name and
-    has shifted across SQLAlchemy minor versions). Accepts both
-    polymorphic identities (e.g. ``"mail_message"``) and class names
-    (e.g. ``"MailMessage"``): ``tools/run_celery_task.py reingest-item``
-    takes either, and the dispatch loop in process_raw_items uses polymorphic
-    identity.
-    """
-    mapper = sa_inspect(SourceItem)
-    out: dict[str, type[SourceItem]] = {}
-    for ident, sub_mapper in mapper.polymorphic_map.items():
-        cls = sub_mapper.class_
-        if not hasattr(cls, "chunks"):
-            continue
-        out[ident] = cls
-        out[cls.__name__] = cls
-    return out
-
-
 def get_item_class(item_type: str) -> type[SourceItem]:
-    """Resolve an item-type string to its SourceItem subclass.
-
-    Accepts either the polymorphic identity (``"mail_message"``) or the
-    class name (``"MailMessage"``).
-    """
-    global _ITEM_CLASSES
-    if _ITEM_CLASSES is None:
-        _ITEM_CLASSES = _build_item_class_map()
-    cls = _ITEM_CLASSES.get(item_type)
-    if cls is None:
-        available = sorted(set(_ITEM_CLASSES.keys()))
-        raise ValueError(
-            f"Unsupported item type {item_type}. Available types: {', '.join(available)}"
-        )
-    return cast(type[SourceItem], cls)
+    """The SourceItem subclass whose polymorphic identity is `item_type`."""
+    identities = sa_inspect(SourceItem).polymorphic_map
+    if item_type not in identities:
+        raise ValueError(f"Unsupported item type {item_type}. Available types: {', '.join(sorted(identities))}")
+    return identities[item_type].class_
 
 
 @app.task(name=REINGEST_ITEM)
 @tracked_task
-def reingest_item(item_id: str, item_type: str):
+def reingest_item(item_id: str, item_type: str, only_if_status: str | None = None):
+    """Re-embed an item; with `only_if_status`, only while its embed_status is that."""
     logger.debug(f"Reingesting {item_type} {item_id}")
-    try:
-        class_ = get_item_class(item_type)
-    except ValueError as e:
-        logger.exception("Error getting item class")
-        return {"status": "error", "error": str(e)}
-
+    class_ = get_item_class(item_type)
     with make_session() as session:
         item = session.get(class_, item_id)
         if not item:
             return {"status": "error", "error": f"Item {item_id} not found"}
+        if only_if_status and item.embed_status != only_if_status:
+            return {"status": "skipped", "reason": f"Item already processed (status={item.embed_status})"}
 
         clear_item_chunks(item, session)
         return process_content_item(item, session)
@@ -270,24 +239,23 @@ def reingest_item(item_id: str, item_type: str):
 @app.task(name=REINGEST_EMPTY_SOURCE_ITEMS)
 @tracked_task
 def reingest_empty_source_items(item_type: str):
-    """Re-embed the items of a type that have no chunks or failed to embed, and
-    those skipped that would be embedded now."""
+    """Re-embed the items of exactly this type (not its subtypes') that have no
+    chunks or failed to embed, and those skipped that would be embedded now."""
     logger.info("Reingesting empty source items")
-    try:
-        class_ = get_item_class(item_type)
-    except ValueError as e:
-        logger.exception("Error getting item class")
-        return {"status": "error", "error": str(e)}
+    class_ = get_item_class(item_type)
 
     with make_session() as session:
         empty = session.scalars(
             select(class_.id).where(
+                class_.type == item_type,
                 or_(~class_.chunks.any(), class_.embed_status == "FAILED"),
                 class_.embed_status != "SKIPPED",
             )
         ).all()
         # A skip is stale when the rules for what is worth embedding have since widened.
-        skipped = session.scalars(select(class_).where(class_.embed_status == "SKIPPED").execution_options(yield_per=1000))
+        skipped = session.scalars(
+            select(class_).where(class_.type == item_type, class_.embed_status == "SKIPPED").execution_options(yield_per=1000)
+        )
         item_ids = [*empty, *(item.id for item in skipped if item.should_embed)]
 
         logger.info(f"Found {len(item_ids)} items to reingest")
@@ -302,60 +270,10 @@ def reingest_empty_source_items(item_type: str):
 @tracked_task
 def reingest_all_empty_source_items():
     logger.info("Reingesting all empty source items")
-    # Iterate over polymorphic identities (the public API) rather than
-    # SourceItem.registry._class_registry, which is a SQLAlchemy private
-    # attribute keyed by class names and has shifted across versions.
-    global _ITEM_CLASSES
-    if _ITEM_CLASSES is None:
-        _ITEM_CLASSES = _build_item_class_map()
-    # _ITEM_CLASSES has both polymorphic identity AND class name keys
-    # mapping to the same classes; dedupe by class then pick a single
-    # canonical key (the polymorphic identity is preferred — it's what
-    # process_raw_items dispatches with).
-    seen_classes: set[type[SourceItem]] = set()
-    for key, cls in _ITEM_CLASSES.items():
-        if cls in seen_classes:
-            continue
-        # Polymorphic identities are the lower_snake_case keys; class
-        # names are CapsCase. Prefer polymorphic identity by spotting
-        # the snake_case form (no uppercase letters).
-        if key != key.lower():
-            continue
-        seen_classes.add(cls)
-        reingest_empty_source_items.delay(key)
-
-
-@app.task(name=PROCESS_RAW_ITEM)
-@tracked_task
-def process_raw_item(item_id: int, item_type: str):
-    """Process a single RAW item - generate embeddings and store in Qdrant.
-
-    Args:
-        item_id: ID of the source item to process
-        item_type: Type name (e.g., 'slack_message', 'discord_message')
-
-    Returns:
-        Task result dict with status and metadata
-    """
-    logger.debug(f"Processing RAW item {item_type} {item_id}")
-    try:
-        class_ = get_item_class(item_type)
-    except ValueError as e:
-        logger.exception("Error getting item class")
-        return {"status": "error", "error": str(e)}
-
-    with make_session() as session:
-        item = session.get(class_, item_id)
-        if not item:
-            return {"status": "error", "error": f"Item {item_id} not found"}
-
-        if item.embed_status != "RAW":
-            return {
-                "status": "skipped",
-                "reason": f"Item already processed (status={item.embed_status})",
-            }
-
-        return process_content_item(item, session)
+    # Each pass takes only its own type's rows, so an item is found once, loaded
+    # by its own class with its columns joined.
+    for item_type in sa_inspect(SourceItem).polymorphic_map:
+        reingest_empty_source_items.delay(item_type)
 
 
 RAW_ITEM_GRACE = timedelta(hours=1)
@@ -370,36 +288,35 @@ def process_raw_items(
     modality: str | None = None,
     batch_size: int = RAW_ITEMS_PER_RUN,
 ):
-    """Embed RAW items, and retry FAILED ones whose backoff is over.
+    """Embed RAW items, and retry FAILED ones whose backoff is over and QUEUED ones left stuck.
 
-    RAW items updated within RAW_ITEM_GRACE are skipped: process_content_item
-    commits new items as RAW while it embeds them. FAILED items are retried until
-    MAX_EMBED_ATTEMPTS counted failures (see SourceItem.embed_failed).
+    RAW and QUEUED items updated within RAW_ITEM_GRACE are skipped: process_content_item
+    commits new items as RAW while it embeds them, and as QUEUED while it pushes their
+    vectors. A QUEUED item older than that lost its worker mid-push and is re-embedded;
+    each resend counts as an attempt, since an item that kills its worker records no
+    failure. FAILED and stuck QUEUED items are retried, backing off, until
+    MAX_EMBED_ATTEMPTS attempts (see SourceItem.embed_failed).
 
     Can filter by item_type (e.g., 'slack_message') or modality (e.g., 'message').
-    Dispatches individual process_raw_item / reingest_item tasks, newest first.
+    Dispatches a reingest_item task per item, newest first.
     """
     if not embedding.configured():
         return {"status": "skipped", "reason": "embeddings not configured"}
 
     class_ = SourceItem
     if item_type:
-        try:
-            class_ = get_item_class(item_type)
-        except ValueError as e:
-            logger.exception("Error getting item class")
-            return {"status": "error", "error": str(e)}
+        class_ = get_item_class(item_type)
 
     now = datetime.now(timezone.utc)
     with make_session() as session:
         query = session.query(class_.id, class_.type, class_.embed_status).filter(
             or_(
+                and_(class_.embed_status == "RAW", class_.updated_at < now - RAW_ITEM_GRACE),
                 and_(
-                    class_.embed_status == "RAW",
-                    class_.updated_at < now - RAW_ITEM_GRACE,
-                ),
-                and_(
-                    class_.embed_status == "FAILED",
+                    or_(
+                        class_.embed_status == "FAILED",
+                        and_(class_.embed_status == "QUEUED", class_.updated_at < now - RAW_ITEM_GRACE),
+                    ),
                     class_.embed_attempts < MAX_EMBED_ATTEMPTS,
                     or_(class_.embed_retry_at.is_(None), class_.embed_retry_at <= now),
                 ),
@@ -409,11 +326,12 @@ def process_raw_items(
             query = query.filter(class_.modality == modality)
 
         items = query.order_by(class_.inserted_at.desc()).limit(batch_size).all()
-        logger.info(f"Found {len(items)} RAW or retryable FAILED items to process")
+        logger.info(f"Found {len(items)} RAW, stuck QUEUED or retryable FAILED items to process")
 
         # Push each retry's next slot forward now, so a later run doesn't queue it
         # again while this one still waits in the queue; the outcome resets it.
         failed_ids = [item_id for item_id, _, status in items if status == "FAILED"]
+        queued_ids = [item_id for item_id, _, status in items if status == "QUEUED"]
         session.execute(
             update(SourceItem)
             .where(SourceItem.id.in_(failed_ids))
@@ -422,41 +340,53 @@ def process_raw_items(
                 + literal(EMBED_RETRY_BASE) * func.power(2, SourceItem.embed_attempts)
             )
         )
+        # A run killed mid-push records no failure, so the resend is counted here.
+        session.execute(
+            update(SourceItem)
+            .where(SourceItem.id.in_(queued_ids))
+            .values(
+                embed_attempts=SourceItem.embed_attempts + 1,
+                embed_retry_at=literal(now)
+                + literal(EMBED_RETRY_BASE) * func.power(2, SourceItem.embed_attempts),
+            )
+        )
         session.commit()
 
         for item_id, type_name, embed_status in items:
-            # reingest_item also clears chunks a failed Qdrant push left behind.
-            task = process_raw_item if embed_status == "RAW" else reingest_item
-            task.delay(item_id, type_name)
+            # A RAW item may have been embedded since; the others are retried whatever they are now.
+            args = (item_id, type_name, "RAW") if embed_status == "RAW" else (item_id, type_name)
+            reingest_item.delay(*args)
 
         return {"status": "success", "queued": len(items)}
 
 
-def check_batch(batch: Sequence[Chunk]) -> dict:
+def check_batch(session: DBSession, batch: Sequence[Any]) -> dict:
+    """Queue a reingest of every chunk in `batch` (rows with id and
+    collection_name) whose vector is missing from Qdrant."""
+    if not batch:
+        return {}
     client = qdrant.get_qdrant_client()
     by_collection = defaultdict(list)
     for chunk in batch:
-        by_collection[chunk.collection_name].append(chunk)
+        by_collection[chunk.collection_name].append(str(chunk.id))
 
     stats = {}
-    for collection, chunks in by_collection.items():
-        missing = qdrant.find_missing_points(
-            client, collection, [str(c.id) for c in chunks]
-        )
-
-        for chunk in chunks:
-            # Always update checked_at so the same chunk isn't re-dispatched
-            # on the next hourly run while it's still waiting in the queue.
-            chunk.checked_at = datetime.now()
-            if str(chunk.id) in missing:
-                reingest_chunk.delay(str(chunk.id), collection)
-
+    for collection, ids in by_collection.items():
+        missing = qdrant.find_missing_points(client, collection, ids)
+        for chunk_id in ids:
+            if chunk_id in missing:
+                reingest_chunk.delay(chunk_id, collection)
         stats[collection] = {
             "missing": len(missing),
-            "correct": len(chunks) - len(missing),
-            "total": len(chunks),
+            "correct": len(ids) - len(missing),
+            "total": len(ids),
         }
 
+    # Every inspected chunk, so one still waiting in the reingest queue isn't
+    # re-dispatched by the next hourly run.
+    session.execute(
+        update(Chunk).where(Chunk.id.in_([c.id for c in batch])).values(checked_at=datetime.now())
+    )
     return stats
 
 
@@ -528,47 +458,25 @@ def reingest_missing_chunks(
     since = datetime.now() - timedelta(minutes=minutes_ago)
 
     with make_session() as session:
-        query = session.query(Chunk).filter(Chunk.checked_at < since)
-        if collection:
-            query = query.filter(Chunk.collection_name == collection)
-        total_count = query.count()
-
-        logger.info(
-            f"Found {total_count} chunks to check, processing in batches of {batch_size}"
-        )
-
-        num_batches = (total_count + batch_size - 1) // batch_size
-
-        for batch_num in range(num_batches):
-            stmt = (
-                select(Chunk)
-                .join(SourceItem, Chunk.source_id == SourceItem.id)
-                .filter(Chunk.checked_at < since)
-                .options(
-                    contains_eager(Chunk.source).load_only(  # type: ignore[arg-type,union-attr]
-                        SourceItem.id,  # type: ignore
-                        SourceItem.modality,  # type: ignore
-                        SourceItem.tags,  # type: ignore
-                    )
-                )
-                .order_by(Chunk.id)
-                .limit(batch_size)
-            )
-            chunks = session.execute(stmt).scalars().all()
-
-            if not chunks:
+        # Keyset pagination: chunks checked by earlier batches no longer match
+        # the filter, but restarting from the lowest id would walk past them
+        # again on every batch.
+        last_id = None
+        while True:
+            stmt = select(Chunk.id, Chunk.collection_name).where(Chunk.checked_at < since)
+            if collection:
+                stmt = stmt.where(Chunk.collection_name == collection)
+            if last_id is not None:
+                stmt = stmt.where(Chunk.id > last_id)
+            rows = session.execute(stmt.order_by(Chunk.id).limit(batch_size)).all()
+            if not rows:
                 break
 
-            logger.debug(
-                f"Processing batch {batch_num + 1}/{num_batches} with {len(chunks)} chunks"
-            )
-            batch_stats = check_batch(chunks)
+            for name, stats in check_batch(session, rows).items():
+                for key, value in stats.items():
+                    total_stats[name][key] += value
             session.commit()
-
-            for collection, stats in batch_stats.items():
-                total_stats[collection]["missing"] += stats["missing"]
-                total_stats[collection]["correct"] += stats["correct"]
-                total_stats[collection]["total"] += stats["total"]
+            last_id = rows[-1].id
 
         return dict(total_stats)
 
@@ -594,11 +502,7 @@ def _payloads_equal(current: dict[str, Any], new: dict[str, Any]) -> bool:
 def update_metadata_for_item(item_id: str, item_type: str):
     """Update metadata in Qdrant for all chunks of a single source item, merging tags."""
     logger.debug(f"Updating metadata for {item_type} {item_id}")
-    try:
-        class_ = get_item_class(item_type)
-    except ValueError as e:
-        logger.exception("Error getting item class")
-        return {"status": "error", "error": str(e)}
+    class_ = get_item_class(item_type)
 
     client = qdrant.get_qdrant_client()
     updated_chunks = 0
@@ -609,18 +513,19 @@ def update_metadata_for_item(item_id: str, item_type: str):
         if not item:
             return {"status": "error", "error": f"Item {item_id} not found"}
 
-        chunk_ids = [str(chunk.id) for chunk in item.chunks if chunk.id]
-        if not chunk_ids:
+        ids_by_collection = chunk_ids_by_collection(item.chunks)
+        if not ids_by_collection:
             return {"status": "success", "updated_chunks": 0, "errors": 0}
-
-        collection = item.modality
 
         # Setup is genuinely all-or-nothing: if get_payloads / as_payload
         # fails we have no work to do for this item. Per-chunk failures
         # below get their own try/except so a single network blip on one
         # chunk doesn't strand the rest with stale payloads.
         try:
-            current_payloads = qdrant.get_payloads(client, collection, chunk_ids)
+            current_payloads = {
+                collection: qdrant.get_payloads(client, collection, chunk_ids)
+                for collection, chunk_ids in ids_by_collection.items()
+            }
             # Note: as_payload() triggers a lazy load of item.people. For
             # single-item operations this N+1 cost is acceptable. Bulk
             # operations should eager-load.
@@ -635,37 +540,36 @@ def update_metadata_for_item(item_id: str, item_type: str):
                 "errors": 1,
             }
 
-        for chunk_id in chunk_ids:
-            if chunk_id not in current_payloads:
-                logger.warning(
-                    f"Chunk {chunk_id} not found in Qdrant collection {collection}"
-                )
-                continue
+        for collection, chunk_ids in ids_by_collection.items():
+            for chunk_id in chunk_ids:
+                current_payload = current_payloads[collection].get(chunk_id)
+                if current_payload is None:
+                    logger.warning(f"Chunk {chunk_id} not found in Qdrant collection {collection}")
+                    errors += 1
+                    continue
+                current_tags: set[str] = set(current_payload.get("tags", []))
 
-            current_payload = current_payloads[chunk_id]
-            current_tags: set[str] = set(current_payload.get("tags", []))
+                # Merge tags (combine existing and new tags)
+                merged_tags: list[str] = list(current_tags | new_tags)
+                updated_metadata: dict[str, Any] = dict(new_metadata)
+                updated_metadata["tags"] = merged_tags
 
-            # Merge tags (combine existing and new tags)
-            merged_tags: list[str] = list(current_tags | new_tags)
-            updated_metadata: dict[str, Any] = dict(new_metadata)
-            updated_metadata["tags"] = merged_tags
+                if _payloads_equal(current_payload, updated_metadata):
+                    continue
 
-            if _payloads_equal(current_payload, updated_metadata):
-                continue
-
-            # Per-chunk error handling: a transient failure on one chunk
-            # MUST NOT abort the loop. Otherwise items end up with mixed-
-            # state metadata — half the chunks have the new payload, half
-            # have stale ``project_id`` / ``sensitivity`` — which is an
-            # access-control consistency bug when sources get reprojected.
-            # Each error counts as one toward the returned ``errors`` so
-            # the dashboard sees the true failure count, not just "1".
-            try:
-                qdrant.set_payload(client, collection, chunk_id, updated_metadata)
-                updated_chunks += 1
-            except Exception:
-                logger.exception("Failed to update chunk %s of item %s", chunk_id, item.id)
-                errors += 1
+                # Per-chunk error handling: a transient failure on one chunk
+                # MUST NOT abort the loop. Otherwise items end up with mixed-
+                # state metadata — half the chunks have the new payload, half
+                # have stale ``project_id`` / ``sensitivity`` — which is an
+                # access-control consistency bug when sources get reprojected.
+                # Each error counts as one toward the returned ``errors`` so
+                # the dashboard sees the true failure count, not just "1".
+                try:
+                    qdrant.set_payload(client, collection, chunk_id, updated_metadata)
+                    updated_chunks += 1
+                except Exception:
+                    logger.exception("Failed to update chunk %s of item %s", chunk_id, item.id)
+                    errors += 1
 
     return {"status": "success", "updated_chunks": updated_chunks, "errors": errors}
 
@@ -675,11 +579,7 @@ def update_metadata_for_item(item_id: str, item_type: str):
 def update_metadata_for_source_items(item_type: str):
     """Update metadata in Qdrant for all chunks of all items of a given source type."""
     logger.info(f"Updating metadata for all {item_type} source items")
-    try:
-        class_ = get_item_class(item_type)
-    except ValueError as e:
-        logger.exception("Error getting item class")
-        return {"status": "error", "error": str(e)}
+    class_ = get_item_class(item_type)
 
     with make_session() as session:
         item_ids = session.query(class_.id).all()
@@ -839,12 +739,12 @@ def paginate_source_items(session, model, condition, offset: int, limit: int):
 
     Ordered by primary key: offset pagination without a stable ORDER BY can
     skip or double-process rows across batches, which matters because the
-    caller commits per batch and is designed to be resumable. Chunks are
-    eager-loaded to avoid N+1 queries in the caller.
+    caller commits per batch and is designed to be resumable. Content is
+    left unloaded: only access fields are resolved.
     """
     return (
         session.query(model)
-        .options(selectinload(model.chunks))
+        .options(defer(model.content))
         .filter(condition)
         .order_by(model.id)
         .offset(offset)
@@ -868,6 +768,19 @@ def paginate_with_derived_items(
         or_(SourceItem.id.in_(parent_ids), SourceItem.id.in_(derived_ids)),
         offset, limit,
     )
+
+
+def chunk_points(session, item_ids: list[int]) -> dict[int, dict[str, list[str]]]:
+    """Each item's Qdrant point ids, grouped by collection, without loading chunk rows."""
+    rows = session.execute(
+        select(Chunk.source_id, Chunk.collection_name, Chunk.id).where(
+            Chunk.source_id.in_(item_ids), Chunk.collection_name.isnot(None)
+        )
+    )
+    points: dict[int, dict[str, list[str]]] = defaultdict(lambda: defaultdict(list))
+    for row in rows:
+        points[row.source_id][row.collection_name].append(str(row.id))
+    return points
 
 
 def get_items_for_source(
@@ -1031,6 +944,7 @@ def update_source_access_control(
             )
             if not items:
                 break
+            points = chunk_points(session, [item.id for item in items])
 
             for item in items:
                 # Resolve access control and persist inherited values onto
@@ -1041,10 +955,10 @@ def update_source_access_control(
                     item.apply_inherited_access_control()
                 )
 
-                # Update Qdrant payload for each chunk. Note: if a chunk's
-                # Qdrant write fails on the "log and continue" path below,
-                # the SQL row is still committed with the new values, so SQL
-                # and Qdrant can briefly disagree for that item. Access
+                # One Qdrant write per collection. If one fails on the "log
+                # and continue" path below, the SQL row is still committed
+                # with the new values, so SQL and Qdrant can briefly disagree
+                # for that item. Access
                 # filters apply at both layers, so the stricter one wins —
                 # the divergence costs visibility, never leaks. The item stays
                 # stale, so the reconcile sweep retries it.
@@ -1054,27 +968,22 @@ def update_source_access_control(
                     "creator_id": item.creator_id,
                 }
                 errors_before = errors
-                for chunk in item.chunks:
-                    if not chunk.id:
-                        continue
-
+                for collection, point_ids in sorted(points[item.id].items()):
                     try:
-                        qdrant.set_payload(
-                            client, chunk.collection_name, str(chunk.id), payload
-                        )
-                        updated_chunks += 1
+                        qdrant.set_payloads(client, collection, point_ids, payload)
+                        updated_chunks += len(point_ids)
                     except (UnexpectedResponse, ApiException, ConnectionError) as e:
                         # Retry on transient failures if we haven't made progress yet
                         if updated_chunks == 0:
                             logger.warning(
-                                f"Transient error updating chunk {chunk.id}, retrying task: {e}"
+                                f"Transient error updating item {item.id} in {collection}, retrying task: {e}"
                             )
                             raise self.retry(exc=e, countdown=60)
                         # Once we've made progress, log and continue to avoid losing work
-                        logger.exception(f"Failed to update chunk {chunk.id} payload")
+                        logger.exception(f"Failed to update item {item.id} payload in {collection}")
                         errors += 1
                     except Exception:
-                        logger.exception(f"Failed to update chunk {chunk.id} payload")
+                        logger.exception(f"Failed to update item {item.id} payload in {collection}")
                         errors += 1
 
                 if errors == errors_before:
@@ -1098,6 +1007,11 @@ def update_source_access_control(
     }
 
 
+# The sweep reads every item daily, so it leaves content and chunks unloaded:
+# only items whose payload is rewritten need their chunk ids.
+RECONCILE_LOAD = (defer(SourceItem.content), selectinload(SourceItem.people))
+
+
 def derived_items(session, parent_ids: list[int]) -> list[SourceItem]:
     """Attachments, forum comments and action-item tasks of the given items."""
     derived_ids = select(Task.id).where(Task.source_item_id.in_(parent_ids)).union(
@@ -1106,14 +1020,14 @@ def derived_items(session, parent_ids: list[int]) -> list[SourceItem]:
     )
     return (
         session.query(SourceItem)
-        .options(selectinload(SourceItem.chunks))
+        .options(*RECONCILE_LOAD)
         .filter(SourceItem.id.in_(derived_ids))
         .order_by(SourceItem.id)
         .all()
     )
 
 
-def reconcile_item(client, item: SourceItem, rewrite_payloads: bool) -> bool:
+def reconcile_item(session, client, item: SourceItem, rewrite_payloads: bool) -> bool:
     """Resolve one item onto its row and, if its payload is stale, onto Qdrant.
 
     Returns whether the payload needed writing, which its derived items follow.
@@ -1129,15 +1043,19 @@ def reconcile_item(client, item: SourceItem, rewrite_payloads: bool) -> bool:
         "project_id": project_id,
         "sensitivity": sensitivity,
         "creator_id": item.creator_id,
+        "people": [p.id for p in item.people],
     }
+    points = session.execute(
+        select(Chunk.collection_name, Chunk.id)
+        .where(Chunk.source_id == item.id, Chunk.collection_name.isnot(None))
+        .order_by(Chunk.collection_name)
+    )
     failed = False
-    for chunk in item.chunks:
-        if not chunk.id or not chunk.collection_name:
-            continue
+    for collection, rows in itertools.groupby(points, key=lambda row: row.collection_name):
         try:
-            qdrant.set_payload(client, chunk.collection_name, str(chunk.id), payload)
+            qdrant.set_payloads(client, collection, [str(row.id) for row in rows], payload)
         except Exception:
-            logger.exception("reconcile_access_control: failed to update chunk %s", chunk.id)
+            logger.exception("reconcile_access_control: failed to update item %s in %s", item.id, collection)
             failed = True
     if not failed:
         item.payload_written(payload)
@@ -1212,7 +1130,7 @@ def reconcile_access_control(
         while True:
             query = (
                 session.query(SourceItem)
-                .options(selectinload(SourceItem.chunks))
+                .options(*RECONCILE_LOAD)
                 .filter(SourceItem.id > last_id)
                 .order_by(SourceItem.id)
             )
@@ -1228,13 +1146,13 @@ def reconcile_access_control(
                 reconciled += 1
                 if item.id in written_by_parent:
                     continue
-                if reconcile_item(client, item, rewrite_payloads):
+                if reconcile_item(session, client, item, rewrite_payloads):
                     changed += 1
                     changed_ids.append(item.id)
             # Without rewrite_payloads here, a derived item the sweep also
             # covers is written once by whichever pass reaches it first.
             for item in derived_items(session, changed_ids):
-                if reconcile_item(client, item, rewrite_payloads=False):
+                if reconcile_item(session, client, item, rewrite_payloads=False):
                     written_by_parent.add(item.id)
 
             session.commit()
@@ -1300,6 +1218,75 @@ def clean_mail_headers() -> dict[str, str | int]:
             messages += len(batch)
             session.commit()
     return {"status": "success", "messages": messages}
+
+
+def reparsed_body(message: MailMessage) -> str | None:
+    if not message.content:
+        return None
+    try:
+        return parse_email_message(message.content)["body"]
+    except Exception:
+        # One unparseable message would otherwise stop every re-run at the same place.
+        logger.exception("Could not re-parse mail %s", message.id)
+        return None
+
+
+@app.task(name=REPARSE_MAIL_BODIES)
+@tracked_task
+def reparse_mail_bodies() -> dict[str, str | int]:
+    """Re-parse stored mail whose body holds U+FFFD (decoded as UTF-8 regardless
+    of its charset) or literal \\uXXXX / \\UXXXXXXXX text (8bit text above U+00FF,
+    emoji included, which the old decode left raw-unicode-escaped), and re-embed the ones that come out
+    different. Only those cost embedding spend. Safe to re-run."""
+    reparsed = 0
+    last_id = 0
+    with make_session() as session:
+        while batch := (
+            session.query(MailMessage)
+            .filter(
+                MailMessage.id > last_id,
+                MailMessage.parsed_body.contains("\ufffd") | MailMessage.parsed_body.regexp_match(r"\\(u[0-9a-fA-F]{4}|U[0-9a-fA-F]{8})"),
+            )
+            .order_by(MailMessage.id)
+            .limit(100)
+            .all()
+        ):
+            last_id = batch[-1].id
+            changed = [
+                (message, body)
+                for message in batch
+                if (body := reparsed_body(message)) is not None and body != message.parsed_body
+            ]
+            for message, body in changed:
+                message.parsed_body = body
+            session.commit()
+            for message, _ in changed:
+                reingest_item.delay(str(message.id), "mail_message")
+            reparsed += len(changed)
+    return {"status": "success", "reparsed": reparsed}
+
+
+@app.task(name=LINK_MAIL_SENDERS)
+@tracked_task
+def link_mail_senders() -> dict[str, str | int]:
+    """Link stored mail to the Person its From address belongs to, which ingest missed
+    when the header had a display name. Safe to re-run."""
+    linked = 0
+    last_id = 0
+    with make_session() as session:
+        while batch := (
+            session.query(MailMessage)
+            .options(selectinload(MailMessage.people))
+            .filter(MailMessage.id > last_id, MailMessage.sender.contains("<"))
+            .order_by(MailMessage.id)
+            .limit(500)
+            .all()
+        ):
+            last_id = batch[-1].id
+            for message in batch:
+                linked += link_people(session, message, {parseaddr(message.sender or "")[1]})
+            session.commit()
+    return {"status": "success", "linked": linked}
 
 
 @app.task(name=DELETE_ORPHANED_SOURCE_ITEMS)
@@ -1510,6 +1497,8 @@ def collect_summary_batches() -> dict:
 
 # A run is stuck once it has outlived its own timeout by this much.
 STUCK_RUN_GRACE_SEC = 600
+# One sweep interval: a run's own publish has had that long to reach the queue.
+REDISPATCH_AFTER_SEC = 300
 PURGE_BATCH_SIZE = 1000
 
 
@@ -1517,7 +1506,10 @@ PURGE_BATCH_SIZE = 1000
 def sweep_agent_runs() -> dict[str, int]:
     """Fail server runs no agents-worker will ever finish. Never re-runs them: tools have
     side effects. Runs on workers wait for one (until retention) and are held by leases;
-    sweep_worker_runs handles them, and moves server_first runs with a fallback."""
+    sweep_worker_runs handles them, and moves server_first runs with a fallback.
+
+    Pending server runs are dispatched again, in case their publish failed: the
+    runner claims a run only while it is pending, so a duplicate message is refused."""
     now = datetime.now(timezone.utc)
     timeout = func.coalesce(
         AgentRun.spec["timeout_sec"].as_integer(), settings.AGENT_MAX_TIMEOUT_SEC
@@ -1552,6 +1544,16 @@ def sweep_agent_runs() -> dict[str, int]:
             .with_for_update(skip_locked=True)
             .all()
         )
+        undispatched = [
+            run_id
+            for (run_id,) in db.query(AgentRun.id).filter(
+                AgentRun.executor == EXECUTOR_SERVER,
+                AgentRun.status == RunStatus.PENDING.value,
+                AgentRun.placed_at < now - timedelta(seconds=REDISPATCH_AFTER_SEC),
+                AgentRun.placed_at
+                >= now - timedelta(seconds=settings.AGENT_MAX_TIMEOUT_SEC + STUCK_RUN_GRACE_SEC),
+            )
+        ]
         for r in stale:
             r.status, r.finished_at = RunStatus.FAILED.value, now
             r.error = (
@@ -1567,9 +1569,12 @@ def sweep_agent_runs() -> dict[str, int]:
         # As when a run ends normally: its children would spend a budget nobody follows.
         for r in stale + orphaned:
             cancel_tree(db, r, now, spare_worker_only=True)
+    for run_id in undispatched:
+        # The run id doubles as the Celery task id, as enqueue.dispatch sends it.
+        app.send_task(RUN_AGENT, args=[run_id], task_id=run_id)
     if stale or orphaned:
         logger.warning("swept %d stale and %d orphaned agent runs", len(stale), len(orphaned))
-    return {"stale": len(stale), "orphaned": len(orphaned)}
+    return {"stale": len(stale), "orphaned": len(orphaned), "redispatched": len(undispatched)}
 
 
 RUN_TOKENS = ("input_tokens", "output_tokens", "cache_read_tokens", "cache_write_tokens")
@@ -1715,3 +1720,20 @@ def link_user_people() -> dict[str, int]:
     """Link each user to the Person their proven accounts point to, where that is safe."""
     with make_session() as session:
         return link_all_users(session)
+
+
+# Longer than any upload takes to arrive.
+INCOMING_MAX_AGE = timedelta(days=1)
+
+
+@app.task(name=CLEAN_INCOMING_UPLOADS)
+@tracked_task
+def clean_incoming_uploads() -> dict[str, int]:
+    """Delete upload staging files older than a day. An upload removes its own
+    on the way out, so these are what a crashed or killed API process left."""
+    incoming = settings.FILE_STORAGE_DIR / "incoming"
+    cutoff = (datetime.now(timezone.utc) - INCOMING_MAX_AGE).timestamp()
+    stale = [p for p in incoming.glob("*") if p.is_file() and p.stat().st_mtime < cutoff]
+    for path in stale:
+        path.unlink(missing_ok=True)
+    return {"deleted": len(stale)}

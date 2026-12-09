@@ -6,25 +6,12 @@ import pytest_asyncio
 
 from memory.agents.prebuilt import FACT_CHECK, PREBUILT_AGENTS
 from memory.agents.system import SYSTEM_AGENTS
-from memory.common.db.models import HumanUser, LLMProviderKey, UserSession
+from memory.common.db.models import LLMProviderKey, UserSession
 from memory.common.llms import registry
 from memory.common import safe_http
 from memory.common.safe_http import NetworkPolicy
 from tests.memory.agents.fake_mcp import add_server, run_fake_mcp
 from tests.memory.agents.fakes import FakePoor, FakeRich, ScriptedProvider
-
-
-@pytest.fixture
-def regular_user(db_session):
-    user = HumanUser(
-        name="Regular User",
-        email="regular@example.com",
-        password_hash="bcrypt_hash_placeholder",
-        scopes=["teams"],
-    )
-    db_session.add(user)
-    db_session.commit()
-    return user
 
 
 def work_session(db, user_id: int, token: str) -> UserSession:

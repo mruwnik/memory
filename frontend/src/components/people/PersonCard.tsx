@@ -1,5 +1,5 @@
 import type { Person, Tidbit } from '../../hooks/usePeople'
-import type { Team } from '../../hooks/useTeams'
+import type { PersonTeam } from '../../hooks/useTeams'
 import { useModule } from '@/hooks/useModule'
 import { Badge, Button, ConfirmButton, DetailList, Row, RowError, SubList, type Tone } from '@/components/shared/ui'
 import { formatUserDate } from '@/utils/timezones'
@@ -10,7 +10,7 @@ interface PersonCardProps {
   onToggleExpand: () => void
   onEdit: () => void
   onDelete: () => void
-  teams?: Team[]
+  teams?: PersonTeam[]
   teamsLoading?: boolean
   teamsFailed?: boolean
   onRetryTeams?: () => void
@@ -57,7 +57,6 @@ const PersonCard = ({ person, expanded, onToggleExpand, onEdit, onDelete, teams,
       title={person.display_name}
       onSelect={onToggleExpand}
       expanded={expanded}
-      badges={person.tags?.map(tag => <Badge key={tag}>{tag}</Badge>)}
       meta={[`@${person.identifier}`]}
       actions={<>
         <Button size="sm" onClick={onEdit}>Edit</Button>

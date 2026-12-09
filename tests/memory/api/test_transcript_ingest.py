@@ -75,6 +75,24 @@ def sent():
 
 
 @pytest.mark.parametrize(
+    "started_at, meeting_date",
+    [
+        # No offset: the account owner's wall clock (Berlin is +02:00 in October).
+        ("2026-10-20T15:00:00", "2026-10-20T13:00:00+00:00"),
+        ("2026-10-20T15:00:00-04:00", "2026-10-20T19:00:00+00:00"),
+    ],
+)
+def test_a_pushed_start_time_is_read_on_the_owners_clock(client, user, db_session, sent, started_at, meeting_date):
+    user.timezone = "Europe/Berlin"
+    account = make_account(db_session, user.id)
+    body = json.dumps({**GENERIC_BODY, "started_at": started_at}).encode()
+
+    post(client, account.id, body, {"Authorization": f"Bearer {SECRET}"})
+
+    assert sent[0]["kwargs"]["meeting_date"] == meeting_date
+
+
+@pytest.mark.parametrize(
     "header_fn",
     [
         lambda body: {"X-Hub-Signature": f"sha256={sign(body)}"},

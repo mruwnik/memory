@@ -3,7 +3,7 @@ import { act, render, screen, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { useState, type FormEvent } from 'react'
 import { createMemoryRouter, Link, MemoryRouter, RouterProvider, useSearchParams } from 'react-router-dom'
-import { Button, Combobox, ConfirmButton, CopyButton, Field, Fieldset, Input, List, Modal, MultiSelect, NewTabLink, Row, SplitView, Tabs, useActionNotice, useUnsavedGuard } from './ui'
+import { Button, Combobox, ConfirmButton, Page, CopyButton, Field, Fieldset, Input, List, Modal, MultiSelect, NewTabLink, Row, SplitView, Tabs, useActionNotice, useUnsavedGuard } from './ui'
 
 describe('ConfirmButton', () => {
   it('focuses Cancel, keeps Tab inside the dialog, and returns focus to the trigger', async () => {
@@ -33,6 +33,40 @@ describe('ConfirmButton', () => {
 
     expect(screen.queryByRole('dialog')).not.toBeInTheDocument()
     expect(onSubmit).not.toHaveBeenCalled()
+  })
+})
+
+describe('ConfirmButton actions', () => {
+  const Rows = ({ onDelete }: { onDelete: () => Promise<void> }) => {
+    const [rows, setRows] = useState(['a', 'b'])
+    return rows.map(row => (
+      <ConfirmButton key={row} confirm="Delete it?" aria-label={`Delete ${row}`}
+        onConfirm={async () => { await onDelete(); setRows(rs => rs.filter(r => r !== row)) }} />
+    ))
+  }
+  const InPage = ({ children }: { children: React.ReactNode }) => <main id="main" tabIndex={-1}>{children}</main>
+  const InModal = ({ children }: { children: React.ReactNode }) => (
+    <InPage><Modal title="Team members" onClose={() => {}}>{children}</Modal></InPage>
+  )
+
+  it.each([
+    ['the page', InPage, () => document.getElementById('main')],
+    ['the open modal', InModal, () => screen.getByRole('dialog', { name: 'Team members' })],
+  ])('is busy while the action runs, then keeps focus in %s when its row is gone', async (_where, Wrapper, focusTarget) => {
+    const user = userEvent.setup()
+    let finish: () => void = () => {}
+    render(<Wrapper><Rows onDelete={() => new Promise<void>(resolve => { finish = resolve })} /></Wrapper>)
+    await user.click(screen.getByRole('button', { name: 'Delete a' }))
+    await user.click(within(screen.getByRole('dialog', { name: /Delete it/ })).getByRole('button', { name: 'Delete' }))
+
+    const trigger = screen.getByRole('button', { name: 'Delete a' })
+    expect(trigger).toHaveAttribute('aria-disabled', 'true')
+    await user.click(trigger)
+    expect(screen.queryByRole('dialog', { name: /Delete it/ })).not.toBeInTheDocument()
+    await act(async () => finish())
+
+    expect(screen.queryByRole('button', { name: 'Delete a' })).not.toBeInTheDocument()
+    expect(focusTarget()).toHaveFocus()
   })
 })
 
@@ -409,5 +443,49 @@ describe('MultiSelect', () => {
     await user.click(screen.getByRole('option', { name: 'Bob Ray' }))
 
     expect(onQueryChange.mock.calls.map(c => c[0])).toEqual(['b', ''])
+  })
+
+  it('closes its list when Tab moves focus out', async () => {
+    const user = userEvent.setup()
+    render(<><MultiSelect aria-label="People" options={options} value={[]} onChange={vi.fn()} /><input aria-label="Next" /></>)
+
+    await user.click(screen.getByRole('combobox', { name: 'People' }))
+    expect(screen.getByRole('listbox')).toBeInTheDocument()
+    await user.tab()
+
+    expect(screen.getByRole('textbox', { name: 'Next' })).toHaveFocus()
+    expect(screen.queryByRole('listbox')).not.toBeInTheDocument()
+    expect(screen.getByRole('combobox', { name: 'People' })).not.toHaveAttribute('aria-controls')
+  })
+})
+
+describe.each([
+  ['MultiSelect', (opts: { value: string; label: string }[]) => <MultiSelect aria-label="Pick" options={opts} value={[]} onChange={vi.fn()} />],
+  ['Combobox', (opts: { value: string; label: string }[]) => <Combobox aria-label="Pick" options={opts} value="" onChange={vi.fn()} />],
+])('%s keyboard highlight', (_name, renderPicker) => {
+  it('scrolls the highlighted option into view', async () => {
+    const scrolled: string[] = []
+    const original = Element.prototype.scrollIntoView
+    Element.prototype.scrollIntoView = function (this: Element) { scrolled.push(this.textContent ?? '') }
+    const user = userEvent.setup()
+    render(renderPicker(Array.from({ length: 12 }, (_, i) => ({ value: String(i), label: `Option ${i}` }))))
+
+    await user.click(screen.getByRole('combobox', { name: 'Pick' }))
+    for (let i = 0; i < 10; i++) await user.keyboard('{ArrowDown}')
+    Element.prototype.scrollIntoView = original
+
+    expect(scrolled.at(-1)).toBe('Option 10')
+  })
+})
+
+describe('Page document title', () => {
+  it.each([
+    [<Page title="Jobs" />, 'Jobs · Memory'],
+    [<Page title={<>Run <b>ok</b></>} documentTitle="Run 7" />, 'Run 7 · Memory'],
+    [<Page title={<b>Unnamed</b>} />, 'Memory'],
+  ])('sets the tab title to %#', (page, expected) => {
+    document.title = 'Stale'
+    render(<MemoryRouter>{page}</MemoryRouter>)
+    expect(document.title).toBe(expected)
   })
 })

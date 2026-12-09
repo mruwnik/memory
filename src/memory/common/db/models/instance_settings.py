@@ -17,7 +17,7 @@ class InstanceSetting(Base):
     __tablename__ = "instance_settings"
 
     key: Mapped[str] = mapped_column(Text, primary_key=True)
-    value: Mapped[Any] = mapped_column(JSONB)
+    value: Mapped[Any] = mapped_column(JSONB, nullable=True)
     value_encrypted: Mapped[bytes | None] = mapped_column(LargeBinary)
     key_hint: Mapped[str | None] = mapped_column(Text)
     updated_by: Mapped[int | None] = mapped_column(

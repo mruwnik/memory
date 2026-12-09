@@ -148,7 +148,7 @@ def test_slack_app_with_null_owner_has_no_owner(db_session, user_id_value):
 
     # `is_owner` only inspects user.id, so the probe needn't be persisted.
     probe = HumanUser(email="probe@example.com", name="Probe", password_hash="x")
-    probe.id = user_id_value  # type: ignore[assignment]
+    probe.id = user_id_value
 
     assert app.is_owner(probe) is False
     assert app.is_owner(other) is False

@@ -1,7 +1,7 @@
 from unittest.mock import patch
 
 import pytest
-import requests
+import httpx
 
 from memory.parsers.comics import extract_smbc, extract_xkcd
 
@@ -100,7 +100,7 @@ def test_extract_smbc(to_remove, overrides):
 def test_extract_smbc_reads_comic_pages_served_as_server_errors(status):
     with patch("memory.parsers.comics.safe_get") as mock_get:
         mock_get.return_value.status_code = status
-        mock_get.return_value.raise_for_status.side_effect = requests.HTTPError(str(status))
+        mock_get.return_value.raise_for_status.side_effect = httpx.HTTPError(str(status))
         mock_get.return_value.text = MOCK_SMBC_HTML
         info = extract_smbc("https://www.smbc-comics.com/comic/time-6")
     assert info["image_url"] == "https://www.smbc-comics.com/comics/1746375102-20250504.webp"
@@ -118,9 +118,9 @@ def test_extract_smbc_reads_comic_pages_served_as_server_errors(status):
 def test_extract_smbc_raises_for_error_pages(status, html):
     with patch("memory.parsers.comics.safe_get") as mock_get:
         mock_get.return_value.status_code = status
-        mock_get.return_value.raise_for_status.side_effect = requests.HTTPError(str(status))
+        mock_get.return_value.raise_for_status.side_effect = httpx.HTTPError(str(status))
         mock_get.return_value.text = html
-        with pytest.raises(requests.HTTPError):
+        with pytest.raises(httpx.HTTPError):
             extract_smbc("https://www.smbc-comics.com/comic/time-6")
 
 

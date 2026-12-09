@@ -446,6 +446,36 @@ async def test_a_queue_subscription_over_its_hourly_rate_defers_its_deliveries(
 
 
 @pytest.mark.asyncio
+async def test_a_failed_claim_does_not_use_up_a_deliverys_deferral(
+    db_session, regular_user, worker_session, monkeypatch
+):
+    """Only a cap's deferral counts toward shedding; a claim retry's wait doesn't."""
+    subscription = subscribe(db_session, regular_user, max_per_hour=1)
+    route_item(db_session, post(db_session, creator_id=regular_user.id).id)
+    def broken(*args):
+        raise RuntimeError("transient")
+
+    with monkeypatch.context() as m:
+        m.setattr(queues, "rendered", broken)
+        assert await claim(worker_session.token, queues=[QUEUE]) is None
+    age(db_session, subscription, timedelta(minutes=2), column="not_before")
+    db_session.add(
+        AgentRun(
+            user_id=regular_user.id, spec={}, input="", max_cost_usd=0, trigger_kind="ingest",
+            subscription_id=subscription.id, executor="workers", status="done",
+        )
+    )
+    db_session.commit()
+
+    assert await claim(worker_session.token, queues=[QUEUE]) is None
+
+    deferred = db_session.query(Delivery).filter_by(subscription_id=subscription.id).one()
+    assert deferred.status == "pending"
+    assert deferred.not_before is not None
+    assert deferred.not_before > datetime.now(timezone.utc) + timedelta(minutes=30)
+
+
+@pytest.mark.asyncio
 async def test_raising_max_per_hour_releases_what_the_old_rate_deferred(
     db_session, regular_user, worker_session
 ):
@@ -589,6 +619,28 @@ async def test_a_queue_delivery_a_narrow_key_cant_read_waits_for_a_worker_that_c
     assert (passed_over, left) == (None, ["pending"])
     assert taken is not None
     assert statuses(db_session, subscription) == ["done"]
+
+
+@pytest.mark.asyncio
+async def test_a_claim_reaches_what_the_claimer_can_read_without_trying_what_it_cant(
+    db_session, admin_user, monkeypatch
+):
+    subscription = subscribe(db_session, admin_user)
+    for _ in range(30):
+        route_item(db_session, post(db_session).id)
+    readable = post(db_session, creator_id=admin_user.id)
+    route_item(db_session, readable.id)
+    narrow = narrow_key(db_session, admin_user)
+    tried = []
+    real = queues.delivery_run
+    monkeypatch.setattr(queues, "delivery_run", lambda *a: tried.append([d.item_id for d in a[-1]]) or real(*a))
+
+    run = await claim(narrow.key, queues=[QUEUE])
+
+    assert run is not None
+    assert run["ref"]["item_ids"] == [readable.id]
+    assert tried == [[readable.id]]
+    assert statuses(db_session, subscription) == ["done"] + ["pending"] * 30
 
 
 @pytest.mark.asyncio

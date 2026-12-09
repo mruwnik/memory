@@ -14,6 +14,27 @@ describe('Combobox', () => {
     expect(screen.getByRole('combobox')).toHaveValue('Acme / #random')
   })
 
+  it('lists every option when opened on a filled value, and filters once typed into', () => {
+    render(<Combobox value="C2" onChange={() => {}} options={OPTIONS} />)
+    const input = screen.getByRole('combobox')
+    fireEvent.focus(input)
+    expect(screen.getAllByRole('option')).toHaveLength(3)
+    fireEvent.change(input, { target: { value: 'dev' } })
+    expect(screen.getAllByRole('option').map(o => o.textContent)).toEqual(['Beta / #dev'])
+  })
+
+  it.each([
+    ['C3', 'C3'],
+    ['custom-value', 'custom-value'],
+  ])('keeps %s when opened and Enter is pressed', (value, kept) => {
+    const onChange = vi.fn()
+    render(<Combobox value={value} onChange={onChange} options={OPTIONS} allowCustom />)
+    const input = screen.getByRole('combobox')
+    fireEvent.focus(input)
+    fireEvent.keyDown(input, { key: 'Enter' })
+    expect(onChange.mock.calls.at(-1)?.[0]).toBe(kept)
+  })
+
   it('filters options by typed query and selects one', () => {
     const onChange = vi.fn()
     render(<Combobox value="" onChange={onChange} options={OPTIONS} />)

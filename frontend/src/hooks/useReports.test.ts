@@ -40,22 +40,33 @@ const reportItem = {
   preview: null,
   metadata: { report_format: 'html' },
 }
-const nonReportItem = { ...reportItem, id: 2, metadata: { foo: 'bar' } }
-const nullMetaItem = { ...reportItem, id: 3, metadata: null }
 
 describe('useReports.listReports', () => {
-  it('requests doc modality with metadata and filters to items having report_format', async () => {
-    const fetchMock = routeMcp(mcpResult({ items: [reportItem, nonReportItem, nullMetaItem] }))
+  it('asks for reports only and follows has_more to the last page', async () => {
+    const pages = [
+      { items: [reportItem], has_more: true },
+      { items: [{ ...reportItem, id: 2 }], has_more: false },
+    ]
+    const fetchMock = mockFetch(async (input, init) => {
+      if (String(input).endsWith('/auth/me')) return mockResponse({ json: {} })
+      const { offset } = JSON.parse(init?.body as string).params.arguments
+      return mockResponse(mcpResult(pages[offset / 200]))
+    })
     const { result } = renderHook(() => useReports())
+
     const reports = await result.current.listReports()
-    expect(reports).toEqual([reportItem])
-    expect(mcpArgs(fetchMock, 'core_list_items')).toEqual({
-      modalities: ['doc'],
+
+    expect(reports.map(r => r.id)).toEqual([1, 2])
+    const calls = fetchMock.mock.calls.filter((c) => mcpToolFromRequest(c[0], c[1]) === 'core_list_items')
+    expect(calls.map(c => JSON.parse(c[1]?.body as string).params.arguments)).toEqual([0, 200].map(offset => ({
+      item_types: ['report'],
       limit: 200,
+      offset,
       sort_by: 'inserted_at',
       sort_order: 'desc',
       include_metadata: true,
-    })
+      include_total: false,
+    })))
   })
 
   it('returns an empty array when result is null', async () => {
@@ -155,9 +166,5 @@ describe('useReports.deleteReport', () => {
     expect(mcpArgs(fetchMock, 'reports_delete')).toEqual({ report_id: 7 })
   })
 
-  it('throws when the data payload carries an error field', async () => {
-    routeMcp(mcpResult({ error: 'cannot delete' }))
-    const { result } = renderHook(() => useReports())
-    await expect(result.current.deleteReport(7)).rejects.toThrow('cannot delete')
-  })
 })
+

@@ -10,6 +10,7 @@ import {
   ResponsiveContainer,
 } from 'recharts'
 import type { SystemMetricsResponse } from '@/hooks/useMetrics'
+import { AXIS_STYLE, ChartFigure } from '@/components/shared/ChartFigure'
 
 interface SystemHealthChartProps {
   data: SystemMetricsResponse
@@ -64,19 +65,21 @@ export const SystemHealthChart: React.FC<SystemHealthChartProps> = ({ data }) =>
     return <p className="no-data">No system metrics available</p>
   }
 
+  const percent = (value?: number) => value === undefined ? '—' : `${value.toFixed(1)}%`
   return (
+    <ChartFigure label="CPU, memory and disk use in percent over time, as lines."
+      columns={['Time', 'CPU', 'Memory', 'Disk']}
+      rows={chartData.map(p => [p.time, percent(p.cpu), percent(p.memory), percent(p.disk)])}>
     <ResponsiveContainer width="100%" height={300}>
       <LineChart data={chartData} margin={{ top: 5, right: 30, left: 0, bottom: 5 }}>
         <CartesianGrid strokeDasharray="3 3" stroke="#e2e8f0" />
         <XAxis
           dataKey="time"
-          tick={{ fontSize: 12 }}
-          stroke="#718096"
+          {...AXIS_STYLE}
         />
         <YAxis
           domain={[0, 100]}
-          tick={{ fontSize: 12 }}
-          stroke="#718096"
+          {...AXIS_STYLE}
           tickFormatter={(value) => `${value}%`}
         />
         <Tooltip
@@ -118,6 +121,7 @@ export const SystemHealthChart: React.FC<SystemHealthChartProps> = ({ data }) =>
         />
       </LineChart>
     </ResponsiveContainer>
+    </ChartFigure>
   )
 }
 

@@ -1,5 +1,7 @@
+import re
 from datetime import datetime, timedelta, timezone
 from functools import reduce
+from pathlib import Path
 
 import pytest
 from celery.exceptions import SoftTimeLimitExceeded
@@ -20,6 +22,25 @@ from memory.common.db.models import (
 from memory.common.db.models.events import MAX_RAW_PAYLOAD_BYTES, record_raw_event
 from memory.workers.tasks.maintenance import purge_agent_runs
 from tests.conftest import item_events, raw_events, route_item, unique_sha256
+
+NO_INGEST_PATH = {
+    "chat_message": "no code stores one",
+    "git_commit": "no code stores one",
+    "github_item": "abstract: its rows are github_issue or github_pr",
+}
+STORES_ITEMS = re.compile(r"^@pytest\.mark\.stores_items\(([^)]*)\)", re.M)
+
+
+def test_every_item_type_has_a_test_proving_its_ingest_writes_item_events():
+    # Subscriptions match on item events, so an ingest path that skips them leaves its type silent.
+    tests_dir = Path(__file__).parents[2]
+    marked = {
+        item_type
+        for path in tests_dir.rglob("test_*.py")
+        for types in STORES_ITEMS.findall(path.read_text())
+        for item_type in re.findall(r'"(\w+)"', types)
+    }
+    assert (marked | set(NO_INGEST_PATH), marked & set(NO_INGEST_PATH)) == (set(subscriptions.source_types()), set())
 
 
 def new_post(**fields):

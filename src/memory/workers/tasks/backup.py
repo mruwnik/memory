@@ -2,6 +2,7 @@
 
 import logging
 import os
+import shutil
 import subprocess
 import tarfile
 import tempfile
@@ -15,7 +16,9 @@ from cryptography.fernet import Fernet
 from memory.common import settings
 from memory.common.celery_app import app, BACKUP_PATH, BACKUP_ALL
 from memory.common.crypto import derive_encryption_key
-from memory.common.jobs import tracked_task
+from memory.common.db.connection import make_session
+from memory.common.db.models import SourceItem
+from memory.common.jobs import celery_request, tracked_task
 from memory.common.redis_pool import get_redis
 
 logger = logging.getLogger(__name__)
@@ -60,6 +63,22 @@ def aws_credentials_available() -> bool:
         return False
 
 
+def overwrites_existing_backups() -> bool:
+    """Whether this instance holds no items while the bucket already holds backups.
+
+    That is a box rebuilt on an empty volume: backing it up would replace the
+    real archives with empty ones before anyone restores them.
+    """
+    s3 = boto3.client("s3", region_name=settings.S3_BACKUP_REGION)
+    listing = s3.list_objects_v2(
+        Bucket=settings.S3_BACKUP_BUCKET, Prefix=f"{settings.S3_BACKUP_PREFIX}/", MaxKeys=1
+    )
+    if not listing.get("KeyCount"):
+        return False
+    with make_session() as session:
+        return session.query(SourceItem.id).first() is None
+
+
 def _dir_succeeded(result: dict) -> bool:
     """A per-directory result counts as a success if it uploaded or synced."""
     return bool(result.get("uploaded") or result.get("synced"))
@@ -86,21 +105,30 @@ def _dir_failed(result: dict) -> bool:
 
 
 @contextmanager
-def backup_lock(lock_name: str = "backup_all"):
+def backup_lock(lock_name: str = "backup_all", owner: str | None = None):
     """Acquire a distributed lock for backup operations using Redis.
 
     Prevents concurrent backup operations which could cause resource
     contention and inconsistent state.
 
     Uses a unique lock value to prevent releasing another process's lock
-    if this lock expires during a long-running operation.
+    if this lock expires during a long-running operation. A lock already held
+    by `owner` is taken over: that is the redelivery of a task whose worker
+    was killed holding it.
     """
     redis_client = get_redis()
     lock_key = f"memory:lock:{lock_name}"
-    lock_value = str(uuid.uuid4())
+    lock_value = owner or str(uuid.uuid4())
 
-    # Try to acquire lock with NX (only if not exists) and expiry
-    acquired = redis_client.set(lock_key, lock_value, nx=True, ex=BACKUP_LOCK_TIMEOUT)
+    take_over = """
+    if redis.call("get", KEYS[1]) == ARGV[1] then
+        return redis.call("expire", KEYS[1], ARGV[2])
+    end
+    return 0
+    """
+    acquired = redis_client.set(lock_key, lock_value, nx=True, ex=BACKUP_LOCK_TIMEOUT) or (
+        owner is not None and redis_client.eval(take_over, 1, lock_key, owner, BACKUP_LOCK_TIMEOUT)
+    )
     if not acquired:
         raise RuntimeError(f"Could not acquire backup lock '{lock_name}' - backup already in progress")
 
@@ -197,6 +225,14 @@ def encrypt_file_streaming(input_path: Path, output_path: Path) -> None:
         raise RuntimeError(f"openssl encryption failed: {result.stderr.decode()}")
 
 
+def scratch_dir() -> Path:
+    """Where tarballs are staged: on disk, since the worker's /tmp is a tmpfs
+    charged to its memory limit. Not a storage dir, so never backed up."""
+    path = settings.FILE_STORAGE_DIR / ".backup-tmp"
+    path.mkdir(parents=True, exist_ok=True)
+    return path
+
+
 @contextmanager
 def create_tarball_file(directory: Path):
     """Create a gzipped tarball of a directory using a temp file.
@@ -210,7 +246,7 @@ def create_tarball_file(directory: Path):
         return
 
     # Create temp file for tarball
-    fd, tar_path = tempfile.mkstemp(suffix=".tar.gz")
+    fd, tar_path = tempfile.mkstemp(suffix=".tar.gz", dir=scratch_dir())
     try:
         os.close(fd)  # Close the fd, we'll open with tarfile
         with tarfile.open(tar_path, mode="w:gz") as tar:
@@ -230,13 +266,13 @@ def sync_unencrypted_directory(path: Path) -> dict:
 
     s3_uri = f"s3://{settings.S3_BACKUP_BUCKET}/{settings.S3_BACKUP_PREFIX}/{path.name}"
 
+    # No --delete: a box rebuilt on an empty volume would empty the backup.
     cmd = [
         "aws",
         "s3",
         "sync",
         str(path),
         s3_uri,
-        "--delete",
         "--region",
         settings.S3_BACKUP_REGION,
     ]
@@ -256,7 +292,7 @@ def sync_unencrypted_directory(path: Path) -> dict:
         logger.exception(f"Sync timed out for {path}")
         return {"synced": False, "directory": path, "error": "timeout"}
     except subprocess.CalledProcessError as e:
-        logger.error(f"Failed to sync {path}: {e.stderr}")
+        logger.error(f"Failed to sync {path}: aws exited with status {e.returncode}")
         # Include stderr in the returned error so the failure surfaced to the
         # operator (via BackupError) carries the actual S3/AWS reason, not just
         # the bare non-zero-exit message.
@@ -293,7 +329,7 @@ def backup_encrypted_directory(path: Path) -> dict:
         if tar_size > MAX_FERNET_SIZE:
             logger.info(f"Using streaming encryption for large file ({tar_size} bytes)")
             # Create temp file for encrypted output
-            enc_fd, enc_path = tempfile.mkstemp(suffix=".enc")
+            enc_fd, enc_path = tempfile.mkstemp(suffix=".enc", dir=scratch_dir())
             os.close(enc_fd)
             try:
                 encrypt_file_streaming(tar_path, Path(enc_path))
@@ -304,12 +340,7 @@ def backup_encrypted_directory(path: Path) -> dict:
                 logger.info(
                     f"Uploading encrypted {path} to s3://{settings.S3_BACKUP_BUCKET}/{s3_key}"
                 )
-                s3_client.upload_file(
-                    enc_path,
-                    settings.S3_BACKUP_BUCKET,
-                    s3_key,
-                    ExtraArgs={"ServerSideEncryption": "AES256"},
-                )
+                s3_client.upload_file(enc_path, settings.S3_BACKUP_BUCKET, s3_key)
                 return {
                     "uploaded": True,
                     "directory": path,
@@ -343,7 +374,6 @@ def backup_encrypted_directory(path: Path) -> dict:
             Bucket=settings.S3_BACKUP_BUCKET,
             Key=s3_key,
             Body=encrypted_bytes,
-            ServerSideEncryption="AES256",
         )
         return {
             "uploaded": True,
@@ -394,6 +424,13 @@ def backup_all_to_s3():
             "environment."
         )
 
+    if overwrites_existing_backups():
+        raise BackupError(
+            "The database holds no items but the backup bucket already holds "
+            "backups: restore them first, or set a new S3_BACKUP_PREFIX for a "
+            "new instance."
+        )
+
     # Acquire the lock in its own try/except so that ONLY lock contention is
     # downgraded to a benign "skipped". The backup work must run outside this
     # handler: a RuntimeError raised by real backup work has to propagate (fail
@@ -401,7 +438,7 @@ def backup_all_to_s3():
     # silent-outage bug this task guards against.
     try:
         stack = ExitStack()
-        stack.enter_context(backup_lock())
+        stack.enter_context(backup_lock(owner=getattr(celery_request(None), "id", None)))
     except RuntimeError as e:
         # backup_lock() raises RuntimeError only when another backup already
         # holds the lock — a benign skip, not a failure.
@@ -413,6 +450,8 @@ def backup_all_to_s3():
     # the lock-acquisition try/except above scoped to lock contention only.
     with stack:
         logger.info("Starting S3 backup...")
+        # What a killed run staged is still on disk.
+        shutil.rmtree(scratch_dir(), ignore_errors=True)
 
         results = []
         for dir_name in settings.storage_dirs:
@@ -430,6 +469,8 @@ def backup_all_to_s3():
             for r in failed
         )
         status = "failed" if not succeeded else "partial"
+        # The summary quotes aws-cli stderr (bucket, key prefixes, IAM ARNs): it
+        # goes in the BackupError, the log names the directories only.
         logger.error(
             "S3 backup %s — %d failed, %d succeeded, %d skipped of %d: %s",
             status,
@@ -437,7 +478,7 @@ def backup_all_to_s3():
             len(succeeded),
             len(skipped),
             len(results),
-            summary,
+            ", ".join(str(r.get("dir")) for r in failed),
         )
         raise BackupError(
             f"S3 backup {status}: {len(failed)}/{len(results)} directories "

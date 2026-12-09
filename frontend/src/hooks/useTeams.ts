@@ -62,14 +62,8 @@ export interface TeamSaved {
   warnings?: string[]
 }
 
-type Envelope = { error?: string }
-
-// MCP tools report failures as `{error}` in a normal result, so turn them into throws.
-const unwrap = <T extends Envelope>(result: T[] | undefined, fallback: string): T => {
-  const r = result?.[0]
-  if (!r || r.error) throw new Error(r?.error || fallback)
-  return r
-}
+// What people_fetch lists of each of a person's teams
+export type PersonTeam = Pick<Team, 'id' | 'slug' | 'name'>
 
 export interface TeamFilters {
   tags?: string[]
@@ -81,38 +75,38 @@ export const useTeams = () => {
   const { mcpCall } = useMCP()
 
   const listTeams = useCallback(async (filters: TeamFilters = {}): Promise<Team[]> => {
-    const result = await mcpCall<({ teams?: Team[] } & Envelope)[]>('teams_list_all', {
+    const result = await mcpCall<{ teams?: Team[] }[]>('teams_list_all', {
       tags: filters.tags,
       include_inactive: filters.include_inactive ?? false,
       include_projects: filters.include_projects ?? false,
     })
-    return unwrap(result, 'Failed to load teams').teams || []
+    return result[0]?.teams ?? []
   }, [mcpCall])
 
   const getTeam = useCallback(async (team: string | number, includeMembers = true, includeProjects = false): Promise<Team | null> => {
-    const result = await mcpCall<({ team?: Team } & Envelope)[]>('teams_fetch', {
+    const result = await mcpCall<{ team?: Team }[]>('teams_fetch', {
       team,
       include_members: includeMembers,
       include_projects: includeProjects,
     })
-    return unwrap(result, 'Failed to load team').team || null
+    return result[0]?.team ?? null
   }, [mcpCall])
 
   const createTeam = useCallback(async (data: TeamCreate): Promise<TeamSaved> => {
-    const result = await mcpCall<(TeamSaved & Envelope)[]>('teams_upsert', data)
-    return unwrap(result, 'Failed to create team')
+    const result = await mcpCall<TeamSaved[]>('teams_upsert', { ...data, create_only: true })
+    return result[0] ?? {}
   }, [mcpCall])
 
   const updateTeam = useCallback(async (team: string | number, data: TeamUpdate): Promise<TeamSaved> => {
     // The upsert identifies the team by slug and requires a name
     const existing = await getTeam(team, false, false)
     if (!existing) throw new Error('Team not found')
-    const result = await mcpCall<(TeamSaved & Envelope)[]>('teams_upsert', {
+    const result = await mcpCall<TeamSaved[]>('teams_upsert', {
       ...data,
       name: data.name ?? existing.name,
       slug: existing.slug,
     })
-    return unwrap(result, 'Failed to update team')
+    return result[0] ?? {}
   }, [mcpCall, getTeam])
 
   /**
@@ -123,48 +117,46 @@ export const useTeams = () => {
    *               Maps to project access: member->contributor, lead->manager, admin->admin
    */
   const addMember = useCallback(async (team: string | number, person: string | number, role: 'member' | 'lead' | 'admin' = 'member'): Promise<void> => {
-    unwrap(await mcpCall<Envelope[]>('teams_team_add_member', { team, person, role }), 'Failed to add member')
+    await mcpCall('teams_team_add_member', { team, person, role })
   }, [mcpCall])
 
   const removeMember = useCallback(async (team: string | number, person: string | number): Promise<void> => {
-    unwrap(await mcpCall<Envelope[]>('teams_team_remove_member', { team, person }), 'Failed to remove member')
+    await mcpCall('teams_team_remove_member', { team, person })
   }, [mcpCall])
 
   const listMembers = useCallback(async (team: string | number): Promise<TeamMember[]> => {
-    const result = await mcpCall<({ team?: Team } & Envelope)[]>('teams_fetch', {
+    const result = await mcpCall<{ team?: Team }[]>('teams_fetch', {
       team,
       include_members: true,
       include_projects: false,
     })
-    return unwrap(result, 'Failed to load team members').team?.members || []
+    return result[0]?.team?.members ?? []
   }, [mcpCall])
 
-  const getPersonTeams = useCallback(async (person: string | number): Promise<Team[]> => {
-    // Use people_fetch with include_teams to get a person's teams
-    const result = await mcpCall<{ person: { teams?: Team[] }; error?: string }[]>('people_fetch', {
+  const getPersonTeams = useCallback(async (person: string | number): Promise<PersonTeam[]> => {
+    const result = await mcpCall<{ teams?: PersonTeam[] }[]>('people_fetch', {
       identifier: person,
       include_teams: true,
     })
-    return result?.[0]?.person?.teams || []
+    return result[0]?.teams ?? []
   }, [mcpCall])
 
   // Project-Team associations
   const listProjectTeams = useCallback(async (project: number): Promise<Team[]> => {
-    // Assign/unassign rewrite the whole team list from this, so a failed fetch must not read as "no teams"
-    const result = await mcpCall<({ project?: { teams?: Team[] } } & Envelope)[]>('projects_fetch', {
+    const result = await mcpCall<{ project?: { teams?: Team[] } }[]>('projects_fetch', {
       project_id: project,
       include_teams: true,
     })
-    return unwrap(result, 'Failed to load project teams').project?.teams || []
+    return result[0]?.project?.teams ?? []
   }, [mcpCall])
 
   const assignTeamToProject = useCallback(async (project: number, teamId: number): Promise<void> => {
     const currentTeamIds = (await listProjectTeams(project)).map(t => t.id)
     if (currentTeamIds.includes(teamId)) return
-    unwrap(await mcpCall<Envelope[]>('projects_upsert', {
+    await mcpCall('projects_upsert', {
       project_id: project,
       team_ids: [...currentTeamIds, teamId],
-    }), 'Failed to assign team')
+    })
   }, [mcpCall, listProjectTeams])
 
   const unassignTeamFromProject = useCallback(async (project: number, teamId: number): Promise<void> => {
@@ -172,10 +164,10 @@ export const useTeams = () => {
     if (!currentTeamIds.includes(teamId)) return
     const newTeamIds = currentTeamIds.filter(id => id !== teamId)
     if (newTeamIds.length === 0) throw new Error('Cannot remove the last team - projects require at least one team')
-    unwrap(await mcpCall<Envelope[]>('projects_upsert', {
+    await mcpCall('projects_upsert', {
       project_id: project,
       team_ids: newTeamIds,
-    }), 'Failed to unassign team')
+    })
   }, [mcpCall, listProjectTeams])
 
   return {

@@ -97,6 +97,7 @@ def mock_archive_fetcher():
 
 
 @patch("memory.workers.tasks.blogs.parse_webpage")
+@pytest.mark.stores_items("blog_post")
 def test_sync_webpage_success(mock_parse, mock_article, db_session, qdrant):
     """Test successful webpage synchronization."""
     mock_parse.return_value = mock_article
@@ -236,6 +237,19 @@ def test_sync_article_feed_inactive(inactive_article_feed, db_session):
     result = blogs.sync_article_feed(inactive_article_feed.id)
 
     assert result == {"status": "error", "error": "Feed not found or inactive"}
+
+
+@pytest.mark.parametrize("url", ["http://127.0.0.1/feed", "http://10.0.0.1/feed", "http://localhost/feed"])
+@patch("memory.workers.tasks.blogs.get_feed_parser")
+def test_sync_article_feed_refuses_a_feed_on_an_internal_host(mock_get_parser, sample_article_feed, db_session, url):
+    sample_article_feed.url = url
+    db_session.commit()
+
+    result = blogs.sync_article_feed(sample_article_feed.id)
+
+    assert result["status"] == "error"
+    assert result["error"].startswith("URL not allowed")
+    mock_get_parser.assert_not_called()
 
 
 @patch("memory.workers.tasks.blogs.get_feed_parser")

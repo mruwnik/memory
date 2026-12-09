@@ -12,11 +12,13 @@ from typing import Any
 
 from fastmcp import Client
 from fastmcp.server.auth.auth import AccessToken
+from fastmcp.server.dependencies import get_access_token
 from mcp.server.auth.middleware.auth_context import auth_context_var
 from mcp.server.auth.middleware.bearer_auth import AuthenticatedUser
 
 from memory.api.auth import lookup_principal, system_scopes
 from memory.common.db.connection import make_session
+from memory.common.db.models.events import CAUSING_RUN
 from memory.common.access_control import narrow_scopes
 
 
@@ -28,6 +30,20 @@ RUN_CLAIM = "run_id"
 def calling_run(access: AccessToken | None) -> str | None:
     """The run calling a tool through `memory_tools`, if any."""
     return (access.claims or {}).get(RUN_CLAIM) if access is not None else None
+
+
+def in_run() -> bool:
+    """Whether the current tool call comes from a run memory hosts. A worker
+    calls tools with its own credentials, which carry no run claim, so this and
+    the run deny lists restrict memory-hosted runs only."""
+    return calling_run(get_access_token()) is not None
+
+
+def refuse_in_run() -> None:
+    """Refuse a tool that changes who can see what (spec.DENIED_TOOLS); the spec
+    deny list keeps runs from being given it, this refuses it if one is anyway."""
+    if in_run():
+        raise PermissionError("this tool can't be called inside an agent run")
 
 
 @dataclass(frozen=True)
@@ -97,8 +113,10 @@ async def memory_tools(
     # Set before the client spawns the in-memory server task, which copies the
     # current context, so each client's identity is fixed at creation.
     reset = auth_context_var.set(AuthenticatedUser(access))
+    run = CAUSING_RUN.set(run_id)
     try:
         async with Client(mcp) as client:
             yield MemoryTools(client)
     finally:
+        CAUSING_RUN.reset(run)
         auth_context_var.reset(reset)

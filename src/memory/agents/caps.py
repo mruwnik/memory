@@ -4,16 +4,20 @@ Runs pay with their owner's provider key, so only the caps the user set (the
 agent's, the API key's, the provider key's) and the default per-run and daily
 caps apply.
 
-Concurrent runs that start against the same remaining amount can overshoot a
-daily pool by at most (concurrency - 1) x the per-run cap; that's accepted
-rather than locking.
+A live root run's tree counts against a daily pool with at least the root's cap, which
+it and the runs it starts may still spend, so runs queued back to back can't each take
+the same remainder. Its children's caps are carved out of that reservation, so their
+spend counts once, inside it, and a pool the live root already holds doesn't limit
+them again.
+Runs whose enqueues race the check can still overshoot a pool by at most
+(concurrency - 1) x the per-run cap; that's accepted rather than locking.
 """
 
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 
-from sqlalchemy import ColumnElement, func, select
+from sqlalchemy import ColumnElement, Select, func, select
 from sqlalchemy.dialects.postgresql import insert
 
 from memory.common import settings
@@ -61,14 +65,41 @@ class Pool:
         return max(self.cap - self.spent, Decimal(0))
 
 
+def committed_cost(db: DBSession, runs: Select) -> Decimal:
+    """What the runs whose ids `runs` selects take from a pool: what each spent, plus,
+    for each live root among them, whatever of its cap its tree hasn't spent yet, which
+    it and the runs it starts may still spend."""
+    spent = db.query(func.coalesce(func.sum(AgentRun.cost_usd), 0)).filter(AgentRun.id.in_(runs))
+    tree = (
+        select(AgentRun.id.label("root_id"), AgentRun.id)
+        .where(
+            AgentRun.id.in_(runs),
+            AgentRun.parent_run_id.is_(None),
+            AgentRun.status.not_in(TERMINAL_STATUSES),
+        )
+        .cte("live_tree", recursive=True)
+    )
+    tree = tree.union_all(
+        select(tree.c.root_id, AgentRun.id).where(AgentRun.parent_run_id == tree.c.id)
+    )
+    tree_spent = (
+        select(tree.c.root_id, func.sum(AgentRun.cost_usd).label("spent"))
+        .join(AgentRun, AgentRun.id == tree.c.id)
+        .group_by(tree.c.root_id)
+        .subquery()
+    )
+    unspent = (
+        db.query(
+            func.coalesce(func.sum(func.greatest(AgentRun.max_cost_usd - tree_spent.c.spent, 0)), 0)
+        )
+        .join(tree_spent, tree_spent.c.root_id == AgentRun.id)
+    )
+    return Decimal(spent.scalar()) + Decimal(unspent.scalar())
+
+
 def spent_last_24h(db: DBSession, *conditions) -> Decimal:
     since = datetime.now(timezone.utc) - timedelta(hours=24)
-    total = (
-        db.query(func.coalesce(func.sum(AgentRun.cost_usd), 0))
-        .filter(AgentRun.created_at > since, *conditions)
-        .scalar()
-    )
-    return Decimal(total)
+    return committed_cost(db, select(AgentRun.id).where(AgentRun.created_at > since, *conditions))
 
 
 def tree_spent_last_24h(db: DBSession, *conditions) -> Decimal:
@@ -78,12 +109,7 @@ def tree_spent_last_24h(db: DBSession, *conditions) -> Decimal:
     tree = roots.cte("tree", recursive=True)
     # UNION, not UNION ALL: a descendant that also matches is counted once.
     tree = tree.union(select(AgentRun.id).where(AgentRun.parent_run_id == tree.c.id))
-    total = (
-        db.query(func.coalesce(func.sum(AgentRun.cost_usd), 0))
-        .filter(AgentRun.id.in_(select(tree.c.id)))
-        .scalar()
-    )
-    return Decimal(total)
+    return committed_cost(db, select(tree.c.id))
 
 
 def children_cost(db: DBSession, run_id: str) -> Decimal:
@@ -164,12 +190,19 @@ def daily_pools(
     definition: AgentDefinition | None,
     api_key: APIKey | None,
     provider_key: LLMProviderKey,
+    root: AgentRun | None = None,
 ) -> list[Pool]:
     """The pools a run charges: each daily cap the user set (definition, API key, provider
     key), counting all spend through it. A provider key with no daily cap, on an agent with
-    none, gets AGENT_DEFAULT_USER_KEY_DAILY_COST_USD."""
+    none, gets AGENT_DEFAULT_USER_KEY_DAILY_COST_USD. Pools a live `root` run holds its
+    cap in are left out: a run it started is paid from that cap."""
+    held = root if root is not None and root.status not in TERMINAL_STATUSES else None
     pools = []
-    if api_key is not None and api_key.agent_max_daily_cost_usd is not None:
+    if (
+        api_key is not None
+        and api_key.agent_max_daily_cost_usd is not None
+        and not (held and held.api_key_id == api_key.id)
+    ):
         pools.append(
             Pool(
                 "API key pool",
@@ -177,7 +210,11 @@ def daily_pools(
                 spent_last_24h(db, AgentRun.api_key_id == api_key.id),
             )
         )
-    if definition is not None and spec_daily_cap is not None:
+    if (
+        definition is not None
+        and spec_daily_cap is not None
+        and not (held and held.definition_id == definition.id)
+    ):
         pools.append(
             Pool(
                 "definition pool",
@@ -189,7 +226,7 @@ def daily_pools(
     key_cap = provider_key.max_cost_usd_per_day
     if key_cap is None and (definition is None or spec_daily_cap is None):
         key_cap = settings.AGENT_DEFAULT_USER_KEY_DAILY_COST_USD
-    if key_cap is not None:
+    if key_cap is not None and not (held and held.provider_key_id == provider_key.id):
         pools.append(
             Pool(
                 "provider key pool",
@@ -221,14 +258,17 @@ def resolve_run_cap(
     definition: AgentDefinition | None,
     api_key: APIKey | None,
     provider_key: LLMProviderKey,
+    root: AgentRun | None = None,
 ) -> Decimal:
-    """The effective per-run cap, or CapExceeded naming the first exhausted pool."""
+    """The effective per-run cap, or CapExceeded naming the first exhausted pool. A run
+    started under `root` isn't held to the pools root's cap is reserved in."""
     pools = daily_pools(
         db,
         spec_daily_cap=spec_daily_cap,
         definition=definition,
         api_key=api_key,
         provider_key=provider_key,
+        root=root,
     )
     for pool in pools:
         if pool.remaining <= 0:

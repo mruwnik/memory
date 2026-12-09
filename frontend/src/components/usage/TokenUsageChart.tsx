@@ -11,6 +11,8 @@ import {
 } from 'recharts'
 import { TelemetryMetricDataPoint, TelemetryMetricsResponse } from '@/hooks/useUsage'
 import { EmptyState } from '@/components/shared/ui'
+import { formatBucket } from '@/utils/format'
+import { AXIS_STYLE, ChartFigure } from '@/components/shared/ChartFigure'
 
 interface TokenUsageChartProps {
   data: TelemetryMetricsResponse | null
@@ -48,7 +50,7 @@ export const TokenUsageChart: React.FC<TokenUsageChartProps> = ({ data, seriesOf
   const chartData = Array.from(byTimestamp.entries())
     .map(([timestamp, values]) => ({
       timestamp,
-      time: formatTime(timestamp),
+      time: formatBucket(timestamp, data.granularity_minutes),
       ...values,
     }))
     .sort((a, b) => a.timestamp.localeCompare(b.timestamp))
@@ -57,17 +59,18 @@ export const TokenUsageChart: React.FC<TokenUsageChartProps> = ({ data, seriesOf
   const sourceList = Array.from(sources)
 
   return (
+    <ChartFigure label={`Tokens over time, stacked as areas by ${sourceList.join(', ')}.`}
+      columns={['Time', ...sourceList]}
+      rows={chartData.map(point => [point.time, ...sourceList.map(source => ((point as Record<string, unknown>)[source] as number | undefined ?? 0).toLocaleString())])}>
     <ResponsiveContainer width="100%" height={250}>
       <AreaChart data={chartData} margin={{ top: 10, right: 30, left: 0, bottom: 0 }}>
         <CartesianGrid strokeDasharray="3 3" stroke="#e2e8f0" />
         <XAxis
           dataKey="time"
-          tick={{ fontSize: 12 }}
-          stroke="#94a3b8"
+          {...AXIS_STYLE}
         />
         <YAxis
-          tick={{ fontSize: 12 }}
-          stroke="#94a3b8"
+          {...AXIS_STYLE}
           tickFormatter={(value) => formatNumber(value)}
         />
         <Tooltip
@@ -93,17 +96,10 @@ export const TokenUsageChart: React.FC<TokenUsageChartProps> = ({ data, seriesOf
         ))}
       </AreaChart>
     </ResponsiveContainer>
+    </ChartFigure>
   )
 }
 
-function formatTime(isoString: string): string {
-  const date = new Date(isoString)
-  return date.toLocaleTimeString(undefined, {
-    hour: '2-digit',
-    minute: '2-digit',
-    hour12: false,
-  })
-}
 
 function formatNumber(value: number): string {
   if (value >= 1_000_000) return `${(value / 1_000_000).toFixed(1)}M`

@@ -4,10 +4,17 @@ from typing import Any, cast
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from aiohttp import web
+from aiohttp.test_utils import TestServer
 
+from memory.common import markets
 from memory.common.markets import (
+    ResponseTooLarge,
+    compare_forecasts_data,
     format_manifold_market,
     get_manifold_resolved,
+    market_session,
+    path_segment,
     question_similarity,
     search_polymarket_markets,
 )
@@ -142,3 +149,67 @@ async def test_format_manifold_market_keeps_zero_resolution_probability():
     result = await format_manifold_market(session, cast(Any, market))
 
     assert result["answers"] == {"A": 0.0, "B": 1}
+
+
+@pytest.mark.asyncio
+async def test_consensus_averages_only_markets_asking_the_leading_question():
+    markets = [
+        {"source": "manifold", "question": "Will Trump win the 2028 election?", "probability": 0.6, "volume": 5000},
+        {"source": "kalshi", "question": "Trump wins the 2028 election", "probability": 0.4, "volume": 4000},
+        {"source": "polymarket", "question": "Will the UK hold a general election in 2027?", "probability": 0.1, "volume": 1000},
+    ]
+    with patch("memory.common.markets.search_markets", AsyncMock(return_value=markets)):
+        result = await compare_forecasts_data("consensus-grouping-test")
+
+    assert (result["consensus_question"], result["consensus_markets"], result["consensus"]) == (
+        "Will Trump win the 2028 election?",
+        2,
+        round((0.6 * 5000 + 0.4 * 4000) / 9000, 3),
+    )
+    assert result["disagreement"] == 0.141
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("chunked", [False, True])
+async def test_a_market_response_over_the_cap_is_refused(chunked):
+    async def big(request):
+        response = web.StreamResponse() if chunked else web.json_response({"padding": "x" * 2000})
+        if not chunked:
+            return response
+        response.enable_chunked_encoding()
+        await response.prepare(request)
+        for _ in range(4):
+            await response.write(b"x" * 600)
+        return response
+
+    app = web.Application()
+    app.router.add_get("/big", big)
+    async with TestServer(app) as server:
+        with patch.object(markets, "MAX_MARKET_RESPONSE_BYTES", 1000):
+            async with market_session() as session, session.get(server.make_url("/big")) as resp:
+                with pytest.raises(ResponseTooLarge):
+                    await resp.read()
+
+
+@pytest.mark.parametrize("market_id, segment", [("abc-123", "abc-123"), ("../users/me?x=1", "..%2Fusers%2Fme%3Fx%3D1")])
+def test_a_market_id_stays_one_path_segment(market_id, segment):
+    assert path_segment(market_id) == segment
+
+
+@pytest.mark.parametrize("market_id", ["", ".", ".."])
+def test_a_market_id_that_is_a_dot_segment_is_refused(market_id):
+    # URL normalisation would collapse these into the parent path.
+    with pytest.raises(ValueError):
+        path_segment(market_id)
+
+
+@pytest.mark.asyncio
+async def test_a_market_response_under_the_cap_reads_as_json():
+    async def small(request):
+        return web.json_response({"id": "m1"})
+
+    app = web.Application()
+    app.router.add_get("/small", small)
+    async with TestServer(app) as server:
+        async with market_session() as session, session.get(server.make_url("/small")) as resp:
+            assert await resp.json() == {"id": "m1"}

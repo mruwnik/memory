@@ -10,7 +10,7 @@ import pathlib
 import re
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
-from typing import TYPE_CHECKING, Any, Annotated, Mapping, Sequence, TypedDict, cast
+from typing import TYPE_CHECKING, Any, Annotated, Literal, Mapping, Sequence, TypedDict, cast, get_args
 import uuid
 
 from PIL import Image
@@ -90,9 +90,7 @@ def handle_duplicate_sha256(session, flush_context, instances):
     The list of expunged objects is attached to
     ``session.info["expunged_dupes"]`` (overwritten on each flush). Bulk
     ingest paths that count len(committed) or rely on ``item.id`` being
-    populated post-flush should consult that list — silent expunge with no
-    caller signal previously made successful-looking commits silently drop
-    rows.
+    populated post-flush should consult that list.
     """
     # Find all SourceItem objects being added
     new_items = [obj for obj in session.new if isinstance(obj, SourceItem)]
@@ -104,15 +102,7 @@ def handle_duplicate_sha256(session, flush_context, instances):
     expunged: list[SourceItem] = []
     items: dict[bytes, SourceItem] = {}
     for item in new_items:
-        # ``getattr`` with default eliminates the AttributeError path
-        # entirely (a missing ``sha256`` attribute now silently skips,
-        # which is the correct behaviour: rows without a hash can't
-        # collide). Anything else raised from the descriptor (a broken
-        # subclass with custom logic, etc.) propagates and aborts the
-        # flush — those errors *should* be loud, since they signal a
-        # real bug. Parvati flagged in PR #77 that the old try/except
-        # shape mixed both cases; this is the cleaner version they
-        # suggested.
+        # Rows without a hash can't collide.
         sha256 = getattr(item, "sha256", None)
         if sha256 is None:
             continue
@@ -125,10 +115,6 @@ def handle_duplicate_sha256(session, flush_context, instances):
 
         items[sha256] = item
 
-    # Bug fix: previously this branch checked `new_items` (recomputed at the
-    # top and never modified inside the loop) rather than `items`, so it never
-    # short-circuited and we always issued ``SourceItem.sha256.in_({})`` —
-    # a needless DB roundtrip on every flush whose new items have sha256=None.
     if not items:
         session.info["expunged_dupes"] = expunged
         return
@@ -201,16 +187,16 @@ def image_filenames(chunk_id: str, images: Sequence[Image.Image]) -> list[str]:
     for i, image in enumerate(images):
         # A shrunk image no longer matches the file it was read from.
         if shrink_for_embedding(image) or not getattr(image, "filename", None):
-            image.filename = str(save_chunk_image(image, f"{chunk_id}_{i}"))  # type: ignore
+            image.filename = str(save_chunk_image(image, f"{chunk_id}_{i}"))  # pyright: ignore[reportAttributeAccessIssue]
 
-    return [image.filename for image in images]  # type: ignore
+    return [image.filename for image in images]  # pyright: ignore[reportAttributeAccessIssue]
 
 
 def add_pics(chunk: str, images: Sequence[Image.Image]) -> list[extract.MulitmodalChunk]:
     return [chunk] + [
         i
         for i in images
-        if getattr(i, "filename", None) and i.filename in chunk  # type: ignore
+        if getattr(i, "filename", None) and i.filename in chunk  # pyright: ignore[reportAttributeAccessIssue, reportReturnType]
     ]
 
 
@@ -527,6 +513,24 @@ class AccessControlMixin:
     default_sensitivity: str = "basic"
 
 
+def chain_placement(chain: Sequence[Any]) -> tuple[int | None, str | None]:
+    """The project and sensitivity a data-source chain (most specific source
+    first) gives its content: each field independently takes the first value
+    set along the chain."""
+    project_id = next(
+        (source.project_id for source in chain if getattr(source, "project_id", None) is not None),
+        None,
+    )
+    sensitivity = next(
+        (source.sensitivity for source in chain if getattr(source, "sensitivity", None)), None
+    )
+    return project_id, sensitivity
+
+
+# Typed, so a misspelt status fails type checking rather than at flush or in a filter.
+EmbedStatus = Literal["RAW", "QUEUED", "STORED", "FAILED", "SKIPPED"]
+
+
 class SourceItem(AccessControlMixin, Base):
     """Base class for all content in the system using SQLAlchemy's joined table inheritance."""
 
@@ -555,7 +559,7 @@ class SourceItem(AccessControlMixin, Base):
     filename: Mapped[str | None] = mapped_column(Text, nullable=True)
 
     # Chunks relationship
-    embed_status: Mapped[str] = mapped_column(Text, nullable=False, server_default="RAW")
+    embed_status: Mapped[EmbedStatus] = mapped_column(Text, nullable=False, server_default="RAW")
     embed_attempts: Mapped[int] = mapped_column(
         Integer, nullable=False, default=0, server_default="0"
     )
@@ -628,7 +632,7 @@ class SourceItem(AccessControlMixin, Base):
 
     # Add table-level constraint and indexes
     __table_args__ = (
-        CheckConstraint("embed_status IN ('RAW','QUEUED','STORED','FAILED','SKIPPED')"),
+        CheckConstraint(f"embed_status IN ({','.join(f"'{s}'" for s in get_args(EmbedStatus))})"),
         CheckConstraint(
             "verification_failures >= 0", name="verification_failures_non_negative"
         ),
@@ -693,7 +697,7 @@ class SourceItem(AccessControlMixin, Base):
 
         for confidence_type, score in confidence_updates.items():
             if current_score := current.get(confidence_type):
-                current_score.score = score  # type: ignore[assignment]
+                current_score.score = score  # pyright: ignore[reportAttributeAccessIssue]
             else:
                 new_score = ConfidenceScore(
                     source_item_id=self.id, confidence_type=confidence_type, score=score
@@ -858,7 +862,7 @@ class SourceItem(AccessControlMixin, Base):
     @property
     def display_contents(self) -> dict | None:
         payload = self.as_payload()
-        payload.pop("source_id", None)  # type: ignore
+        payload.pop("source_id", None)
         title = self.display_title
         return {
             **({"title": title} if title else {}),
@@ -924,36 +928,21 @@ class SourceItem(AccessControlMixin, Base):
         Returns:
             Tuple of (resolved_project_id, resolved_sensitivity)
         """
-        chain = self.get_data_source_chain()
+        chain_project_id, chain_sensitivity = chain_placement(self.get_data_source_chain())
 
-        # Resolve project_id: explicit override -> walk chain -> class
-        # default. An inherited value is treated as absent so it gets
-        # re-resolved (the source may have moved between projects).
+        # An inherited value is treated as absent so it gets re-resolved
+        # (the source may have moved between projects).
         project_id = None if self.project_id_inherited else self.project_id
         if project_id is None:
-            for source in chain:
-                candidate = getattr(source, "project_id", None)
-                if candidate is not None:
-                    project_id = candidate
-                    break
+            project_id = chain_project_id
         if project_id is None:
             project_id = self.default_project_id
 
-        # Resolve sensitivity independently. Note: sensitivity column is
-        # NOT NULL with server_default="basic", but SQLAlchemy may not
-        # apply defaults until flush — so for in-memory pre-commit
-        # objects sensitivity can be None or empty.
+        # The sensitivity column is NOT NULL with server_default="basic", but
+        # SQLAlchemy may not apply defaults until flush, so for in-memory
+        # pre-commit objects it can be None or empty.
         sensitivity = None if self.sensitivity_inherited else self.sensitivity
-        if not sensitivity:
-            for source in chain:
-                candidate = getattr(source, "sensitivity", None)
-                if candidate:
-                    sensitivity = candidate
-                    break
-        if not sensitivity:
-            sensitivity = self.default_sensitivity
-
-        return project_id, sensitivity
+        return project_id, sensitivity or chain_sensitivity or self.default_sensitivity
 
     @property
     def llm_key_holder(self) -> LLMKeyChoice | None:
@@ -1082,3 +1071,10 @@ register_access_control_inheritance_tracking(SourceItem)
 def mark_access_payload_stale(target, value, oldvalue, initiator):
     if value != oldvalue:
         target.access_payload_stale = True
+
+
+# Payloads carry the people too: the person access override and filter read them.
+@event.listens_for(SourceItem.people, "append", propagate=True)
+@event.listens_for(SourceItem.people, "remove", propagate=True)
+def mark_people_payload_stale(target, value, initiator):
+    target.access_payload_stale = True

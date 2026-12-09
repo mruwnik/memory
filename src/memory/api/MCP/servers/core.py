@@ -6,19 +6,20 @@ import base64
 import logging
 import textwrap
 from datetime import date, datetime, timedelta, timezone
+from collections.abc import Collection
 from typing import Any
 
 from fastmcp import FastMCP
 from pydantic import BaseModel
-from sqlalchemy import Text, func, select
+from sqlalchemy import Text, exists, func, select
 from sqlalchemy import cast as sql_cast
 from sqlalchemy.dialects.postgresql import ARRAY
 from sqlalchemy.orm import selectinload
 
-from memory.agents.subscription_input import new_tag, preamble, wrap_fields
+from memory.agents.subscription_input import new_tag, preamble, untrusted, wrap_fields
 from memory.api.MCP.access import (
-    build_mcp_user_access_filter,
     fetch_accessible_source_items,
+    get_current_user_access_filter,
     get_mcp_current_user,
     log_item_access,
     log_search_access,
@@ -38,6 +39,7 @@ from memory.api.search.filters import (
     FILTER_REGISTRY,
     apply_content_filters_sql,
     reject_unknown_filter_keys,
+    sql_only_clauses,
 )
 from memory.api.search.item_browse import (
     CONNECTIONS,
@@ -49,7 +51,7 @@ from memory.api.search.item_browse import (
     connection_for,
     text_match_clause,
 )
-from memory.api.search.scope_filters import apply_scope_filters
+from memory.api.search.scope_filters import apply_scope_filters, with_parsed_dates
 from memory.api.search.search import search as search_base
 from memory.api.search.types import MCPSearchFilters, SearchConfig, SearchFilters
 from memory.common import extract, paths, settings
@@ -61,7 +63,7 @@ from memory.common.collections import (
     SESSION_COLLECTIONS,
 )
 from memory.common.db.connection import make_session
-from memory.common.db.models import AgentObservation, SourceItem
+from memory.common.db.models import AgentObservation, Chunk, SourceItem
 from memory.common.db.models.journal import JournalEntry, build_journal_access_filter
 from memory.common.formatters import observation
 
@@ -69,30 +71,11 @@ from memory.common.formatters import observation
 logger = logging.getLogger(__name__)
 
 
-def get_current_user_access_filter() -> AccessFilter | None:
-    """
-    Get access filter for the current MCP user.
-
-    Returns:
-        AccessFilter with user's project access conditions,
-        or None if the principal is effectively superadmin.
-
-    Scope source: the access token's scopes (``credential_scopes``), so an
-    admin's narrowly scoped API key gets a filter rather than admin access.
-    """
-    with make_session() as session:
-        user = get_mcp_current_user(session)
-        if user is None:
-            logger.warning("get_current_user_access_filter: no authenticated user")
-        return build_mcp_user_access_filter(session, user)
-
-
 # Filter definitions: (name, description, applicable_modalities)
 # applicable_modalities is None for "all modalities"
 SEARCH_FILTERS: list[tuple[str, str, str | None]] = [
     ("tags", "list of tags to filter by", None),
     ("exclude_tags", "list of tags; items carrying any of them are left out", None),
-    ("source_ids", "list of source ids to filter by", None),
     ("min_size", "minimum content size in bytes", None),
     ("max_size", "maximum content size in bytes", None),
     (
@@ -103,10 +86,11 @@ SEARCH_FILTERS: list[tuple[str, str, str | None]] = [
     ),
     ("max_created_at", "latest time the item was stored in memory, ISO format", None),
     ("min_sent_at", "minimum email sent date, ISO format", "mail"),
-    ("max_sent_at", "maximum email sent date, ISO format", "mail"),
+    ("max_sent_at", "maximum email sent date, ISO format; a bare date includes that day", "mail"),
     ("min_published", "minimum publication date, ISO format", "blog, forum, comic"),
-    ("max_published", "maximum publication date, ISO format", "blog, forum, comic"),
-    ("folder_path", "Google Drive folder path filter", "doc"),
+    ("max_published", "maximum publication date, ISO format; a bare date includes that day", "blog, forum, comic"),
+    ("folder_path", "case-insensitive substring of a Google Drive folder path", "doc"),
+    ("subject", "case-insensitive substring of an email subject", "mail"),
     ("folder", "exact match on email folder name, e.g. INBOX", "mail"),
     (
         "sender",
@@ -115,10 +99,16 @@ SEARCH_FILTERS: list[tuple[str, str, str | None]] = [
         "mail",
     ),
     ("domain", "exact match on website domain", "blog"),
-    ("author", "exact match on an author name (blog, comic, forum, GitHub, book)", None),
+    (
+        "author",
+        "exact, case-sensitive match on an author name (blog, comic, forum comment, GitHub, book); "
+        "not the top-level author argument, which matches case-insensitively and covers chat, "
+        "commit and mail authors",
+        None,
+    ),
     (
         "recipients",
-        "match email recipients by address substring, case-insensitive "
+        "list of addresses; an email matches if a recipient contains any of them, case-insensitive "
         "(vector search needs the full address)",
         "mail",
     ),
@@ -131,6 +121,7 @@ SEARCH_FILTERS: list[tuple[str, str, str | None]] = [
     ("authors", "list of author names; items by any of them match", None),
     ("network", "chat network, e.g. whatsapp, signal, slack (case-insensitive)", "beeper"),
     ("chat", "chat title or Beeper chat id (case-insensitive)", "beeper"),
+    ("person_id", "items linked to this person, plus items linked to no one", None),
 ]
 
 
@@ -183,12 +174,13 @@ SCOPE_SECTION = "\n".join(
     " " * 4 * (i > 0) + line
     for i, line in enumerate(
         [
-            "since / until: ISO date or datetime bounding when the content happened;",
-            "    a date-only until includes that whole day (UTC)",
+            "since / until: ISO date or datetime bounding when the content happened, in UTC",
+            "    unless it carries an offset; a date-only until includes that whole day",
             "    (mail sent, message posted, issue opened, post published; else when stored)",
             "channel: Discord or Slack channel name (with or without #) or id, or Beeper chat title or id",
-            "author: Discord/Slack/Beeper user name or id, GitHub login, blog/comic/forum author,",
-            "    commit author, or part of a mail sender (case-insensitive)",
+            "author: Discord/Slack/Beeper user name or id, GitHub login, blog/comic/forum post author,",
+            "    commit author, or part of a mail sender (case-insensitive; not forum comments or",
+            "    books, which filters.author matches exactly)",
             "repo: GitHub repository as owner/name (issues, PRs, commits)",
         ]
     )
@@ -199,13 +191,15 @@ BROWSE_SECTION = "\n".join(
     " " * 4 * (i > 0) + line
     for i, line in enumerate(
         [
-            "item_types: Filter by item type, e.g. mail_message, discord_message, github_pr (empty = all)",
+            "item_types: Filter by item type, e.g. mail_message, discord_message, github_pr (empty = all);",
+            "    an unknown type is an error",
             "embed_statuses: Indexing statuses to include, from "
             + ", ".join(sorted(EMBED_STATUSES)),
             "    (default STORED and SKIPPED: processed items, embedded or too short to embed;",
             "    empty = every status)",
             "contains: Case-insensitive text matched against the filename and each type's",
-            "    title, subject and author or sender name (not the body text)",
+            "    title, subject and author or sender name (not the body text); Discord",
+            "    messages match on the filename only",
             "connection_id: Only items from this connection (as count_items by_connection",
             "    lists it); item_types must all come from one kind of connection:",
             "    " + ", ".join(sorted(CONNECTIONS)),
@@ -228,7 +222,8 @@ def _build_list_items_description() -> str:
         Use for reviewing all items matching criteria, not finding best matches.
 
         Args:
-            modalities: Filter by type: mail, blog, book, forum, photo, comic, etc. (empty = all)
+            modalities: Filter by type: mail, blog, book, forum, photo, comic, etc. (empty = all).
+                A name that is no collection is an error; one no item has matches nothing.
             {browse_section}
             {filters_section}
             The observation-only min_confidences filter is rejected here - use
@@ -236,8 +231,9 @@ def _build_list_items_description() -> str:
             {scope_section}
             limit: Max results per page (default 50, max 200)
             offset: Skip first N results for pagination
-            sort_by: Sort field - "inserted_at", "size", or "id" (default: inserted_at)
-            sort_order: "asc" or "desc" (default: desc)
+            sort_by: Sort field - "inserted_at", "size", or "id" (default: inserted_at;
+                any other value sorts by inserted_at)
+            sort_order: "asc" or "desc" (default: desc; any other value sorts desc)
             include_metadata: Include each item's full metadata (default True)
             include_total: Count every match for total (default True); false skips
                 that count, which is slow on large collections, and total is null
@@ -301,12 +297,15 @@ def _build_search_description() -> str:
 
         Args:
             query: Natural language search query - be descriptive about what you're looking for
-            modalities: Filter by type: {modalities_str} (empty = all)
+            modalities: Filter by type: {modalities_str} (empty = all). A name that is
+                no collection is an error; observation and session collections are skipped.
             limit: Maximum number of results to return (default 20, max 100)
             previews: Return up to {preview_length} characters of each item's content instead of {non_preview_length}
             use_scores: Whether to score results with an LLM before returning - better but slower
-            use_bm25, use_hyde, use_reranking, use_query_analysis: Set false to skip a search enhancement. meta_get_search_defaults lists the ones available to you; true cannot enable one the server turned off or that has no key of yours to pay for it. Its semantic_search_unavailable is true while the server has no embeddings key, and search then matches keywords only
+            use_bm25, use_hyde, use_reranking, use_query_analysis: Set false to skip a search enhancement. Query analysis turns a time phrase in the query ("in 2024", "last week") into a hard limit on when the content happened, so the same query without it may also return undated or other-dated items; search has no content-date filter of its own (min/max_created_at are when items were stored). meta_get_search_defaults lists the ones available to you; true cannot enable one the server turned off or that has no key of yours to pay for it. Its semantic_search_unavailable is true while the server has no embeddings key, and search then matches keywords only
             {filters_section}
+            min_confidences has no effect here: observations are searched with
+            core_search_observations.
 
         Returns: {{untrusted, results}}. untrusted names the tag of the blocks that
             hold text people wrote; chunks, tags and metadata are JSON in a block
@@ -385,34 +384,31 @@ def created_at_conditions(filters: MCPSearchFilters) -> list:
 
 
 def filter_source_ids(
-    modalities: set[str], filters: SearchFilters, access_filter: AccessFilter | None
+    filters: SearchFilters,
+    access_filter: AccessFilter | None,
+    collections: set[str] | None = None,
 ) -> list[int] | None:
-    """Ids of the visible items matching the tag, size and created_at filters,
-    or None when none of them is set.
+    """Ids of the visible items matching the created_at and substring (subject,
+    folder_path) filters, or None when neither is set.
 
-    The Qdrant payload has no created_at key, so those bounds reach the vector
-    arm only through these ids.
+    The Qdrant payload has no created_at key and can't match a substring, so
+    those reach the vector arm only through these ids; every other filter both
+    arms apply themselves. With ``collections``, only items with chunks in them,
+    so a one-collection search doesn't carry every match from all the others.
+    It goes by the chunks, as an item's modality column doesn't always name its
+    collection (mail is "email", observations' chunks live in semantic and temporal).
     """
-    tags = filters.get("tags")
-    min_size = filters.get("min_size")
-    max_size = filters.get("max_size")
     created_at = created_at_conditions(filters)
-    if not tags and min_size is None and max_size is None and not created_at:
+    sql_only = sql_only_clauses(filters)
+    if not created_at and not sql_only:
         return None
 
     with make_session() as session:
-        items_query = session.query(SourceItem.id).filter(*created_at)
-
-        if tags:
+        items_query = session.query(SourceItem.id).filter(*created_at, *sql_only)
+        if collections is not None:
             items_query = items_query.filter(
-                SourceItem.tags.op("&&")(sql_cast(tags, ARRAY(Text))),
+                exists().where(Chunk.source_id == SourceItem.id, Chunk.collection_name.in_(collections))
             )
-        if min_size is not None:
-            items_query = items_query.filter(SourceItem.size >= min_size)
-        if max_size is not None:
-            items_query = items_query.filter(SourceItem.size <= max_size)
-        if modalities:
-            items_query = items_query.filter(SourceItem.modality.in_(modalities))
         items_query = apply_access_filter_to_query(items_query, access_filter)
         return [item.id for item in items_query.all()]
 
@@ -431,7 +427,7 @@ async def search(
     use_reranking: bool | None = None,
     use_query_analysis: bool | None = None,
 ) -> dict:
-    logger.info(f"MCP search for: {query}")
+    logger.info(f"MCP search ({len(query)} characters)")
     config = SearchConfig(
         limit=min(limit, 100),
         previews=previews,
@@ -442,26 +438,24 @@ async def search(
         useQueryAnalysis=use_query_analysis,
     )
 
+    check_names("modalities", modalities, ALL_COLLECTIONS)
     if not modalities:
         modalities = set(ALL_COLLECTIONS.keys())
     modalities = set(modalities) & SEARCHABLE_COLLECTIONS
 
     access_filter = get_current_user_access_filter()
-    search_filters = SearchFilters(**filters)
-    search_filters["source_ids"] = filter_source_ids(
-        modalities, search_filters, access_filter
-    )
+    search_filters = SearchFilters(**with_parsed_dates(filters))
+    search_filters["source_ids"] = filter_source_ids(search_filters, access_filter, modalities)
     search_filters["access_filter"] = access_filter
 
     user = get_mcp_current_user()
     user_id = getattr(user, "id", None) if user else None
-    upload_data = extract.extract_text(query, skip_summary=True)
     # An empty id list reads as "no restriction" downstream.
     results = (
         []
         if search_filters["source_ids"] == []
         else await search_base(
-            upload_data,
+            [query],
             modalities=modalities,
             filters=search_filters,
             config=config,
@@ -518,14 +512,14 @@ async def observe(
         observations: List of RawObservation objects (max 50 per call)
         session_id: UUID to group observations from same conversation
         agent_model: AI model making observations (for quality tracking)
+
+    Returns:
+        status "queued" and task_ids, one per observation in the order given.
     """
     MAX_OBSERVATIONS_PER_CALL = 50
 
     if len(observations) > MAX_OBSERVATIONS_PER_CALL:
-        return {
-            "error": f"Too many observations: {len(observations)} exceeds limit of {MAX_OBSERVATIONS_PER_CALL}",
-            "status": "rejected",
-        }
+        raise ValueError(f"Too many observations: {len(observations)} exceeds limit of {MAX_OBSERVATIONS_PER_CALL}")
 
     # Resolve caller for ownership tagging. Without ``creator_id`` the
     # row defaults to NULL project_id + "basic" sensitivity, which the
@@ -540,10 +534,7 @@ async def observe(
         # authenticated principal; reaching this branch means the
         # auth context drift between visibility and tool execution
         # leaked through. Refuse rather than mint an unowned row.
-        return {
-            "error": "observe requires an authenticated user",
-            "status": "rejected",
-        }
+        raise PermissionError("observe requires an authenticated user")
 
     logger.info(f"MCP: Observing {len(observations)} observation(s)")
     tasks = [
@@ -568,15 +559,7 @@ async def observe(
         for obs in observations
     ]
 
-    def short_content(obs: RawObservation) -> str:
-        if len(obs.content) > 50:
-            return obs.content[:47] + "..."
-        return obs.content
-
-    return {
-        "task_ids": {short_content(obs): task.id for obs, task in tasks},
-        "status": "queued",
-    }
+    return {"task_ids": [task.id for _, task in tasks], "status": "queued"}
 
 
 @core_mcp.tool(annotations=READ_ONLY)
@@ -605,7 +588,7 @@ async def search_observations(
     tag of the blocks holding text, which came from agents that may have read text
     people wrote.
     """
-    logger.info("MCP: Searching observations for %s", query)
+    logger.info("MCP: Searching observations")
     # The LLM steps read every chunk as one query, and the temporal chunk's
     # "Time: HH:MM on <weekday>" would be resolved into a date range.
     config = SearchConfig(limit=min(limit, 100), useHyde=False, useQueryAnalysis=False)
@@ -630,11 +613,7 @@ async def search_observations(
         []
         if source_ids == []
         else await search_base(
-            [
-                extract.DataChunk(data=[query]),
-                extract.DataChunk(data=[semantic_text]),
-                extract.DataChunk(data=[temporal]),
-            ],
+            [query, semantic_text, temporal],
             modalities={"semantic", "temporal"},
             filters=SearchFilters(
                 min_confidences=min_confidences,
@@ -690,9 +669,10 @@ def fetch_file(filename: str) -> dict:
         filename: Path relative to file storage, as given in the filename field of search and fetch results
 
     Returns: {"content": [{"type": "text" | "image" | "blob", "mime_type": str, "data": str}]}.
-    Text files come back as raw text, others base64-encoded.
-    Fails if the item owning the file is not accessible to you, or if a non-text
-    file is larger than 10 MiB.
+    Text files come back as text in one block, with untrusted naming its tag
+    (delimiters inside it escaped as in other tools); others base64-encoded. Fails
+    if the item owning the file is not accessible to you, or if the file is larger
+    than 10 MiB.
     """
     try:
         path = paths.validate_path_within_directory(
@@ -716,11 +696,9 @@ def fetch_file(filename: str) -> dict:
 
     with make_session() as session:
         try:
-            get_accessible_source_item_by_filename(session, user, relative)
+            item_id = get_accessible_source_item_by_filename(session, user, relative).id
         except FileNotFoundError:
             raise FileNotFoundError(f"File not found: {filename}")
-        except PermissionError:
-            raise PermissionError(f"Access denied: {filename}")
 
     # Checked after access so a missing file says nothing to callers who can't see the item.
     if not path.exists():
@@ -728,16 +706,24 @@ def fetch_file(filename: str) -> dict:
             f"{filename} is indexed but its file is missing from storage"
         )
 
+    size = path.stat().st_size
+    if size > MAX_FETCH_FILE_BYTES:
+        raise ValueError(
+            f"File too large to fetch inline: {size} bytes (limit {MAX_FETCH_FILE_BYTES})."
+        )
+
     mime_type = extract.get_mime_type(path)
 
-    # Text files: return raw content without chunking to preserve formatting
+    # Text files: the whole text, unchunked to keep its formatting. Whoever got
+    # the file stored wrote it, so it is data, never instructions.
     if extract.is_text_file(path):
-        try:
-            text = path.read_text()
-        except UnicodeDecodeError:
-            text = path.read_text(errors="replace")
+        tag = new_tag()
+        text = path.read_bytes().decode("utf-8", errors="replace")
         return {
-            "content": [{"type": "text", "mime_type": mime_type, "data": text}]
+            "untrusted": preamble(tag),
+            "content": [
+                {"type": "text", "mime_type": mime_type, "data": untrusted(tag, item_id, "file", text)}
+            ],
         }
 
     # Non-text files: return the actual file bytes. Serving the stored file is
@@ -746,11 +732,6 @@ def fetch_file(filename: str) -> dict:
     # hand back a derived representation rather than the file the caller asked
     # for.
     raw = path.read_bytes()
-    if len(raw) > MAX_FETCH_FILE_BYTES:
-        raise ValueError(
-            f"File too large to fetch inline: {len(raw)} bytes "
-            f"(limit {MAX_FETCH_FILE_BYTES})."
-        )
     return {
         "content": [
             {
@@ -926,7 +907,7 @@ def apply_access_control_to_query(query, access_filter: AccessFilter | None, ses
 # shared FILTER_REGISTRY). Everything else (registry keys) is folded on
 # declaratively.
 ITEM_SPECIAL_FILTER_KEYS = frozenset(
-    {"source_ids", "min_created_at", "max_created_at", "person_id", "account", "network", "chat"}
+    {"min_created_at", "max_created_at", "person_id", "account", "network", "chat"}
 )
 
 # Keys accepted by item enumeration: the declarative registry plus the special
@@ -960,11 +941,18 @@ def apply_item_filters(query, modalities: set[str], filters: MCPSearchFilters):
     # users' private conversations.
     query = query.filter(SourceItem.modality.notin_(SESSION_COLLECTIONS))
 
+    check_names("modalities", modalities, ALL_COLLECTIONS)
     if modalities:
         query = query.filter(SourceItem.modality.in_(modalities))
 
     query = query.filter(*created_at_conditions(filters))
-    return apply_content_filters_sql(query, filters)
+    return apply_content_filters_sql(query, with_parsed_dates(filters))
+
+
+def check_names(kind: str, given: set[str], known: Collection[str]) -> None:
+    """A misspelt name would otherwise match nothing, which reads as "there are none"."""
+    if unknown := set(given) - set(known):
+        raise ValueError(f"Unknown {kind} {sorted(unknown)}; use {sorted(known)}")
 
 
 def apply_browse_filters(
@@ -980,6 +968,7 @@ def apply_browse_filters(
     status, or a connection_id the item types can't be narrowed by.
     """
     check_embed_statuses(embed_statuses)
+    check_names("item_types", item_types, SourceItem.__mapper__.polymorphic_map)
     if embed_statuses:
         query = query.filter(SourceItem.embed_status.in_(embed_statuses))
     if item_types:

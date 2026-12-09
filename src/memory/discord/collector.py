@@ -14,10 +14,12 @@ from __future__ import annotations
 import asyncio
 import logging
 import math
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from time import monotonic
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
+from functools import partial
 from typing import TYPE_CHECKING, Any
 
 from discord import (
@@ -178,6 +180,11 @@ def gateway_allowed(bot_id: int, url: str) -> bool:
         return chat_url_allowed(str(yarl.URL(url).with_scheme("https")), bot.owner)
 
 
+def wanted_bots() -> list[BotInfo]:
+    with make_session() as session:
+        return gateway_bots(session)
+
+
 def gateway_bots(session: Session) -> list[BotInfo]:
     """Active gateway-mode bots with a token and an allowed API URL."""
     bots = session.query(DiscordBot).filter_by(is_active=True, realtime="gateway").order_by(DiscordBot.id)
@@ -186,6 +193,11 @@ def gateway_bots(session: Session) -> list[BotInfo]:
         for bot in bots
         if (access := bot_access(bot))
     ]
+
+
+def channel_stored(channel_id: int) -> bool:
+    with make_session() as session:
+        return session.get(DiscordChannel, channel_id) is not None
 
 
 class MessageCollector(commands.Bot):
@@ -216,20 +228,28 @@ class MessageCollector(commands.Bot):
 
         self.bot_info = bot_info
         self.celery_app = celery_app
-        # Runs this bot's server syncs and leaves in the order Discord sent them,
-        # one thread at a time rather than one per server at connect.
-        self.guild_lock = asyncio.Lock()
+        # One event loop serves every bot and the health API, so a row lock or a slow
+        # database or broker must never block it. One thread per bot keeps this bot's
+        # events in the order Discord sent them, and one stuck bot from holding up the rest.
+        self.worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix=f"discord-bot-{bot_info.id}")
         # A gateway (or a proxy in front of it) can keep the socket and heartbeats up while
         # delivering nothing, so is_ready() alone can't show a stall.
         self.last_event_at: datetime | None = None
         self.started_at = datetime.now(timezone.utc)
+
+    async def off_loop(self, fn: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
+        return await asyncio.get_running_loop().run_in_executor(self.worker, partial(fn, *args, **kwargs))
+
+    async def close(self) -> None:
+        await super().close()
+        self.worker.shutdown(wait=False)
 
     async def on_socket_event_type(self, event_type: str) -> None:
         self.last_event_at = datetime.now(timezone.utc)
 
     async def on_ready(self) -> None:
         # Each server's GUILD_CREATE, at startup too, records it (on_guild_available/on_guild_join).
-        logger.info(f"Bot {self.user} (ID: {self.bot_info.id}) is ready")
+        logger.info(f"Bot {self.bot_info.id} is ready")
 
     async def on_guild_available(self, guild: Guild) -> None:
         await self.sync_guilds([guild])
@@ -238,21 +258,18 @@ class MessageCollector(commands.Bot):
         await self.sync_guilds([guild])
 
     async def on_guild_remove(self, guild: Guild) -> None:
-        async with self.guild_lock:
-            await asyncio.to_thread(self.forget_guild, guild.id)
+        await self.off_loop(self.forget_guild, guild.id)
 
     async def sync_guild_metadata(self) -> dict[str, int]:
         return await self.sync_guilds(self.guilds)
 
     async def sync_guilds(self, guilds: Sequence[Guild]) -> dict[str, int]:
         """Record these servers as this bot's, with their channels and the members
-        discord.py holds. The database work runs off the event loop that every bot
-        and the health API share."""
+        discord.py holds."""
         snapshot = [
             (guild, [c for c in guild.channels if isinstance(c, abc.Messageable)], guild.members) for guild in guilds
         ]
-        async with self.guild_lock:
-            return await asyncio.to_thread(self.store_guilds, snapshot)
+        return await self.off_loop(self.store_guilds, snapshot)
 
     def store_guilds(self, guilds: Sequence[tuple[Guild, Sequence[abc.Messageable], Sequence[Member]]]) -> dict[str, int]:
         """One transaction per server, so concurrent message handling waits on at
@@ -295,20 +312,21 @@ class MessageCollector(commands.Bot):
 
     async def on_raw_message_edit(self, payload: RawMessageUpdateEvent) -> None:
         # A code edited into a message is spent, and the edit not stored.
-        if await asyncio.to_thread(discord_link.spend_posted_code, payload.data.get("content")):
+        if await self.off_loop(discord_link.spend_posted_code, payload.data.get("content")):
             return
-        self.queue_event("MESSAGE_UPDATE", payload.data)
+        await self.queue_event("MESSAGE_UPDATE", payload.data)
 
     async def on_raw_message_delete(self, payload: RawMessageDeleteEvent) -> None:
-        self.queue_event("MESSAGE_DELETE", {"id": str(payload.message_id)})
+        await self.queue_event("MESSAGE_DELETE", {"id": str(payload.message_id)})
 
     async def on_raw_bulk_message_delete(self, payload: RawBulkMessageDeleteEvent) -> None:
-        self.queue_event("MESSAGE_DELETE_BULK", {"ids": [str(i) for i in sorted(payload.message_ids)]})
+        await self.queue_event("MESSAGE_DELETE_BULK", {"ids": [str(i) for i in sorted(payload.message_ids)]})
 
-    def queue_event(self, event_type: str, data: Mapping[str, Any]) -> None:
+    async def queue_event(self, event_type: str, data: Mapping[str, Any]) -> None:
         """Hand a gateway event to the task webhook deliveries use, which handles
         partial and stale edits and only touches messages this bot's owner may change."""
-        self.celery_app.send_task(
+        await self.off_loop(
+            self.celery_app.send_task,
             HANDLE_DISCORD_EVENT,
             kwargs={"bot_id": self.bot_info.id, "event_type": event_type, "data": data, "pushed": False},
         )
@@ -322,20 +340,22 @@ class MessageCollector(commands.Bot):
         """
         if not hasattr(channel, "send"):
             return
-        collect = False
         try:
-            with make_session() as session:
-                channel_model = ensure_channel(session, channel, channel.guild.id)  # type: ignore[arg-type]
-                collect = should_collect(channel_model)
-                session.commit()
+            collect = await self.off_loop(self.store_channel, channel)
         except Exception:
             logger.exception(f"Failed to persist created channel {channel.id}")
             return
 
         if collect:
-            self.celery_app.send_task(
-                BACKFILL_DISCORD_CHANNEL, args=[channel.id]
-            )
+            await self.off_loop(self.celery_app.send_task, BACKFILL_DISCORD_CHANNEL, args=[channel.id])
+
+    def store_channel(self, channel: abc.GuildChannel) -> bool:
+        """Record the channel and say whether it is collected."""
+        with make_session() as session:
+            channel_model = ensure_channel(session, channel, channel.guild.id)  # pyright: ignore[reportArgumentType]
+            collect = should_collect(channel_model)
+            session.commit()
+        return collect
 
     async def on_guild_channel_update(
         self, _before: abc.GuildChannel, after: abc.GuildChannel
@@ -345,9 +365,7 @@ class MessageCollector(commands.Bot):
         if not hasattr(after, "send"):
             return
         try:
-            with make_session() as session:
-                ensure_channel(session, after, after.guild.id)  # type: ignore[arg-type]
-                session.commit()
+            await self.off_loop(self.store_channel, after)
         except Exception:
             logger.exception(f"Failed to update channel {after.id}")
 
@@ -361,12 +379,7 @@ class MessageCollector(commands.Bot):
         conservative behavior.
         """
         try:
-            with make_session() as session:
-                record = session.get(DiscordChannel, channel.id)
-                if record is None:
-                    return
-                session.delete(record)
-                session.commit()
+            await self.off_loop(self.drop_channel, channel.id)
         except IntegrityError:
             logger.info(
                 f"Channel {channel.id} kept in DB after Discord delete "
@@ -375,17 +388,25 @@ class MessageCollector(commands.Bot):
         except Exception:
             logger.exception(f"Failed to delete channel {channel.id}")
 
+    def drop_channel(self, channel_id: int) -> None:
+        with make_session() as session:
+            record = session.get(DiscordChannel, channel_id)
+            if record is None:
+                return
+            session.delete(record)
+            session.commit()
+
     async def on_raw_reaction_add(self, payload: RawReactionActionEvent) -> None:
-        self.queue_event("MESSAGE_REACTION_ADD", reaction_data(payload.message_id, payload.emoji, payload.user_id))
+        await self.queue_event("MESSAGE_REACTION_ADD", reaction_data(payload.message_id, payload.emoji, payload.user_id))
 
     async def on_raw_reaction_remove(self, payload: RawReactionActionEvent) -> None:
-        self.queue_event("MESSAGE_REACTION_REMOVE", reaction_data(payload.message_id, payload.emoji, payload.user_id))
+        await self.queue_event("MESSAGE_REACTION_REMOVE", reaction_data(payload.message_id, payload.emoji, payload.user_id))
 
     async def on_raw_reaction_clear(self, payload: RawReactionClearEvent) -> None:
-        self.queue_event("MESSAGE_REACTION_REMOVE_ALL", reaction_data(payload.message_id))
+        await self.queue_event("MESSAGE_REACTION_REMOVE_ALL", reaction_data(payload.message_id))
 
     async def on_raw_reaction_clear_emoji(self, payload: RawReactionClearEmojiEvent) -> None:
-        self.queue_event("MESSAGE_REACTION_REMOVE_EMOJI", reaction_data(payload.message_id, payload.emoji))
+        await self.queue_event("MESSAGE_REACTION_REMOVE_EMOJI", reaction_data(payload.message_id, payload.emoji))
 
     async def dm_recipients(self, message: Message, channel: DMChannel) -> list[abc.User]:
         """Whom a DM is with. Discord sends no CHANNEL_CREATE for a DM, so
@@ -394,9 +415,8 @@ class MessageCollector(commands.Bot):
         yet, whoever Discord says the channel is with."""
         if channel.me is None or message.author.id != channel.me.id:
             return [message.author]
-        with make_session() as session:
-            if session.get(DiscordChannel, channel.id) is not None:
-                return []
+        if await self.off_loop(channel_stored, channel.id):
+            return []
         try:
             fetched = await self.fetch_channel(channel.id)
         except HTTPException:
@@ -408,17 +428,21 @@ class MessageCollector(commands.Bot):
         """Process a message - check collection settings and queue for storage."""
         if isinstance(message.channel, DMChannel) and not message.author.bot:
             # A link message works from any DM, collected or not, and is never stored.
-            redeemed = await asyncio.to_thread(
+            redeemed = await self.off_loop(
                 discord_link.redeem_dm,
                 self.bot_info.id, message.id, message.author.id, message.author.name, message.content or "",
             )
             if redeemed is not None:
                 return
-        elif await asyncio.to_thread(discord_link.spend_posted_code, message.content):
+        elif await self.off_loop(discord_link.spend_posted_code, message.content):
             # A code posted in a server is spent before collection decides anything.
             return
         if isinstance(message.channel, DMChannel) and message.channel.recipient is None:
             message.channel.recipients = await self.dm_recipients(message, message.channel)
+        await self.off_loop(self.store_message, message)
+
+    def store_message(self, message: Message) -> None:
+        """Record the message's server, channel and author, and queue it if its channel is collected."""
         with make_session() as session:
             if untracked_dm(session, message.channel, self.bot_info.id):
                 logger.info(f"Bot {self.bot_info.id} left DM {message.channel.id} untracked: its other end shares no server with the bot")
@@ -449,8 +473,7 @@ class CollectorManager:
     async def sync(self) -> None:
         """Run exactly the bots that should be on the gateway, restarting any
         whose token, name or API URL changed."""
-        with make_session() as session:
-            wanted = {info.id: info for info in gateway_bots(session)}
+        wanted = {info.id: info for info in await asyncio.to_thread(wanted_bots)}
         # Pausing and resuming a bot is how its owner asks for a retry.
         self.held = {bot_id: hold for bot_id, hold in self.held.items() if bot_id in wanted}
         for bot_id, collector in list(self.collectors.items()):
@@ -503,7 +526,7 @@ class CollectorManager:
             await self.stop_bot(bot_id)
             await self.start_bot(collector.bot_info)
             for channel_id in missed:
-                self.celery_app.send_task(BACKFILL_DISCORD_CHANNEL, args=[channel_id])
+                await asyncio.to_thread(self.celery_app.send_task, BACKFILL_DISCORD_CHANNEL, args=[channel_id])
 
     async def start_bot(self, bot_info: BotInfo) -> None:
         """Start a single bot."""
@@ -518,7 +541,7 @@ class CollectorManager:
         task = asyncio.create_task(self._run_bot(bot_info, collector))
         self._tasks[bot_info.id] = task
 
-        logger.info(f"Started bot {bot_info.id} ({bot_info.name})")
+        logger.info(f"Started bot {bot_info.id}")
 
     async def _run_bot(self, bot_info: BotInfo, collector: MessageCollector) -> None:
         """Run a bot until stopped."""

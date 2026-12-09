@@ -14,7 +14,7 @@ This module is the single source of truth.
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import date, datetime, time, timedelta, timezone
 from zoneinfo import ZoneInfo
 
 
@@ -57,3 +57,41 @@ def parse_wall_clock_utc(s: str | None, tz: str) -> datetime | None:
     if dt.tzinfo is None:
         dt = dt.replace(tzinfo=ZoneInfo(tz))
     return dt.astimezone(timezone.utc).replace(tzinfo=None)
+
+
+def as_utc(dt: datetime, tz: str) -> datetime:
+    """``dt`` as aware UTC, reading a naive one as wall-clock time in the IANA zone ``tz``."""
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=ZoneInfo(tz))
+    return dt.astimezone(timezone.utc)
+
+
+def now_utc() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def local_today(tz: str) -> date:
+    """Today's date on the wall clock of the IANA zone ``tz``."""
+    return now_utc().astimezone(ZoneInfo(tz)).date()
+
+
+def local_midnight(day: date, tz: str) -> datetime:
+    """The instant ``day`` begins in the IANA zone ``tz``, in UTC."""
+    return datetime.combine(day, time(), ZoneInfo(tz)).astimezone(timezone.utc)
+
+
+def is_bare_date(s: str) -> bool:
+    return len(s) == 10 and s[4] == "-" and s[7] == "-"
+
+
+def parse_local(s: str | None, tz: str, whole_day: bool = False) -> datetime | None:
+    """Parse an ISO-8601 date or datetime to aware UTC, on the wall clock of the
+    IANA zone ``tz`` unless it carries an offset. A bare date is the start of
+    that day there, or with ``whole_day`` the start of the next, so it ends a
+    range that includes it."""
+    dt = parse_iso_datetime(s)
+    if s is None or dt is None:
+        return None
+    if is_bare_date(s.strip()):
+        return local_midnight(dt.date() + timedelta(days=whole_day), tz)
+    return as_utc(dt, tz)

@@ -4,6 +4,7 @@ from datetime import datetime, timedelta, timezone
 
 import hashlib
 from typing import cast
+from urllib.parse import urlsplit
 
 import fakeredis
 import pytest
@@ -79,9 +80,11 @@ def linked_user(db_session, discord_user_id=AUTHOR) -> int | None:
     return person and person.user_id
 
 
-def prompt(person: str) -> str:
+def prompt(owner) -> str:
+    # Nothing the code's user can choose (name, email): they may be posing as someone else.
     return (
-        f"This links this Discord account to Memory login owner@example.com ({person}). "
+        f"This links this Discord account to Memory account #{owner.id} on {urlsplit(settings.SERVER_URL).netloc}. "
+        "Only confirm a code you made yourself in Memory: whoever made it gets this Discord account. "
         "Reply `confirm` within 5 minutes to finish."
     )
 
@@ -119,7 +122,7 @@ def test_a_dmed_code_links_the_author_once_they_confirm(db_session, owner, bot, 
     assert linked_user(db_session) == owner.id
     assert db_session.query(DiscordMessage).count() == 0
     assert replies == [
-        (bot.id, str(AUTHOR), prompt(name)),
+        (bot.id, str(AUTHOR), prompt(owner)),
         (bot.id, str(AUTHOR), f"Linked to {name} (Memory login owner@example.com)."),
     ]
 
@@ -249,7 +252,7 @@ def test_an_author_linked_to_another_user_is_not_moved(db_session, owner, bot, r
 
     assert result["reason"] == "refused"
     assert linked_user(db_session) == other.id
-    assert replies == [(bot.id, str(AUTHOR), prompt("Owner")), (bot.id, str(AUTHOR), FAILED)]
+    assert replies == [(bot.id, str(AUTHOR), prompt(owner)), (bot.id, str(AUTHOR), FAILED)]
 
 
 def test_a_code_dmed_to_someone_elses_bot_is_burnt(db_session, owner, bot, replies):

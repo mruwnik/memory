@@ -1,5 +1,6 @@
-import { Button } from '@/components/shared/ui'
+import { Button, useDocumentTitle } from '@/components/shared/ui'
 const LoginPrompt = ({ onLogin }: { onLogin: () => void }) => {
+    useDocumentTitle('Log in')
     return (
         <div className="flex justify-center items-center min-h-screen flex-col text-center p-8 bg-gradient-to-br from-primary to-primary-dark text-white">
             <h1 className="text-4xl font-bold mb-4">Memory</h1>

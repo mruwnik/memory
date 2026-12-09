@@ -281,7 +281,7 @@ describe('Metrics container', () => {
     renderWithRouter(<Metrics />)
 
     await waitFor(() => expect(screen.getByText('Recent task executions')).toBeInTheDocument())
-    const tables = screen.getAllByRole('table')
-    expect(within(tables[0]).getByText('email.process')).toBeInTheDocument()
+    const card = screen.getByRole('heading', { name: 'Recent task executions' }).closest('.rounded-xl') as HTMLElement
+    expect(within(within(card).getByRole('table')).getByText('email.process')).toBeInTheDocument()
   })
 })

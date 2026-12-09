@@ -15,12 +15,13 @@ Example:
         print(issue["title"])
 """
 
-from .core import GithubClientCore, GithubQueryError, access_message, not_found_message
-from .hooks import HOOK_EVENTS, HooksMixin, hook_config, org_hooks, repo_hooks, webhook_url
+from .core import GithubClientCore, GithubQueryError, GithubRateLimited, access_message, not_found_message
+from .hooks import HOOK_EVENTS, HooksMixin, hook_config, installed_hooks, org_hooks, our_hook, repo_hooks, webhook_url
 from .issues import IssuesMixin
 from .projects import ProjectsMixin, extract_status_priority
 from .types import (
     GITHUB_API_URL,
+    WORKER_MAX_RATE_LIMIT_WAIT,
     GITHUB_GRAPHQL_URL,
     GithubComment,
     GithubCredentials,
@@ -58,6 +59,7 @@ __all__ = [
     # Types
     "GithubCredentials",
     "GithubQueryError",
+    "GithubRateLimited",
     "GithubComment",
     "GithubReviewComment",
     "GithubReview",
@@ -76,11 +78,14 @@ __all__ = [
     "serialize_issue_data",
     "extract_status_priority",
     "hook_config",
+    "installed_hooks",
     "org_hooks",
+    "our_hook",
     "repo_hooks",
     "webhook_url",
     # Constants
     "GITHUB_API_URL",
+    "WORKER_MAX_RATE_LIMIT_WAIT",
     "GITHUB_GRAPHQL_URL",
     "HOOK_EVENTS",
 ]

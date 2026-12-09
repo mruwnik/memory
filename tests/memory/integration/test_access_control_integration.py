@@ -1067,22 +1067,11 @@ def test_adversarial_null_project_id_invisible_in_bm25(
         )
     )
 
-    # Get source IDs from chunks using the test's db_session
-    if results:
-        chunk_ids = list(results.keys())
-        chunks = (
-            db_session.query(Chunk.source_id)
-            .filter(Chunk.id.in_([uuid.UUID(cid) for cid in chunk_ids]))
-            .all()
-        )
-        source_ids = {c.source_id for c in chunks}
-    else:
-        source_ids = set()
-
-    # Unclassified item must not be found
-    assert unclassified.id not in source_ids, (
-        "BM25 returned unclassified item with NULL project_id!"
+    chunks = db_session.query(Chunk.source_id).filter(
+        Chunk.id.in_([uuid.UUID(cid) for cid in results])
     )
+    # The permitted item proves BM25 searched at all
+    assert {c.source_id for c in chunks} == {classified.id}
 
 
 # --- Sensitivity escalation attempts ---

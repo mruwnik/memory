@@ -220,67 +220,58 @@ def test_feed_parser_parse_feed_with_invalid_items():
     ]
 
 
+RSS_BODY = (
+    '<rss version="2.0"><channel><title>t</title>'
+    "<item><title>One</title><link>https://example.com/1</link></item>"
+    "<item><title>Two</title><link>https://example.com/2</link></item>"
+    "</channel></rss>"
+)
+
+
 @patch("memory.parsers.feeds.fetch_html")
-@patch("memory.parsers.feeds.feedparser.parse")
 @pytest.mark.parametrize("since_date", [None, datetime(2023, 1, 1)])
-def test_rss_atom_parser_fetch_items(mock_parse, mock_fetch_html, since_date):
-    """Without ``content`` set, fetch_items pre-fetches via fetch_html (which
-    is SSRF-validated) and never lets feedparser dispatch its own urllib
-    request — that's the regression guard for the SSRF-bypass-via-feedparser
-    attack vector."""
-    mock_fetch_html.return_value = "<rss>fetched body</rss>"
-    mock_feed = MagicMock()
-    mock_feed.entries = ["entry1", "entry2"]
-    mock_parse.return_value = mock_feed
+def test_rss_atom_parser_fetch_items(mock_fetch_html, since_date):
+    """``since`` goes to fetch_html as the conditional-request date:
+    feedparser's own ``modified=`` only works when it does the fetch."""
+    mock_fetch_html.return_value = RSS_BODY
 
     parser = RSSAtomParser(url="https://example.com/feed.xml", since=since_date)
     items = parser.fetch_items()
 
-    # SSRF-validated fetch must happen exactly once. ``since`` is threaded
-    # to fetch_html as the conditional-request date, NOT to feedparser:
-    # feedparser's own ``modified=`` only works when it does the fetch.
     mock_fetch_html.assert_called_once_with(
         "https://example.com/feed.xml", modified=since_date
     )
-    # feedparser must receive the IN-MEMORY bytes, not the URL.
-    mock_parse.assert_called_once_with("<rss>fetched body</rss>")
-    assert items == ["entry1", "entry2"]
+    assert [item.title for item in items] == ["One", "Two"]
 
 
+@pytest.mark.parametrize("as_url", [False, True])
 @patch("memory.parsers.feeds.fetch_html")
-@patch("memory.parsers.feeds.feedparser.parse")
-def test_rss_atom_parser_fetch_items_does_not_bypass_ssrf_with_url(
-    mock_parse, mock_fetch_html,
+def test_rss_atom_parser_never_opens_a_body_naming_a_file_or_url(
+    mock_fetch_html, as_url, tmp_path
 ):
-    """Regression: feedparser.parse must NEVER be called with a raw URL —
-    that path inside feedparser bypasses our SSRF gate.
-    """
-    mock_fetch_html.return_value = "<rss/>"
-    mock_feed = MagicMock()
-    mock_feed.entries = []
-    mock_parse.return_value = mock_feed
+    """feedparser opens a str or bytes argument that looks like a URL or path,
+    so an attacker-controlled feed body could make the worker fetch or read it."""
+    local_feed = tmp_path / "feed.xml"
+    local_feed.write_text(RSS_BODY)
+    mock_fetch_html.return_value = local_feed.as_uri() if as_url else str(local_feed)
 
     parser = RSSAtomParser(url="https://attacker.example/feed.xml")
-    parser.fetch_items()
 
-    # The URL passed to feedparser MUST be the pre-fetched body, not the URL.
-    call_arg = mock_parse.call_args[0][0]
-    assert call_arg == "<rss/>"
-    assert "://" not in call_arg, "feedparser called with URL — SSRF bypass"
+    assert parser.fetch_items() == []
 
 
-@patch("memory.parsers.feeds.feedparser.parse")
-def test_rss_atom_parser_fetch_items_with_content(mock_parse):
-    mock_feed = MagicMock()
-    mock_feed.entries = ["entry1"]
-    mock_parse.return_value = mock_feed
+def test_rss_atom_parser_fetch_items_with_content():
+    parser = RSSAtomParser(url="https://example.com/feed.xml", content=RSS_BODY)
 
-    content = "<rss>...</rss>"
-    parser = RSSAtomParser(url="https://example.com/feed.xml", content=content)
-    items = parser.fetch_items()
+    assert [item.title for item in parser.fetch_items()] == ["One", "Two"]
 
-    mock_parse.assert_called_once_with(content)
-    assert items == ["entry1"]
+
+@pytest.mark.parametrize("limit, titles", [(len(RSS_BODY), ["One", "Two"]), (len(RSS_BODY) - 1, [])])
+def test_rss_atom_parser_refuses_feeds_over_max_feed_bytes(limit, titles):
+    parser = RSSAtomParser(url="https://example.com/feed.xml", content=RSS_BODY)
+
+    with patch("memory.parsers.feeds.settings.MAX_FEED_BYTES", limit):
+        assert [item.title for item in parser.fetch_items()] == titles
 
 
 @pytest.mark.parametrize(
@@ -842,38 +833,26 @@ def test_get_feed_parser_with_feed_link(mock_fetch_html):
     assert parser.url == "https://example.com/feed.xml"
 
 
+@pytest.mark.parametrize(
+    "url, fetched",
+    [
+        (
+            "https://example.com/",
+            ["https://example.com/", "https://example.com/archive", "https://example.com/posts", "https://example.com/feed"],
+        ),
+        (
+            "https://example.com/posts",
+            ["https://example.com/posts", "https://example.com/posts/archive", "https://example.com/posts/feed"],
+        ),
+    ],
+)
 @patch("memory.parsers.feeds.fetch_html")
-def test_get_feed_parser_recursive_paths(mock_fetch_html):
-    # Mock the initial call to return HTML without feed links
-    html = "<html><body>No feed links</body></html>"
-    mock_fetch_html.return_value = html
+def test_get_feed_parser_tries_each_suffix_once(mock_fetch_html, url, fetched):
+    """A site that answers every path with a page must not be walked deeper."""
+    mock_fetch_html.return_value = "<html><body>No feed links</body></html>"
 
-    # Mock the recursive calls to avoid actual HTTP requests
-    with patch("memory.parsers.feeds.get_feed_parser") as mock_recursive:
-        # Set up the mock to return None for recursive calls
-        mock_recursive.return_value = None
-
-        # Call the original function directly
-        from memory.parsers.feeds import (
-            get_feed_parser as original_get_feed_parser,
-        )
-
-        parser = original_get_feed_parser("https://example.com")
-
-    assert parser is None
-
-
-@patch("memory.parsers.feeds.fetch_html")
-def test_get_feed_parser_no_match(mock_fetch_html):
-    html = "<html><body>No feed links</body></html>"
-    mock_fetch_html.return_value = html
-
-    # Mock the recursive calls to avoid actual HTTP requests
-    with patch("memory.parsers.feeds.get_feed_parser") as mock_recursive:
-        mock_recursive.return_value = None
-        parser = get_feed_parser("https://unknown.com")
-
-    assert parser is None
+    assert get_feed_parser(url) is None
+    assert [c.args[0] for c in mock_fetch_html.call_args_list] == fetched
 
 
 def test_get_feed_parser_with_check_from():

@@ -2,6 +2,8 @@
 
 import inspect
 import json
+import threading
+import time
 from datetime import datetime, timezone
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -11,6 +13,7 @@ import pytest
 
 from memory.api import sessions
 from memory.common import session_transcripts, settings
+from memory.common.db.connection import make_session
 from memory.common.db.models.sessions import CodingProject, Session
 
 
@@ -186,6 +189,40 @@ def ingest(client, session_id, events, **fields):
     )
 
 
+CREATORS = {
+    "project": lambda db, user_id: sessions.get_or_create_project(db, user_id, "/work/fresh"),
+    "session": lambda db, user_id: sessions.get_or_create_session(
+        db, user_id, UUID("00000000-0000-0000-0000-00000000f00d")
+    ),
+}
+
+
+@pytest.mark.transactional_db
+@pytest.mark.parametrize("row", ["project", "session"])
+def test_a_concurrent_first_batch_gets_the_row_the_other_made(db_session, regular_user, row):
+    # Both miss the SELECT; the second's INSERT waits on the first's commit.
+    create = CREATORS[row]
+    inserted, first_id = threading.Event(), []
+
+    def first():
+        with make_session() as db:
+            made = create(db, regular_user.id)
+            inserted.set()
+            time.sleep(0.5)
+            db.commit()
+            first_id.append(made.id)
+
+    thread = threading.Thread(target=first)
+    thread.start()
+    inserted.wait(5)
+    with make_session() as db:
+        second = create(db, regular_user.id).id
+        db.commit()
+    thread.join()
+
+    assert [second] == first_id
+
+
 def test_ingest_batch_creates_session(client, db_session, user, sessions_storage_dir):
     session_id = str(uuid4())
 
@@ -242,7 +279,7 @@ def test_ingest_batch_creates_project_from_cwd(client, db_session, user, session
     assert response.status_code == 200
     project = (
         db_session.query(CodingProject)
-        .filter(CodingProject.user_id == user.id, CodingProject.directory == cwd)  # type: ignore[attr-defined]
+        .filter(CodingProject.user_id == user.id, CodingProject.directory == cwd)
         .one()
     )
     assert project.source == "test-host"

@@ -13,6 +13,7 @@ from memory.api.MCP.servers.polling import (
     parse_datetime,
     get_current_user_id,
 )
+from memory.api.polls import offered_slot_count
 from memory.common.db.models import AvailabilityPoll, PollAvailability, PollResponse, PollStatus
 from tests.conftest import in_block, mcp_auth_context, unwrapped
 
@@ -155,6 +156,45 @@ async def test_upsert_poll_update_existing(mock_make_session, mock_get_user_id):
     mock_session.commit.assert_called_once()
 
 
+def answered_poll_session(mock_make_session, response_count):
+    mock_session = MagicMock()
+    mock_make_session.return_value.__enter__.return_value = mock_session
+    mock_poll = MagicMock()
+    mock_poll.user_id = 1
+    mock_poll.datetime_start = datetime(2026, 1, 20, 9, 0, 0, tzinfo=timezone.utc)
+    mock_poll.datetime_end = datetime(2026, 1, 20, 17, 0, 0, tzinfo=timezone.utc)
+    mock_poll.slot_duration_minutes = 30
+    mock_poll.window_timezone = None
+    mock_poll.response_count = response_count
+    mock_session.get.return_value = mock_poll
+    return mock_session
+
+
+@pytest.mark.asyncio
+@patch("memory.api.MCP.servers.polling.get_current_user_id", return_value=1)
+@patch("memory.api.MCP.servers.polling.make_session")
+async def test_upsert_poll_refuses_slot_length_change_once_answered(mock_make_session, _user):
+    mock_session = answered_poll_session(mock_make_session, response_count=2)
+
+    with pytest.raises(ValueError, match="slot_duration"):
+        await upsert_poll.fn(poll_id=1, slot_duration=60)
+    mock_session.commit.assert_not_called()
+
+
+@pytest.mark.parametrize("response_count, slot_duration", [(2, 30), (0, 60)])
+@pytest.mark.asyncio
+@patch("memory.api.MCP.servers.polling.get_current_user_id", return_value=1)
+@patch("memory.api.MCP.servers.polling.poll_to_payload")
+@patch("memory.api.MCP.servers.polling.make_session")
+async def test_upsert_poll_allows_unchanged_or_unanswered_slot_length(
+    mock_make_session, _payload, _user, response_count, slot_duration
+):
+    mock_session = answered_poll_session(mock_make_session, response_count)
+
+    await upsert_poll.fn(poll_id=1, slot_duration=slot_duration)
+    mock_session.commit.assert_called_once()
+
+
 @pytest.mark.asyncio
 @patch("memory.api.MCP.servers.polling.get_current_user_id")
 @patch("memory.api.MCP.servers.polling.make_session")
@@ -186,6 +226,83 @@ async def test_upsert_poll_invalid_datetime_range_raises(mock_make_session, mock
             title="Bad Poll",
             datetime_start="2026-01-20T17:00:00Z",
             datetime_end="2026-01-20T09:00:00Z",
+        )
+
+
+@pytest.mark.parametrize(
+    "window",
+    [
+        {"window_timezone": "America/New_York", "window_start_hour": 9},
+        {"window_timezone": "Not/A_Zone", "window_start_hour": 9, "window_end_hour": 17},
+        {"window_timezone": "UTC", "window_start_hour": 17, "window_end_hour": 9},
+        {"window_timezone": "UTC", "window_start_hour": 0, "window_end_hour": 25},
+    ],
+)
+@pytest.mark.asyncio
+@patch("memory.api.MCP.servers.polling.get_current_user_id")
+@patch("memory.api.MCP.servers.polling.make_session")
+async def test_upsert_poll_invalid_daily_window_raises(mock_make_session, mock_get_user_id, window):
+    mock_get_user_id.return_value = 1
+    mock_make_session.return_value.__enter__.return_value = MagicMock()
+
+    with pytest.raises(ValueError, match="window"):
+        await upsert_poll.fn(
+            title="Windowed",
+            datetime_start="2026-01-20T09:00:00Z",
+            datetime_end="2026-01-22T17:00:00Z",
+            **window,
+        )
+
+
+@pytest.mark.parametrize(
+    "slot_duration, start, end, window, slots",
+    [
+        (15, "2026-01-19T00:00:00Z", "2026-01-28T00:00:00Z", ("UTC", 9, 17), 288),
+        (30, "2026-01-19T00:00:00Z", "2026-01-28T00:00:00Z", ("UTC", 9, 17), 144),
+        (60, "2026-01-19T00:00:00Z", "2026-01-21T00:00:00Z", None, 48),
+        (15, "2026-01-19T00:00:00Z", "2026-01-21T03:00:00Z", None, 204),
+    ],
+)
+def test_offered_slot_count(slot_duration, start, end, window, slots):
+    zone, start_hour, end_hour = window or (None, None, None)
+    poll = AvailabilityPoll(
+        datetime_start=parse_datetime(start),
+        datetime_end=parse_datetime(end),
+        slot_duration_minutes=slot_duration,
+        window_timezone=zone,
+        window_start_hour=start_hour,
+        window_end_hour=end_hour,
+    )
+    assert offered_slot_count(poll) == slots
+
+
+NINE_TO_TEN = {"window_timezone": "UTC", "window_start_hour": 9, "window_end_hour": 10}
+
+
+@pytest.mark.parametrize(
+    "start, end, slot_duration, window, error",
+    [
+        ("2026-01-19T00:00:00Z", "2026-01-28T00:00:00Z", 15, {"window_timezone": "UTC", "window_start_hour": 9, "window_end_hour": 17}, "more than 200 time slots"),
+        ("2026-01-19T00:00:00Z", "2026-01-28T00:00:00Z", 30, {}, "more than 200 time slots"),
+        # A narrow daily window keeps the slot count low however far the dates run.
+        ("2026-01-19T00:00:00Z", "2926-01-19T00:00:00Z", 15, NINE_TO_TEN, "at most 366 days"),
+        ("2026-01-19T00:00:00Z", "2027-01-21T00:00:00Z", 60, NINE_TO_TEN, "at most 366 days"),
+        # Hourly slots from :07 never fit inside 9:00-10:00.
+        ("2026-01-19T00:07:00Z", "2026-01-22T00:00:00Z", 60, NINE_TO_TEN, "offers no time slots"),
+    ],
+)
+@pytest.mark.asyncio
+@patch("memory.api.MCP.servers.polling.get_current_user_id")
+@patch("memory.api.MCP.servers.polling.make_session")
+async def test_upsert_poll_refuses_a_grid_no_response_could_answer(
+    mock_make_session, mock_get_user_id, start, end, slot_duration, window, error
+):
+    mock_get_user_id.return_value = 1
+    mock_make_session.return_value.__enter__.return_value = MagicMock()
+
+    with pytest.raises(ValueError, match=error):
+        await upsert_poll.fn(
+            title="Long poll", datetime_start=start, datetime_end=end, slot_duration=slot_duration, **window
         )
 
 
@@ -241,38 +358,6 @@ async def test_upsert_poll_status_changes(
     await upsert_poll.fn(poll_id=1, status=status)
 
     assert mock_poll.status == expected_status
-
-
-@pytest.mark.asyncio
-@patch("memory.api.MCP.servers.polling.get_current_user_id")
-@patch("memory.api.MCP.servers.polling.make_session")
-@patch("memory.api.MCP.servers.polling.poll_to_payload")
-async def test_upsert_poll_finalize_sets_time(mock_poll_to_payload, mock_make_session, mock_get_user_id):
-    """Finalize poll sets finalized_at and finalized_time."""
-    mock_get_user_id.return_value = 1
-    mock_session = MagicMock()
-    mock_make_session.return_value.__enter__.return_value = mock_session
-
-    mock_poll = MagicMock()
-    mock_poll.user_id = 1
-    # Set datetime attributes to avoid comparison errors
-    mock_poll.datetime_start = datetime(2026, 1, 20, 9, 0, 0, tzinfo=timezone.utc)
-    mock_poll.datetime_end = datetime(2026, 1, 20, 17, 0, 0, tzinfo=timezone.utc)
-    mock_poll.slot_duration_minutes = 30
-    mock_poll.slug = "abc123"
-    mock_session.get.return_value = mock_poll
-
-    mock_poll_to_payload.return_value.model_dump.return_value = {"id": 1, "slug": "abc123"}
-
-    await upsert_poll.fn(
-        poll_id=1,
-        status="finalized",
-        finalized_time="2026-01-20T14:00:00Z"
-    )
-
-    assert mock_poll.status == "finalized"
-    assert mock_poll.finalized_at is not None
-    assert mock_poll.finalized_time is not None
 
 
 # ====== list_polls tests ======
@@ -616,3 +701,63 @@ async def test_list_polls_wraps_poll_text(db_session, admin_session, answered_po
         result = await list_polls.fn()
 
     assert in_block(result, result["polls"][0][field])
+
+
+# ====== finalizing ======
+
+AT = {
+    "10:30": datetime(2026, 2, 2, 10, 30, tzinfo=timezone.utc),
+    "11:00": datetime(2026, 2, 2, 11, 0, tzinfo=timezone.utc),
+}
+
+FINALIZED_AT_11 = {"status": PollStatus.FINALIZED.value, "finalized_time": AT["11:00"]}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "before, kwargs, expected",
+    [
+        ({}, {"status": "finalized", "finalized_time": "2026-02-02T10:30:00Z"}, "10:30"),
+        (FINALIZED_AT_11, {"status": "finalized", "finalized_time": "2026-02-02T10:30:00Z"}, "10:30"),
+        # An edit of a finalized poll that resends its status keeps the chosen time.
+        (FINALIZED_AT_11, {"title": "Renamed", "status": "finalized"}, "11:00"),
+        (FINALIZED_AT_11, {"title": "Renamed"}, "11:00"),
+    ],
+)
+async def test_finalizing_records_the_chosen_time(
+    db_session, admin_session, answered_poll, before, kwargs, expected
+):
+    for field, value in before.items():
+        setattr(answered_poll, field, value)
+    db_session.commit()
+
+    with mcp_auth_context(admin_session.token):
+        await upsert_poll.fn(poll_id=answered_poll.id, **kwargs)
+
+    db_session.expire_all()
+    poll = db_session.get(AvailabilityPoll, answered_poll.id)
+    assert (poll.status, poll.finalized_time) == ("finalized", AT[expected])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "kwargs, error",
+    [
+        ({"status": "finalized"}, "finalized_time is required to finalize a poll"),
+        (
+            {"status": "finalized", "finalized_time": "2026-02-02T12:00:00Z"},
+            "finalized_time must fall within the poll's window",
+        ),
+        ({"finalized_time": "2026-02-02T10:30:00Z"}, 'finalized_time needs status="finalized"'),
+    ],
+)
+async def test_finalizing_without_a_time_in_the_window_is_refused(
+    db_session, admin_session, answered_poll, kwargs, error
+):
+    with mcp_auth_context(admin_session.token):
+        with pytest.raises(ValueError, match=error):
+            await upsert_poll.fn(poll_id=answered_poll.id, **kwargs)
+
+    db_session.expire_all()
+    poll = db_session.get(AvailabilityPoll, answered_poll.id)
+    assert (poll.status, poll.finalized_time) == ("open", None)

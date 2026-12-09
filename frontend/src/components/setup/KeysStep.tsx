@@ -7,6 +7,7 @@ import { Badge, Card, List, LoadingState, Notice, Row } from '@/components/share
 export const KeysStep = () => {
   const { listKeys, upsertKey, listSystemAgents } = useAgents()
   const [keys, setKeys] = useState<ProviderKey[] | null>(null)
+  const [defaultCap, setDefaultCap] = useState('')
   const [loadError, setLoadError] = useState<string | null>(null)
   const [systemAgents, setSystemAgents] = useState<SystemAgentEntry[] | null>(null)
   const [systemError, setSystemError] = useState<string | null>(null)
@@ -15,7 +16,10 @@ export const KeysStep = () => {
     setLoadError(null)
     setSystemError(null)
     listKeys()
-      .then(result => setKeys(KEY_PROVIDERS.flatMap(p => result.providers[p])))
+      .then(result => {
+        setKeys(KEY_PROVIDERS.flatMap(p => result.providers[p]))
+        setDefaultCap(result.default_daily_cost_usd)
+      })
       .catch(e => setLoadError(e.message))
     listSystemAgents().then(setSystemAgents).catch(e => setSystemError(e.message))
   }, [listKeys, listSystemAgents])
@@ -44,7 +48,7 @@ export const KeysStep = () => {
       )}
       <Card title={keys?.length ? 'Add another key' : 'Add a key'}>
         {/* Remounted per saved key, so the form clears for the next one. */}
-        <AddKeyForm key={keys?.length} initialProvider="anthropic" onSave={save} />
+        <AddKeyForm key={keys?.length} initialProvider="anthropic" defaultCap={defaultCap} onSave={save} />
       </Card>
       {/* With no key every system agent reads "can't run", which says nothing the step doesn't. */}
       {!!keys?.length && (

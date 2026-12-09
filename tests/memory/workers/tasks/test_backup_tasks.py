@@ -1,15 +1,28 @@
 import io
+import pathlib
 import subprocess
 import tarfile
 from contextlib import contextmanager
+from types import SimpleNamespace
 from unittest.mock import Mock, patch, MagicMock
 
+import fakeredis
 import pytest
 from botocore.exceptions import ClientError
 
 from memory.common import settings
 from memory.common.crypto import derive_encryption_key
+from memory.common.db.models import SourceItem
 from memory.workers.tasks import backup
+from tests.conftest import unique_sha256
+
+overwrites_existing_backups = backup.overwrites_existing_backups
+
+
+@pytest.fixture(autouse=True)
+def no_backups_at_risk():
+    with patch.object(backup, "overwrites_existing_backups", return_value=False):
+        yield
 
 
 @pytest.fixture
@@ -289,7 +302,8 @@ def test_sync_unencrypted_success(sample_files, backup_settings):
     assert call_args[0] == "aws"
     assert call_args[1] == "s3"
     assert call_args[2] == "sync"
-    assert "--delete" in call_args
+    # A box rebuilt on an empty volume would delete the backed-up files.
+    assert "--delete" not in call_args
     assert "--region" in call_args
 
 
@@ -328,7 +342,8 @@ def test_backup_encrypted_success(
 
     call_kwargs = mock_s3_client.put_object.call_args[1]
     assert call_kwargs["Bucket"] == "test-bucket"
-    assert call_kwargs["ServerSideEncryption"] == "AES256"
+    # The bucket's default encryption (SSE-KMS on AWS) applies.
+    assert "ServerSideEncryption" not in call_kwargs
 
 
 def test_backup_encrypted_nonexistent_directory(
@@ -435,6 +450,34 @@ def test_backup_full_execution(sample_files, mock_s3_client, backup_settings):
 # which cannot back up must NEVER report success: it raises (so @tracked_task
 # marks the job failed + failure metrics + notifications fire) instead of
 # returning a success-shaped dict.
+
+
+@pytest.mark.parametrize(
+    "key_count, items, at_risk",
+    [(1, 0, True), (1, 1, False), (0, 0, False)],
+)
+def test_overwrites_existing_backups(db_session, mock_s3_client, backup_settings, key_count, items, at_risk):
+    mock_s3_client.list_objects_v2.return_value = {"KeyCount": key_count}
+    db_session.add_all(
+        SourceItem(sha256=unique_sha256(f"item{i}"), modality="blog", tags=[]) for i in range(items)
+    )
+    db_session.flush()
+
+    assert overwrites_existing_backups() is at_risk
+    mock_s3_client.list_objects_v2.assert_called_once_with(Bucket="test-bucket", Prefix="test-prefix/", MaxKeys=1)
+
+
+def test_backup_all_refuses_to_back_an_empty_instance_up_over_existing_backups(backup_settings):
+    with (
+        patch.object(backup, "aws_credentials_available", return_value=True),
+        patch.object(backup, "overwrites_existing_backups", return_value=True),
+        patch.object(backup, "backup_to_s3") as mock_task,
+        _lock_noop(),
+    ):
+        with pytest.raises(backup.BackupError, match="restore them first"):
+            backup.backup_all_to_s3()
+
+    mock_task.assert_not_called()
 
 
 def test_backup_preflight_missing_credentials_raises(backup_settings):
@@ -570,8 +613,6 @@ def test_backup_all_releases_real_lock_when_work_raises(backup_settings):
     propagates AND that the lock key is gone afterwards, so a future refactor
     that leaks the lock on the exception path is caught.
     """
-    import fakeredis
-
     lock_key = "memory:lock:backup_all"
     fake = fakeredis.FakeRedis()
 
@@ -593,6 +634,53 @@ def test_backup_all_releases_real_lock_when_work_raises(backup_settings):
     # The atomic release must have fired: the lock key no longer exists, so a
     # subsequent backup could re-acquire it.
     assert fake.get(lock_key) is None
+
+
+# The worker's /tmp is a tmpfs charged to its memory limit, and a tarball of a
+# large directory (twice over, once encrypted) would get it OOM-killed.
+def test_backup_staging_files_are_on_disk(sample_files, mock_s3_client, backup_settings, get_test_path):
+    staged = []
+    mock_s3_client.upload_file.side_effect = lambda path, *_, **__: staged.append(path)
+
+    with patch.object(backup, "MAX_FERNET_SIZE", 0):
+        result = backup.backup_encrypted_directory(get_test_path("emails"))
+
+    assert result["uploaded"] is True
+    assert [p.parent for p in map(pathlib.Path, staged)] == [settings.FILE_STORAGE_DIR / ".backup-tmp"]
+    assert "ServerSideEncryption" not in str(mock_s3_client.upload_file.call_args)
+
+
+def test_backup_all_clears_what_a_killed_run_staged(backup_settings):
+    leftover = settings.FILE_STORAGE_DIR / ".backup-tmp" / "tmpabc.tar.gz"
+    leftover.parent.mkdir(parents=True, exist_ok=True)
+    leftover.write_bytes(b"x" * 100)
+
+    with (
+        patch.object(backup, "aws_credentials_available", return_value=True),
+        patch.object(backup, "backup_to_s3", return_value={"uploaded": True}),
+        _lock_noop(),
+    ):
+        backup.backup_all_to_s3()
+
+    assert not leftover.exists()
+
+
+# A worker killed mid-backup leaves its lock held; the broker redelivers the same
+# task, which must take the lock over instead of reporting "skipped".
+@pytest.mark.parametrize("holder, status", [("task-1", "success"), ("task-2", "skipped")])
+def test_a_redelivered_backup_takes_over_the_lock_of_its_killed_attempt(backup_settings, holder, status):
+    fake = fakeredis.FakeRedis()
+    fake.set("memory:lock:backup_all", holder)
+
+    with (
+        patch.object(backup, "aws_credentials_available", return_value=True),
+        patch.object(backup, "get_redis", return_value=fake),
+        patch.object(backup, "celery_request", return_value=SimpleNamespace(id="task-1")),
+        patch.object(backup, "backup_to_s3", return_value={"uploaded": True}),
+    ):
+        result = backup.backup_all_to_s3()
+
+    assert result["status"] == status
 
 
 def test_aws_credentials_available_reflects_boto3():

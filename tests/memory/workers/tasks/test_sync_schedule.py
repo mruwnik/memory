@@ -113,7 +113,7 @@ def test_each_polled_source_is_queued_with_its_own_task(db_session, test_user, s
 @pytest.mark.parametrize("queued_minutes_ago, expected", [(None, [[]]), (60, [])])
 def test_the_forum_sync_is_queued_when_due(db_session, send_task, queued_minutes_ago, expected):
     db_session.merge(
-        ForumSyncConfig(forum="lesswrong", check_interval=24 * 60, sync_queued_at=minutes_ago(queued_minutes_ago))
+        ForumSyncConfig(forum="lesswrong", active=True, check_interval=24 * 60, sync_queued_at=minutes_ago(queued_minutes_ago))
     )
     db_session.commit()
 

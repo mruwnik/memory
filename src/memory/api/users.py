@@ -2,14 +2,16 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
-from typing import Literal, cast
+from functools import partial
+from typing import Callable, Literal, cast
 
 from fastapi import APIRouter, Depends, HTTPException, Request
 from sqlalchemy.exc import IntegrityError
-from pydantic import BaseModel, EmailStr, Field, field_validator
+from pydantic import BaseModel, EmailStr, Field, TypeAdapter, ValidationError, field_validator
 from sqlalchemy.orm import Session
 
 from memory.agents.clock import reschedule_user
@@ -18,12 +20,16 @@ from memory.common.db.connection import get_session
 from memory.common.db.models import (
     APIKey,
     APIKeyType,
+    BeeperAccount,
     BotUser,
+    ExternalMCPServer,
     HumanUser,
     OAuthRefreshToken,
     User,
     UserSession,
 )
+from memory.common.db.models.slack import SlackUserCredentials
+from memory.common.db.models.sources import GithubAccount, GoogleAccount
 from memory.common.db.models.users import check_timezone, hash_password, hash_token, verify_password
 from memory.common.rate_limit import check_rate_limit_spec
 from memory.common.module_settings import enabled_modules
@@ -39,11 +45,15 @@ from memory.api.auth import (
     get_interactive_user,
     get_token,
     require_scope,
-    require_web_ui_session,
 )
 from memory.api.field_errors import field_error
 from memory.common.access_control import credential_scopes, has_admin_scope, narrow_scopes
 from memory.common.people import link_person_to_user
+from memory.common.beeper import matrix_logout
+from memory.common.mcp_oauth import revoke
+from memory.parsers.google_drive import revoke_google_token
+from memory.api.github_sources import hook_removal
+from memory.api.slack import revocation_clients, revoke_tokens
 
 logger = logging.getLogger(__name__)
 
@@ -51,6 +61,9 @@ logger = logging.getLogger(__name__)
 VALID_KEY_TYPES = frozenset(APIKeyType.ALL_TYPES)
 
 router = APIRouter(prefix="/api/users", tags=["users"], dependencies=[Depends(get_interactive_user)])
+
+
+EMAIL_ADDRESS = TypeAdapter(EmailStr)
 
 
 class UserCreate(BaseModel):
@@ -63,6 +76,8 @@ class UserCreate(BaseModel):
 
 class UserUpdate(BaseModel):
     name: str | None = Field(default=None, min_length=1, max_length=255)
+    # Checked only when it changes: stored addresses EmailStr refuses (admin@localhost)
+    # must not block edits of the user's other fields.
     email: str | None = None
     scopes: list[str] | None = None
     timezone: str | None = None
@@ -297,6 +312,10 @@ def update_user(
         target_user.name = updates.name
 
     if updates.email is not None and updates.email != target_user.email:
+        try:
+            EMAIL_ADDRESS.validate_python(updates.email)
+        except ValidationError:
+            raise HTTPException(status_code=422, detail="Not an email address")
         if target_user.id == user.id:
             require_current_password(db, user, updates.current_password)
         # Check for duplicate email
@@ -342,13 +361,56 @@ def update_user(
     return user_to_response(target_user)
 
 
+def log_out_beeper(homeserver: str, token: str) -> bool:
+    asyncio.run(matrix_logout(homeserver, token))
+    return True
+
+
+def revoke_mcp_server(server: ExternalMCPServer) -> bool:
+    return asyncio.run(revoke(server))
+
+
+def grant_revocations(db: Session, user_id: int) -> list[Callable[[], bool]]:
+    """What revokes each grant the user gave a provider, gathered before the
+    delete: the cascade drops the rows that hold the tokens."""
+    slack = revocation_clients(db.query(SlackUserCredentials).filter_by(user_id=user_id).all())
+    google = [a.refresh_token or a.access_token for a in db.query(GoogleAccount).filter_by(user_id=user_id)]
+    github = [
+        hook_removal(a, a.repos if a.webhook_secret else [])
+        for a in db.query(GithubAccount).filter_by(user_id=user_id)
+    ]
+    beeper = [(a.homeserver, a.token) for a in db.query(BeeperAccount).filter_by(created_by_user_id=user_id)]
+    servers = db.query(ExternalMCPServer).filter_by(user_id=user_id).all()
+    for server in servers:
+        # Kept readable after the commit removes the row.
+        db.expunge(server)
+    return [
+        partial(revoke_tokens, slack),
+        *[partial(revoke_google_token, token) for token in google if token],
+        *github,
+        *[partial(log_out_beeper, hs, token) for hs, token in beeper if hs and token],
+        *[partial(revoke_mcp_server, server) for server in servers],
+    ]
+
+
+def revoke_safely(revocation: Callable[[], bool]) -> bool:
+    try:
+        return revocation()
+    except Exception:
+        logger.exception("revoking a deleted user's grant failed")
+        return False
+
+
 @router.delete("/{user_id}")
 def delete_user(
     user_id: int,
     user: User = require_scope(SCOPE_ADMIN),
     db: Session = Depends(get_session),
 ):
-    """Delete a user. Requires admin:users scope."""
+    """Delete a user, then revoke (best effort) the grants they gave providers:
+    Slack and Google tokens, GitHub webhooks, Beeper sign-in and external MCP
+    tokens. grants_revoked says whether every revocation went through.
+    Requires admin:users scope."""
     if user_id == user.id:
         raise HTTPException(status_code=400, detail="Cannot delete yourself")
 
@@ -356,10 +418,13 @@ def delete_user(
     if not target_user:
         raise HTTPException(status_code=404, detail="User not found")
 
+    revocations = grant_revocations(db, user_id)
     db.delete(target_user)
     db.commit()
+    # After the commit, best effort: a provider being down never blocks the offboarding.
+    revoked = [revoke_safely(revocation) for revocation in revocations]
 
-    return {"status": "deleted"}
+    return {"status": "deleted", "grants_revoked": all(revoked)}
 
 
 def revoke_user_credentials(
@@ -441,7 +506,11 @@ def reset_password(
     user: User = require_scope(SCOPE_ADMIN),
     db: Session = Depends(get_session),
 ):
-    """Reset a user's password (admin only). Does not require current password."""
+    """Reset another user's password (admin only). Does not require current password."""
+    # Without a current-password check this would let any admin credential
+    # lock out its own account; changing your own goes through change-password.
+    if user_id == user.id:
+        raise HTTPException(status_code=400, detail="Use change-password for your own account")
     # Must fetch as HumanUser to access password_hash
     human_user = db.get(HumanUser, user_id)
     if not human_user:
@@ -468,7 +537,8 @@ class APIKeyCreate(BaseModel):
     name: str | None = None
     key_type: str = APIKeyType.INTERNAL
     scopes: list[str] | None = None
-    expires_in_days: int | None = None
+    expires_in_days: int | None = Field(default=None, ge=1, le=3650)
+    # Revokes the user's live keys of the same name: the one being replaced
     revoke_existing: bool = False
     agent_max_run_cost_usd: Decimal | None = Field(
         default=None, gt=0, max_digits=12, decimal_places=6
@@ -543,7 +613,7 @@ def scopes_beyond(holder: User, requested: list[str]) -> list[str]:
 def create_user_api_key(
     user_id: int,
     data: APIKeyCreate,
-    user: User = Depends(require_web_ui_session),
+    user: User = Depends(get_interactive_user),
     db: Session = Depends(get_session),
 ) -> APIKeyCreateResponse:
     """Create an API key for a user. Admins can create keys for any user. Only a
@@ -576,15 +646,17 @@ def create_user_api_key(
             )
 
     expires_at = None
-    if data.expires_in_days:
+    if data.expires_in_days is not None:
         expires_at = datetime.now(timezone.utc) + timedelta(days=data.expires_in_days)
 
     # Serialize rotations on a stable row, including when the user has no keys.
     db.query(User).filter(User.id == user_id).with_for_update().one()
     if data.revoke_existing:
-        db.query(APIKey).filter(APIKey.user_id == user_id, APIKey.revoked.is_(False)).update(
-            {APIKey.revoked: True}, synchronize_session="fetch"
-        )
+        db.query(APIKey).filter(
+            APIKey.user_id == user_id,
+            APIKey.name.is_not_distinct_from(data.name),
+            APIKey.revoked.is_(False),
+        ).update({APIKey.revoked: True}, synchronize_session="fetch")
 
     api_key = APIKey.create(
         user_id=user_id,

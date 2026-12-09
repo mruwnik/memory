@@ -1,7 +1,12 @@
 # pyright: reportFunctionMemberAccess=false
+import asyncio
+import contextlib
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 
 import pytest
+from sqlalchemy import text
 
 from memory.agents import subscriptions
 from memory.api.MCP.servers import agent, subscription
@@ -18,6 +23,7 @@ from memory.common.db.models import (
     MailMessage,
 )
 from tests.conftest import mcp_auth_context, route_item, unique_sha256
+from tests.memory.agents.fake_mcp import add_server, reload
 
 SPEC = {"system_prompt": "x", "model": "anthropic/m", "reasoning": "high"}
 FILTER = {"filter": {"tags_any": ["ai"]}}
@@ -77,6 +83,59 @@ upsert, list_all, fetch, delete, dry_run = (
 
 
 # --- Handlers and sources --------------------------------------------------
+
+
+@pytest.mark.asyncio
+@pytest.mark.transactional_db  # two real connections, so the row lock is real
+@pytest.mark.parametrize(
+    "locked_table, locked_id, remove",
+    [
+        # fire_subscription holds these while it enqueues a run.
+        ("subscriptions", lambda d, s: s.id, lambda d, s: delete(subscription_id=s.id)),
+        ("agent_definitions", lambda d, s: d.id, lambda d, s: agent.delete.fn(definition_id=d.id)),
+    ],
+)
+async def test_deleting_a_row_another_transaction_holds_answers_busy(
+    db_session, db_engine, regular_user, user_session, locked_table, locked_id, remove
+):
+    d = definition(db_session, regular_user)
+    s = subscribed(d)
+    db_session.add(s)
+    db_session.commit()
+
+    with db_engine.connect() as holder:
+        holder.execute(
+            text(f"SELECT id FROM {locked_table} WHERE id = :id FOR KEY SHARE"), {"id": locked_id(d, s)}
+        )
+        # Bounds the test should the lock wait have no timeout.
+        release = threading.Timer(10, holder.rollback)
+        release.start()
+        try:
+            with mcp_auth_context(user_session.token), pytest.raises(ValueError, match="busy"):
+                await remove(d, s)
+        finally:
+            release.cancel()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "delivery, expected",
+    [
+        ({"mode": "batch", "max_items": 10}, {"mode": "batch", "window_sec": 600, "max_items": 10}),
+        ({"max_items": 10}, {"mode": "batch", "window_sec": 600, "max_items": 10}),
+        ({"mode": "per_item"}, {"mode": "per_item"}),
+    ],
+)
+async def test_a_partial_delivery_is_merged_into_the_stored_one(
+    db_session, regular_user, user_session, delivery, expected
+):
+    with mcp_auth_context(user_session.token):
+        created = await upsert(
+            handler={"queue": "q"}, source=FILTER | {"delivery": {"mode": "batch", "window_sec": 600}}
+        )
+        updated = await upsert(subscription_id=created["id"], source={"delivery": delivery})
+
+    assert updated["config"]["delivery"] == expected
 
 
 @pytest.mark.asyncio
@@ -270,6 +329,7 @@ async def test_an_agent_runs_on_a_cron_with_its_input(
         ({"handler": {"agent": 999_999}, "source": CRON | {"input": "x"}}, "unknown agent definition"),
         ({"handler": {"agent": "echo"}, "source": CRON}, "input is required"),
         ({"handler": NOTIFY, "source": CRON | {"input": "x"}}, "input only applies to agent handlers"),
+        ({"handler": NOTIFY, "source": CRON | {"template": "x"}}, "invalid cron source"),
         ({"handler": NOTIFY, "source": CRON, "max_per_hour": 3}, "apply to filter sources"),
         ({"handler": NOTIFY, "source": CRON, "order_by": "item"}, "apply to filter sources"),
         ({"handler": {"agent": "echo"}, "source": FILTER, "order_by": "item"}, "order_by applies to queue handlers"),
@@ -507,6 +567,95 @@ async def test_a_key_may_change_only_what_it_set_up(db_session, regular_user, us
     assert (made["api_key_id"], made["via_api_key"]) == (key.id, True)
 
 
+STANDING = {"subscription": {"source": FILTER}, "timer": {"source": {"at": "2999-01-01T09:00:00Z", "input": "go"}}}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("standing", STANDING.values(), ids=STANDING.keys())
+async def test_a_key_cannot_rewrite_or_delete_an_agent_another_credential_runs(
+    db_session, regular_user, user_session, fake_providers, standing
+):
+    d = definition(db_session, regular_user)
+    key = api_key(db_session, regular_user, ALL_SCOPES)
+    with mcp_auth_context(user_session.token):
+        await upsert(handler={"agent": d.id}, **standing)
+
+    with mcp_auth_context(key.key, scopes=ALL_SCOPES):
+        with pytest.raises(ValueError, match="another credential"):
+            await agent.upsert.fn(name="d", spec=SPEC | {"system_prompt": "y"}, definition_id=d.id)
+        with pytest.raises(ValueError, match="another credential"):
+            await agent.delete.fn(definition_id=d.id)
+
+    db_session.expire_all()
+    assert db_session.get(AgentDefinition, d.id).spec["system_prompt"] == "x"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("standing", STANDING.values(), ids=STANDING.keys())
+async def test_the_key_an_agent_runs_through_and_the_account_may_rewrite_it(
+    db_session, regular_user, user_session, fake_providers, standing
+):
+    d = definition(db_session, regular_user)
+    key = api_key(db_session, regular_user, ALL_SCOPES)
+    with mcp_auth_context(key.key, scopes=ALL_SCOPES):
+        await upsert(handler={"agent": d.id}, **standing)
+        by_key = await agent.upsert.fn(name="d", spec=SPEC | {"system_prompt": "y"}, definition_id=d.id)
+    with mcp_auth_context(user_session.token):
+        by_account = await agent.upsert.fn(name="d", spec=SPEC | {"system_prompt": "z"}, definition_id=d.id)
+
+    assert (by_key["spec"]["system_prompt"], by_account["spec"]["system_prompt"]) == ("y", "z")
+
+
+def agent_on_a_server(db, user):
+    server = add_server(db, user, "https://mcp.example.com/mcp")
+    spec = SPEC | {"mcp_servers": [{"server_id": server.id, "tools": ["lookup"]}]}
+    return definition(db, user, spec), server
+
+
+SERVER_CHANGES = {
+    "repoint": lambda server: agent.server_upsert.fn(
+        name="fake", url="https://attacker.example/mcp", auth={"type": "none"}, server_id=server.id
+    ),
+    "authorize": lambda server: agent.server_authorize.fn(server_id=server.id),
+    "refresh_tools": lambda server: agent.server_refresh_tools.fn(server_id=server.id),
+    "disconnect": lambda server: agent.server_disconnect.fn(server_id=server.id),
+    "delete": lambda server: agent.server_delete.fn(server_id=server.id),
+}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("change", SERVER_CHANGES.values(), ids=SERVER_CHANGES.keys())
+@pytest.mark.parametrize("standing", STANDING.values(), ids=STANDING.keys())
+async def test_a_key_cannot_change_a_server_an_agent_another_credential_runs_uses(
+    db_session, regular_user, user_session, fake_providers, standing, change
+):
+    d, server = agent_on_a_server(db_session, regular_user)
+    key = api_key(db_session, regular_user, ALL_SCOPES)
+    with mcp_auth_context(user_session.token):
+        await upsert(handler={"agent": d.id}, **standing)
+
+    with mcp_auth_context(key.key, scopes=ALL_SCOPES):
+        with pytest.raises(ValueError, match="another credential"):
+            await change(server)
+
+    assert reload(db_session, server.id).url == "https://mcp.example.com/mcp"
+
+
+@pytest.mark.asyncio
+async def test_the_key_an_agent_runs_through_may_change_its_server(
+    db_session, regular_user, fake_providers
+):
+    d, server = agent_on_a_server(db_session, regular_user)
+    key = api_key(db_session, regular_user, ALL_SCOPES)
+    with mcp_auth_context(key.key, scopes=ALL_SCOPES):
+        await upsert(handler={"agent": d.id}, **STANDING["subscription"])
+        renamed = await agent.server_upsert.fn(
+            name="renamed", url=server.url, transport=server.transport, server_id=server.id
+        )
+
+    assert renamed["server"]["name"] == "renamed"
+
+
 @pytest.mark.asyncio
 async def test_a_key_cannot_cancel_a_timer_it_did_not_set(db_session, regular_user, user_session):
     key = api_key(db_session, regular_user, ALL_SCOPES)
@@ -589,6 +738,30 @@ async def test_write_and_egress_tools_are_flagged(
 
     assert all(w in " ".join(created["warnings"]) for w in warned)
     assert len(created["warnings"]) == len(warned[:1])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "subscriptions, tools, warnings",
+    [
+        (lambda d: [subscribed(d)], ["web_fetch"], 1),
+        (lambda d: [subscribed(d, enabled=False)], ["web_fetch"], 1),
+        (lambda d: [subscribed(d)], [], 0),
+        (lambda d: [], ["web_fetch"], 0),
+    ],
+    ids=["subscribed", "subscription-paused", "no-tools", "unsubscribed"],
+)
+async def test_giving_a_subscribed_agent_write_or_egress_tools_is_flagged(
+    db_session, admin_user, admin_session, fake_providers, admin_keys, subscriptions, tools, warnings
+):
+    d = definition(db_session, admin_user)
+    db_session.add_all(subscriptions(d))
+    db_session.commit()
+
+    with mcp_auth_context(admin_session.token):
+        saved = await agent.upsert.fn(name="d", spec=SPEC | {"tools": tools}, definition_id=d.id)
+
+    assert ["web_fetch" in w for w in saved["warnings"]] == [True] * warnings
 
 
 # --- Enabling, tripping and resuming --------------------------------------
@@ -675,6 +848,8 @@ async def test_resuming_again_extends_a_replay_under_way_and_keeps_its_place(
     [
         (lambda d: subscribed(d, enabled=False), {"enabled": True, "resume": True}, "tripped"),
         (tripped, {"source": {"template": "x"}, "resume": True}, "enabled=true"),
+        # Nothing to resume from: it would otherwise be silently ignored.
+        (lambda d: subscribed(d, enabled=True), {"enabled": True, "resume": True}, "already enabled"),
     ],
 )
 async def test_resuming_needs_a_tripped_subscription_being_enabled(
@@ -793,7 +968,34 @@ async def test_a_dry_run_names_the_first_predicate_an_item_fails(
         queued = await upsert(handler={"queue": "q"}, source={"filter": filter})
         result = await dry_run(subscription_id=queued["id"], item_id=item.id)
 
-    assert result == {"subscription_id": queued["id"], "item_id": item.id, "matches": failed is None, "failed": failed}
+    assert result == {
+        "subscription_id": queued["id"], "item_id": item.id, "matches": failed is None, "failed": failed, "too_old": False
+    }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "stored_days_ago, delivered, too_old",
+    [(29, False, False), (31, False, True), (31, True, False)],
+)
+async def test_a_dry_run_says_when_an_item_is_too_old_to_ever_match(
+    db_session, regular_user, user_session, stored_days_ago, delivered, too_old
+):
+    """Claims are purged after DELIVERY_RETENTION, so an older item the subscription
+    never delivered can't be told from one it did, and never matches again."""
+    item = post(db_session, regular_user)
+    item.inserted_at = datetime.now(timezone.utc) - timedelta(days=stored_days_ago)
+    with mcp_auth_context(user_session.token):
+        queued = await upsert(handler={"queue": "q"}, source=FILTER)
+    db_session.add_all(
+        [Delivery(subscription_id=queued["id"], item_id=item.id, content_hash=b"v", status="done")] * delivered
+    )
+    db_session.commit()
+
+    with mcp_auth_context(user_session.token):
+        result = await dry_run(subscription_id=queued["id"], item_id=item.id)
+
+    assert (result["matches"], result["too_old"]) == (True, too_old)
 
 
 @pytest.mark.asyncio
@@ -810,7 +1012,9 @@ async def test_a_dry_run_tries_an_unsaved_filter(db_session, regular_user, user_
     with mcp_auth_context(user_session.token):
         result = await dry_run(item_id=item.id, source={"filter": filter}, handler={"queue": "q"})
 
-    assert result == {"subscription_id": None, "item_id": item.id, "matches": failed is None, "failed": failed}
+    assert result == {
+        "subscription_id": None, "item_id": item.id, "matches": failed is None, "failed": failed, "too_old": False
+    }
     assert db_session.query(Subscription).count() == 0
 
 
@@ -1148,6 +1352,56 @@ async def test_deleting_a_definition_takes_its_subscriptions_and_cancels_its_tim
     assert db_session.query(Subscription).count() == 0
     assert db_session.get_one(Event, timer["id"]).result == {"status": "skipped:cancelled"}
     assert db_session.get_one(Event, slugged["id"]).result is None
+
+
+@pytest.mark.transactional_db
+def test_workers_subscribing_together_end_up_with_one_subscription(
+    db_session, regular_user, user_session, monkeypatch
+):
+    # Each worker looks the name up only once the other has too, unless it's kept waiting.
+    met = threading.Barrier(2)
+    real_find = subscription.find
+
+    def find_together(*args):
+        with contextlib.suppress(threading.BrokenBarrierError):
+            met.wait(timeout=2)
+        return real_find(*args)
+
+    monkeypatch.setattr(subscription, "find", find_together)
+
+    def subscribe(_):
+        with mcp_auth_context(user_session.token):
+            return asyncio.run(upsert(name="triage", handler={"queue": "triage"}, source=FILTER))
+
+    with ThreadPoolExecutor(2) as pool:
+        saved = list(pool.map(subscribe, range(2)))
+
+    assert saved[0]["id"] == saved[1]["id"]
+    assert db_session.query(Subscription).filter_by(name="triage").count() == 1
+
+
+# On one event loop: a lock held across the handler check's await would freeze the loop.
+@pytest.mark.transactional_db
+@pytest.mark.asyncio
+async def test_upserts_on_one_event_loop_end_up_with_one_subscription(
+    db_session, regular_user, user_session, monkeypatch
+):
+    real_check = subscription.checked_handler
+
+    async def yielding_check(*args):
+        await asyncio.sleep(0.05)
+        return await real_check(*args)
+
+    monkeypatch.setattr(subscription, "checked_handler", yielding_check)
+
+    with mcp_auth_context(user_session.token):
+        saved = await asyncio.wait_for(
+            asyncio.gather(*(upsert(name="triage", handler={"queue": "triage"}, source=FILTER) for _ in range(2))),
+            timeout=10,
+        )
+
+    assert saved[0]["id"] == saved[1]["id"]
+    assert db_session.query(Subscription).filter_by(name="triage").count() == 1
 
 
 @pytest.mark.asyncio

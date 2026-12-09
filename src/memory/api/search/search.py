@@ -9,15 +9,16 @@ from collections import defaultdict
 from collections.abc import Sequence
 from datetime import datetime, timezone
 
+from psycopg2.errors import QueryCanceled
 from sqlalchemy import Integer, Text, and_, func, or_, values
 from sqlalchemy import column as sql_column
-from sqlalchemy.exc import InvalidRequestError, ProgrammingError
+from sqlalchemy.exc import InvalidRequestError, OperationalError, ProgrammingError
 from sqlalchemy.orm import Session
 from sqlalchemy.orm.exc import DetachedInstanceError
 
 from memory.agents.provider_keys import Credential, credential, system_key
 from memory.agents.system import CHUNK_SCORE, HYDE, QUERY_ANALYSIS
-from memory.common import embedding, extract, settings
+from memory.common import embedding, settings
 from memory.common.instance_settings import (
     ENABLE_BM25_SEARCH,
     ENABLE_HYDE_EXPANSION,
@@ -27,7 +28,7 @@ from memory.common.instance_settings import (
     value as setting,
 )
 from memory.common.access_control import apply_access_filter_to_query
-from memory.common.db.connection import make_session
+from memory.common.db.connection import limit_statement_time, make_session
 from memory.common.db.models import (
     BlogPost,
     BookSection,
@@ -48,7 +49,7 @@ from memory.common.db.models.source_item import item_summaries
 from memory.common.db.orphans import orphaned_source_ids
 from memory.common.collections import ALL_COLLECTIONS
 from memory.api.search.date_range import date_bounds, source_ids_in_range
-from memory.api.search.embeddings import require_access_filter, search_chunks_embeddings
+from memory.api.search.embeddings import require_access_filter, run_search_io, search_chunks_embeddings
 from memory.api.search import scorer
 from memory.api.search.constants import (
     RRF_K,
@@ -244,104 +245,22 @@ async def _run_llm_analysis(
     use_hyde: bool,
     keys: dict[str, Credential | None],
 ) -> tuple[QueryAnalysis | None, str | None]:
-    """
-    Run LLM-based query analysis (for queries that mention a date) and/or HyDE
-    expansion in parallel.
+    """LLM query analysis (for queries that mention a date) and HyDE expansion
+    (for queries of four or more words), concurrently. Each is None when off,
+    and both fail soft."""
 
-    Returns:
-        (analysis_result, hyde_doc) tuple
-    """
-    analysis_result: QueryAnalysis | None = None
-    hyde_doc: str | None = None
+    async def analysis() -> QueryAnalysis | None:
+        if not (use_query_analysis and mentions_date(query_text)):
+            return None
+        return await analyze_query(query_text, now=now, key=keys[QUERY_ANALYSIS.slug], timeout=3.0)
 
-    if not (use_query_analysis or use_hyde):
-        return analysis_result, hyde_doc
+    async def hyde() -> str | None:
+        if not (use_hyde and len(query_text.split()) >= 4):
+            return None
+        return await expand_query_hyde(query_text, keys[HYDE.slug], timeout=settings.HYDE_TIMEOUT)
 
-    tasks = []
-
-    if use_query_analysis and mentions_date(query_text):
-        tasks.append(
-            (
-                "analysis",
-                analyze_query(query_text, now=now, key=keys[QUERY_ANALYSIS.slug], timeout=3.0),
-            )
-        )
-
-    if use_hyde and len(query_text.split()) >= 4:
-        tasks.append(
-            (
-                "hyde",
-                expand_query_hyde(
-                    query_text, keys[HYDE.slug], timeout=settings.HYDE_TIMEOUT
-                ),
-            )
-        )
-
-    if not tasks:
-        return analysis_result, hyde_doc
-
-    try:
-        results = await asyncio.gather(
-            *[task for _, task in tasks], return_exceptions=True
-        )
-
-        for i, (name, _) in enumerate(tasks):
-            result = results[i]
-            if isinstance(result, BaseException):
-                logger.warning(f"{name} failed: {type(result).__name__}")
-                continue
-
-            if name == "analysis" and result:
-                analysis_result = result
-            elif name == "hyde" and result:
-                hyde_doc = result
-
-    except Exception as e:
-        logger.warning(f"Parallel LLM calls failed: {type(e).__name__}")
-
+    analysis_result, hyde_doc = await asyncio.gather(analysis(), hyde())
     return analysis_result, hyde_doc
-
-
-def _apply_query_analysis(
-    analysis_result: QueryAnalysis | None,
-    query_text: str,
-    data: list[extract.DataChunk],
-    modalities: set[str],
-) -> tuple[str, list[extract.DataChunk], set[str], list[str], list[str]]:
-    """
-    Apply query analysis results to modify query, data, and modalities.
-
-    Returns:
-        (updated_query_text, updated_data, updated_modalities, query_variants, recalled_content)
-    """
-    query_variants: list[str] = []
-    recalled_content: list[str] = []
-
-    if not (analysis_result and analysis_result.success):
-        return query_text, data, modalities, query_variants, recalled_content
-
-    # Log detected modalities but don't restrict - content may exist in multiple modalities
-    # (e.g., "the sequences" is both forum posts AND a book compilation)
-    if analysis_result.modalities:
-        logger.debug(f"Query analysis detected modalities: {analysis_result.modalities}")
-
-    # Use cleaned query
-    if analysis_result.cleaned_query and analysis_result.cleaned_query != query_text:
-        logger.debug(
-            f"Query analysis cleaning: '{query_text[:40]}...' -> '{analysis_result.cleaned_query[:40]}...'"
-        )
-        query_text = analysis_result.cleaned_query
-        data = [extract.DataChunk(data=[analysis_result.cleaned_query])]
-
-    # Collect query variants
-    query_variants.extend(analysis_result.query_variants)
-
-    # Collect recalled content (titles/essays the LLM remembers)
-    recalled_content.extend(analysis_result.recalled_content)
-    if recalled_content:
-        logger.debug(f"Query analysis recalled: {recalled_content}")
-
-    return query_text, data, modalities, query_variants, recalled_content
 
 
 def restrict_to_date_range(
@@ -365,36 +284,6 @@ def restrict_to_date_range(
         logger.debug(f"No items dated {start}..{end}; searching without a date range")
         return filters
     return {**filters, "source_ids": sorted(ids)}
-
-
-def _build_search_data(
-    data: list[extract.DataChunk],
-    hyde_doc: str | None,
-    query_variants: list[str],
-    recalled_content: list[str],
-    query_text: str,
-) -> list[extract.DataChunk]:
-    """
-    Build the list of data chunks to search with.
-
-    Includes original query, HyDE expansion, query variants, and recalled content.
-    """
-    search_data = list(data)
-
-    # Add HyDE expansion if we got one
-    if hyde_doc:
-        logger.debug(f"HyDE expansion: '{query_text[:30]}...' -> '{hyde_doc[:50]}...'")
-        search_data.append(extract.DataChunk(data=[hyde_doc]))
-
-    # Add query variants from analysis (limit to 3)
-    for variant in query_variants[:3]:
-        search_data.append(extract.DataChunk(data=[variant]))
-
-    # Add recalled content (titles/essays the LLM remembers that match the query)
-    for title in recalled_content[:3]:
-        search_data.append(extract.DataChunk(data=[title]))
-
-    return search_data
 
 
 # Where each kind of item keeps the title a recalled essay or post would match.
@@ -476,6 +365,7 @@ def fetch_chunks_by_title(
     modalities: set[str],
     filters: "SearchFilters | None" = None,
     limit_per_title: int = 5,
+    timeout: float = 10,
 ) -> dict[str, float]:
     """
     Fetch chunks from sources whose titles match the given titles.
@@ -500,6 +390,8 @@ def fetch_chunks_by_title(
     filters = require_access_filter(filters, "fetch_chunks_by_title")
 
     with make_session() as db:
+        # Matching scans every accessible title and can outlast the search
+        limit_statement_time(db, timeout)
         source_ids = list(dict.fromkeys(
             titled_sources(db, titles, modalities, filters, limit_per_title)
         ))
@@ -529,7 +421,7 @@ def fetch_chunks_by_title(
 
 
 async def _run_searches(
-    search_data: list[extract.DataChunk],
+    search_queries: list[str],
     modalities: set[str],
     internal_limit: int,
     filters: SearchFilters,
@@ -550,17 +442,17 @@ async def _run_searches(
         return {}
 
     embedding_task = (
-        search_chunks_embeddings(search_data, modalities, internal_limit, filters, timeout)
+        search_chunks_embeddings(search_queries, modalities, internal_limit, filters, timeout)
         if use_embeddings
         else no_scores()
     )
 
     if use_bm25:
         # Run both searches in parallel
-        # Note: BM25 uses search_data to include query variants and recalled content
+        # BM25 searches the query variants and recalled content too
         results = await asyncio.gather(
             embedding_task,
-            search_bm25_chunks(search_data, modalities, internal_limit, filters, timeout),
+            search_bm25_chunks(search_queries, modalities, internal_limit, filters, timeout),
             return_exceptions=True,
         )
 
@@ -582,9 +474,15 @@ async def _run_searches(
     # This ensures LLM-recalled content makes it into the candidate pool.
     # Pass filters so access control prevents prompt-injection exfiltration.
     if recalled_titles:
-        title_chunks = await asyncio.to_thread(
-            fetch_chunks_by_title, recalled_titles, modalities, filters
-        )
+        try:
+            title_chunks = await run_search_io(
+                fetch_chunks_by_title, recalled_titles, modalities, filters, timeout=timeout
+            )
+        except OperationalError as e:
+            if not isinstance(e.orig, QueryCanceled):
+                raise
+            logger.warning("Recalled-title search ran past the search timeout")
+            title_chunks = {}
         for chunk_id, score in title_chunks.items():
             if chunk_id not in fused:
                 fused[chunk_id] = score
@@ -631,7 +529,7 @@ def _fetch_chunks(
 
 def _apply_boosts(
     chunks: Sequence[Chunk],
-    data: list[extract.DataChunk],
+    query_text: str,
     recalled_content: list[str] | None = None,
 ) -> None:
     """
@@ -642,11 +540,6 @@ def _apply_boosts(
 
     for chunk in chunks:
         chunk.boost = SUMMARY_MATCH_BOOST if chunk.is_summary else 0.0
-
-    # Extract query text for boosting
-    query_text = " ".join(
-        c for chunk in data for c in chunk.data if isinstance(c, str)
-    )
 
     if query_text.strip():
         query_terms = extract_query_terms(query_text)
@@ -716,7 +609,7 @@ async def score_sources(query: str, chunks: Sequence[Chunk], key: Credential | N
 
 
 async def search_chunks(
-    data: list[extract.DataChunk],
+    queries: list[str],
     modalities: set[str] | None = None,
     limit: int = 10,
     filters: SearchFilters | None = None,
@@ -737,19 +630,12 @@ async def search_chunks(
     - useBm25: BM25 lexical search (ENABLE_BM25_SEARCH)
     - useHyde: HyDE query expansion (ENABLE_HYDE_EXPANSION)
     - useReranking: cross-encoder reranking (ENABLE_RERANKING)
-    - useQueryAnalysis: LLM-based query analysis, which extracts modalities,
-      cleans the query and generates variants (ENABLE_QUERY_ANALYSIS)
+    - useQueryAnalysis: LLM-based query analysis, which cleans the query and
+      generates variants (ENABLE_QUERY_ANALYSIS)
     """
-    # ``None`` sentinels: any defaults that look like containers must be
-    # constructed per call. A shared mutable default like ``filters={}``
-    # would let a future ``filters.setdefault(...)`` on the hot path
-    # leak across users via the shared dict identity.
-    if modalities is None:
-        modalities = set()
-    if filters is None:
-        filters = {}
-    if config is None:
-        config = SearchConfig()
+    modalities = modalities or set()
+    filters = filters or {}
+    config = config or SearchConfig()
 
     # The settings are the operator's ceiling: a request can turn an
     # enhancement off, never on (they can cost LLM calls on the server's key).
@@ -770,8 +656,7 @@ async def search_chunks(
 
     internal_limit = limit * CANDIDATE_MULTIPLIER
 
-    # Extract query text
-    query_text = " ".join(c for chunk in data for c in chunk.data if isinstance(c, str))
+    query_text = " ".join(queries)
 
     # Read before any await so a clock pinned around this call (evals) applies.
     now = datetime.now(timezone.utc)
@@ -782,31 +667,31 @@ async def search_chunks(
     analysis_result, hyde_doc = await _run_llm_analysis(
         query_text, now, use_query_analysis, use_hyde, keys
     )
-    filters = await asyncio.to_thread(
+    filters = await run_search_io(
         restrict_to_date_range, filters, analysis_result, modalities
     )
 
-    # Apply query analysis results
-    query_text, data, modalities, query_variants, recalled_content = _apply_query_analysis(
-        analysis_result, query_text, data, modalities
-    )
-
-    # Build search data with HyDE, variants, and recalled content
-    search_data = _build_search_data(data, hyde_doc, query_variants, recalled_content, query_text)
-
+    recalled_content: list[str] = []
+    extra_queries = [hyde_doc] if hyde_doc else []
+    if analysis_result and analysis_result.success:
+        if analysis_result.cleaned_query:
+            query_text = analysis_result.cleaned_query
+            queries = [query_text]
+        recalled_content = analysis_result.recalled_content[:3]
+        extra_queries += analysis_result.query_variants[:3] + recalled_content
     # Run searches and fuse scores
     fused_scores, embedding_scores = await _run_searches(
-        search_data, modalities, internal_limit, filters, timeout, use_bm25,
+        queries + extra_queries, modalities, internal_limit, filters, timeout, use_bm25,
         recalled_titles=recalled_content, use_embeddings=use_embeddings,
     )
 
     # Fetch chunks from database
     # Boosts apply to whichever score ends up last (types.chunk_score), so they're
     # set on more candidates than the limit and every cut after this ranks by them.
-    chunks = await asyncio.to_thread(
+    chunks = await run_search_io(
         _fetch_chunks, fused_scores, embedding_scores, limit * FINAL_CANDIDATE_MULTIPLIER
     )
-    await asyncio.to_thread(_apply_boosts, chunks, data, recalled_content)
+    await run_search_io(_apply_boosts, chunks, query_text, recalled_content)
     chunks = await _apply_reranking(chunks, query_text, limit, use_reranking)
 
     return chunks
@@ -819,20 +704,11 @@ async def search_sources(
 ) -> list[SearchResult]:
     """Load SourceItems for a fused set of chunks.
 
-    Final-merge layer of the documented three-layer access control:
-    Qdrant payload filter, BM25 SQL filter, AND this final query. Pre-fix,
-    this layer skipped the access check, so any future regression in the
-    upstream layers (e.g. an as_payload() refactor that drops project_id,
-    a stale-sensitivity ingestion race, or a Qdrant filter shape change)
-    would silently exfiltrate the parent SourceItem rows. The chunk-level
-    access filter is reused here verbatim so the three layers stay in
-    lock-step.
-
-    Fail-closed on missing filters: ``filters`` MUST contain an
-    ``access_filter`` key. A caller that doesn't thread filters through
-    is treated as a programming error and raises ``ValueError`` —
-    defense-in-depth that's only effective when callers remember to opt
-    in is a hint, not a defense (Parvati flagged in PR #77).
+    The final-merge layer of the three-layer access control (Qdrant payload
+    filter, BM25 SQL filter, this query): it reapplies the chunk-level access
+    filter, so a regression upstream can't expose a source. ``filters`` must
+    carry an ``access_filter`` key, or this raises ``ValueError``: a check
+    callers can forget to opt into is no defense.
     """
     if filters is None or "access_filter" not in filters:
         raise ValueError(
@@ -865,38 +741,26 @@ async def search_sources(
                 for source in sources
             ]
 
-    return await asyncio.to_thread(load)
+    return await run_search_io(load)
 
 
 async def search(
-    data: list[extract.DataChunk],
+    queries: list[str],
     modalities: set[str] | None = None,
     filters: SearchFilters | None = None,
     config: SearchConfig | None = None,
     searcher_id: int | None = None,
 ) -> list[SearchResult]:
-    """
-    Search across knowledge base using text query and optional files.
-
-    Parameters:
-    - query: Optional text search query
-    - modalities: List of modalities to search in (e.g., "text", "photo", "doc")
-    - files: Optional files to include in the search context
-    - limit: Maximum number of results per modality
-
-    Returns:
-    - List of search results sorted by score
-    """
-    if modalities is None:
-        modalities = set()
-    if filters is None:
-        filters = {}
-    if config is None:
-        config = SearchConfig()
+    """The best `config.limit` sources for `queries` (each searched separately), best first, among
+    `modalities` (all when empty) and within `filters`, which must carry the
+    searcher's access filter."""
+    modalities = modalities or set()
+    filters = filters or {}
+    config = config or SearchConfig()
     allowed_modalities = modalities & ALL_COLLECTIONS.keys()
-    keys = await asyncio.to_thread(searcher_keys, searcher_id)
+    keys = await run_search_io(searcher_keys, searcher_id)
     chunks = await search_chunks(
-        data,
+        queries,
         allowed_modalities,
         config.limit,
         filters,
@@ -904,12 +768,8 @@ async def search(
         config,
         keys=keys,
     )
-    if setting(ENABLE_SEARCH_SCORING) and config.useScores and data and data[0].data:
-        query_item = data[0].data[0]
-        if isinstance(query_item, str):
-            chunks = await score_sources(query_item, chunks, keys[CHUNK_SCORE.slug])
-        else:
-            logger.debug(f"Skipping scoring: query is {type(query_item).__name__}, not str")
+    if setting(ENABLE_SEARCH_SCORING) and config.useScores and queries and queries[0]:
+        chunks = await score_sources(queries[0], chunks, keys[CHUNK_SCORE.slug])
 
     sources = await search_sources(chunks, config.previews, filters=filters)
     sources.sort(key=lambda x: x.search_score or 0, reverse=True)

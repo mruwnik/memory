@@ -1,5 +1,6 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest'
 import { renderWithUser, screen, waitFor, within } from '@/test/utils'
+import { MCPError } from '@/hooks/useMCP'
 
 const listWorkspaces = vi.fn()
 const updateWorkspace = vi.fn()
@@ -121,6 +122,13 @@ describe('SlackPanel - load states', () => {
     expect(await screen.findByText('slack down')).toBeInTheDocument()
     await user.click(screen.getByRole('button', { name: 'Retry' }))
     expect(await screen.findByText(/No Slack workspaces connected/)).toBeInTheDocument()
+  })
+
+  it('lists workspaces when the project list is refused', async () => {
+    listWorkspaces.mockResolvedValue([workspace()])
+    listProjects.mockRejectedValue(new MCPError('Access denied', undefined, true))
+    renderWithUser(<SlackPanel />)
+    expect(await screen.findByText('Acme')).toBeInTheDocument()
   })
 
   it('renders a workspace card with domain, counts, and collecting state', async () => {
@@ -295,9 +303,19 @@ describe('SlackPanel - workspace actions', () => {
 
     await user.click(screen.getByRole('button', { name: 'Disconnect' }))
     const dialog = screen.getByRole('dialog')
-    expect(within(dialog).getByText(/Disconnect "Acme"\?/)).toBeInTheDocument()
+    expect(within(dialog).getByText(/Remove your connection to "Acme"\?/)).toBeInTheDocument()
     await user.click(within(dialog).getByRole('button', { name: 'Disconnect' }))
     await waitFor(() => expect(deleteWorkspace).toHaveBeenCalledWith('W1'))
+  })
+
+  it('offers no Sync now or Disconnect on a workspace the viewer is not connected to', async () => {
+    listWorkspaces.mockResolvedValue([workspace({ user_connected: false })])
+    renderWithUser(<SlackPanel />)
+    await screen.findByText('Acme')
+
+    expect(screen.queryByRole('button', { name: 'Sync now' })).not.toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: 'Disconnect' })).not.toBeInTheDocument()
+    expect(screen.getByText(/not connected to this workspace/)).toBeInTheDocument()
   })
 
   it('cancels a disconnect', async () => {
@@ -430,6 +448,12 @@ describe('SlackPanel - event setup', () => {
   })
 })
 
+it('shows a sweep frequency set outside the listed choices', async () => {
+  listWorkspaces.mockResolvedValue([workspace({ event_reconcile_interval_seconds: 7200 })])
+  renderWithUser(<SlackPanel />)
+  expect(await screen.findByLabelText('Background sweep frequency')).toHaveDisplayValue('Every 2 hours')
+})
+
 describe('SlackPanel - channels', () => {
   beforeEach(() => listWorkspaces.mockResolvedValue([workspace()]))
 
@@ -490,7 +514,11 @@ describe('SlackPanel - channels', () => {
 
   it('lets a non-owner switch collection off in their own DM, and nothing more', async () => {
     listWorkspaces.mockResolvedValue([workspace({ can_manage: false })])
-    listChannels.mockResolvedValue([channel({ id: 'D1', name: 'me', channel_type: 'dm', is_private: true })])
+    const dm = channel({ id: 'D1', name: 'me', channel_type: 'dm', is_private: true })
+    listChannels.mockResolvedValue([dm])
+    updateChannel.mockImplementation(async () => {
+      listChannels.mockResolvedValue([{ ...dm, collect_messages: false, effective_collect: false }])
+    })
     const { user } = renderWithUser(<SlackPanel />)
     await screen.findByText('Acme')
 
@@ -498,8 +526,32 @@ describe('SlackPanel - channels', () => {
     await screen.findByText('me')
     expect(screen.queryByRole('combobox', { name: 'Collect messages' })).not.toBeInTheDocument()
     await user.click(screen.getByRole('button', { name: 'Stop collecting' }))
+    expect(screen.getByRole('dialog')).toHaveTextContent('Only the workspace owner can turn it back on.')
+    expect(updateChannel).not.toHaveBeenCalled()
+    await user.click(within(screen.getByRole('dialog')).getByRole('button', { name: 'Stop collecting' }))
 
     await waitFor(() => expect(updateChannel).toHaveBeenCalledWith('D1', { collect_messages: false }))
+    expect(await screen.findByText('Not collected')).toBeInTheDocument()
+  })
+
+  it('names the channel type, and filters channels by name and type', async () => {
+    listChannels.mockResolvedValue([
+      channel(),
+      channel({ id: 'D1', name: 'me', channel_type: 'dm', is_private: true }),
+      channel({ id: 'C2', name: 'random' }),
+    ])
+    const { user } = renderWithUser(<SlackPanel />)
+    await user.click(await screen.findByRole('button', { name: /Channels \(2\)/ }))
+    await screen.findByText('me')
+    expect(screen.getByText('me').closest('li')).toHaveTextContent('Direct message')
+    const names = () => ['general', 'me', 'random'].filter(name => screen.queryByText(name))
+
+    await user.type(screen.getByRole('searchbox', { name: 'Filter channels' }), 'rand')
+    expect(names()).toEqual(['random'])
+
+    await user.clear(screen.getByRole('searchbox', { name: 'Filter channels' }))
+    await user.click(screen.getByRole('button', { name: 'DMs' }))
+    expect(names()).toEqual(['me'])
   })
 
   it('says so when a workspace has no channels', async () => {

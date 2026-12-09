@@ -117,6 +117,7 @@ export function LLMKeyField({ value, onChange, compact = false, disabled = false
     return <>
       {select}
       {stopped && <Badge id={badgeId} tone="warning">No LLM work runs</Badge>}
+      {keysFailed && <Badge tone="warning" title="Couldn't load your keys">Keys unavailable</Badge>}
       {confirm}
     </>
   }

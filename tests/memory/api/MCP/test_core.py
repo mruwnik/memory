@@ -110,16 +110,22 @@ async def test_create_note_rejects_non_markdown_hidden_or_absolute_filenames(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "subject, filename",
-    [("s", "taken.md"), ("s", "sub/../taken.md"), ("taken", None)],
+    "subject, filename, create_only",
+    [
+        ("s", "taken.md", True),
+        ("s", "sub/../taken.md", True),
+        ("taken", None, True),
+        # Without a filename the subject names the note, so a second note on it must not replace the first.
+        ("taken", None, False),
+    ],
 )
 async def test_create_note_create_only_rejects_own_existing_filename(
-    subject, filename, mock_settings, mock_celery, as_user, db_session, regular_user
+    subject, filename, create_only, mock_settings, mock_celery, as_user, db_session, regular_user
 ):
     make_note(db_session, regular_user.id, "notes/taken.md")
 
-    with pytest.raises(ValueError, match="already exists"):
-        await upsert.fn(subject=subject, content="c", filename=filename, create_only=True)
+    with pytest.raises(ValueError, match="already exists.*pass filename='taken.md' to update it"):
+        await upsert.fn(subject=subject, content="c", filename=filename, create_only=create_only)
     mock_celery.send_task.assert_not_called()
 
 
@@ -199,16 +205,35 @@ async def test_create_note_allows_nested_valid_filename(mock_settings, mock_cele
 
 
 @pytest.mark.asyncio
-async def test_create_note_without_filename(mock_settings, mock_celery, as_user):
-    """Allows create_note without filename (filename is optional)."""
+async def test_the_filename_a_new_note_gets_updates_it(mock_settings, mock_celery, as_user):
+    created = await upsert.fn(subject="Test Note", content="Test content")
+    await upsert.fn(subject="Test Note", content="More", filename=created["filename"])
 
-    result = await upsert.fn(
-        subject="Test Note",
-        content="Test content",
-    )
+    sent = [(c.kwargs["kwargs"]["filename"], c.kwargs["kwargs"]["create_only"]) for c in mock_celery.send_task.call_args_list]
+    assert (created["filename"], sent) == ("Test_Note.md", [("notes/Test_Note.md", True), ("notes/Test_Note.md", False)])
 
-    assert result["status"] == "queued"
-    mock_celery.send_task.assert_called_once()
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "filename, subject",
+    [("meetings/alice.md", "Meeting with Alice about the Q3 budget"), ("meetings/new-one.md", "new-one")],
+)
+async def test_an_omitted_subject_keeps_the_stored_one(
+    mock_settings, mock_celery, db_session, regular_user, as_user, filename, subject
+):
+    note = make_note(db_session, regular_user.id, "notes/meetings/alice.md")
+    note.subject = "Meeting with Alice about the Q3 budget"
+    db_session.commit()
+
+    await upsert.fn(content="fixed a typo", filename=filename)
+
+    assert mock_celery.send_task.call_args.kwargs["kwargs"]["subject"] == subject
+
+
+@pytest.mark.asyncio
+async def test_a_note_without_filename_needs_a_subject(mock_settings, mock_celery, as_user):
+    with pytest.raises(ValueError, match="subject"):
+        await upsert.fn(content="body")
 
 
 @pytest.mark.asyncio

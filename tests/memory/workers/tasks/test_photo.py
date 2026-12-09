@@ -3,13 +3,14 @@ Tests for photo processing tasks.
 """
 
 import hashlib
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 import pytest
 
 from PIL import Image
+from PIL.ExifTags import IFD
 
 from memory.common import settings
 from memory.common.db.models import PendingJob, Photo
@@ -76,9 +77,29 @@ def test_extract_exif_handles_extraction_error(mock_open):
 )
 def test_parse_exif_datetime_from_field(field_name):
     exif_data = {field_name: "2023:01:15 14:30:45"}
-    result = photo.parse_exif_datetime(exif_data)
+    result = photo.parse_exif_datetime(exif_data, "UTC")
 
-    assert result == datetime(2023, 1, 15, 14, 30, 45)
+    assert result == datetime(2023, 1, 15, 14, 30, 45, tzinfo=timezone.utc)
+
+
+@pytest.mark.parametrize(
+    "exif_data, zone, taken_at_utc",
+    [
+        # The camera's own offset wins over the owner's zone.
+        ({"DateTimeOriginal": "2026:01:01 23:30:00", "OffsetTimeOriginal": "+10:00"}, "America/New_York", (1, 13, 30)),
+        # No offset: the wall clock is the owner's (Sydney is +11:00 in January).
+        ({"DateTimeOriginal": "2026:01:01 23:30:00"}, "Australia/Sydney", (1, 12, 30)),
+        ({"DateTimeOriginal": "2026:01:01 23:30:00", "OffsetTimeOriginal": "   :  "}, "Australia/Sydney", (1, 12, 30)),
+        ({"DateTimeOriginal": "2026:01:01 23:30:00", "OffsetTimeOriginal": b"+10:00"}, "Australia/Sydney", (1, 12, 30)),
+        # Each time has its own offset field.
+        ({"DateTime": "2026:01:01 23:30:00", "OffsetTimeOriginal": "+10:00"}, "UTC", (1, 23, 30)),
+        ({"DateTime": "2026:01:01 23:30:00", "OffsetTime": "-05:00"}, "UTC", (2, 4, 30)),
+    ],
+)
+def test_parse_exif_datetime_reads_the_wall_clock_in_its_zone(exif_data, zone, taken_at_utc):
+    day, hour, minute = taken_at_utc
+
+    assert photo.parse_exif_datetime(exif_data, zone) == datetime(2026, 1, day, hour, minute, tzinfo=timezone.utc)
 
 
 def test_parse_exif_datetime_prioritizes_original():
@@ -87,10 +108,10 @@ def test_parse_exif_datetime_prioritizes_original():
         "DateTime": "2023:01:16 10:00:00",
         "DateTimeDigitized": "2023:01:17 12:00:00",
     }
-    result = photo.parse_exif_datetime(exif_data)
+    result = photo.parse_exif_datetime(exif_data, "UTC")
 
     # Should use DateTimeOriginal
-    assert result == datetime(2023, 1, 15, 14, 30, 45)
+    assert result == datetime(2023, 1, 15, 14, 30, 45, tzinfo=timezone.utc)
 
 
 def test_parse_exif_datetime_falls_back_to_datetime():
@@ -98,15 +119,15 @@ def test_parse_exif_datetime_falls_back_to_datetime():
         "DateTime": "2023:01:16 10:00:00",
         "DateTimeDigitized": "2023:01:17 12:00:00",
     }
-    result = photo.parse_exif_datetime(exif_data)
+    result = photo.parse_exif_datetime(exif_data, "UTC")
 
     # Should use DateTime when DateTimeOriginal is missing
-    assert result == datetime(2023, 1, 16, 10, 0, 0)
+    assert result == datetime(2023, 1, 16, 10, 0, 0, tzinfo=timezone.utc)
 
 
 def test_parse_exif_datetime_returns_none_when_no_datetime():
     exif_data = {"Make": "Canon", "Model": "EOS 5D"}
-    result = photo.parse_exif_datetime(exif_data)
+    result = photo.parse_exif_datetime(exif_data, "UTC")
 
     assert result is None
 
@@ -117,7 +138,7 @@ def test_parse_exif_datetime_returns_none_when_no_datetime():
 )
 def test_parse_exif_datetime_handles_invalid_values(invalid_value):
     exif_data = {"DateTimeOriginal": invalid_value}
-    result = photo.parse_exif_datetime(exif_data)
+    result = photo.parse_exif_datetime(exif_data, "UTC")
 
     assert result is None
 
@@ -424,8 +445,6 @@ def test_create_photo_from_file_with_all_exif(
         (".png", "image/png"),
         (".gif", "image/gif"),
         (".webp", "image/webp"),
-        (".heic", "image/heic"),
-        (".heif", "image/heif"),
         (".unknown", "image/jpeg"),  # Default
     ],
 )
@@ -491,20 +510,22 @@ def test_execute_photo_processing_success(mock_process, mock_job_utils):
     mock_session.commit.assert_called_once()
 
 
+@pytest.mark.parametrize("status, completed, failed", [("created", 1, 0), ("failed", 0, 1)])
 @patch("memory.workers.tasks.photo.job_utils")
 @patch("memory.workers.tasks.photo.process_content_item")
-def test_execute_photo_processing_completes_job(mock_process, mock_job_utils):
+def test_execute_photo_processing_settles_the_job_by_outcome(
+    mock_process, mock_job_utils, status, completed, failed
+):
     mock_session = MagicMock()
     mock_photo = MagicMock()
     mock_photo.id = 123
 
-    mock_process.return_value = {"status": "created"}
+    mock_process.return_value = {"status": status}
 
-    photo.execute_photo_processing(mock_session, mock_photo, job_id=456)
+    result = photo.execute_photo_processing(mock_session, mock_photo, job_id=456)
 
-    mock_job_utils.complete_job.assert_called_once_with(
-        mock_session, 456, result_id=123, result_type="Photo"
-    )
+    assert result.get("status") == status
+    assert (mock_job_utils.complete_job.call_count, mock_job_utils.fail_job.call_count) == (completed, failed)
 
 
 @patch("memory.workers.tasks.photo.job_utils")
@@ -572,6 +593,30 @@ def test_sync_photo_dedups_only_onto_a_photo_the_uploader_can_read(
     assert db_session.query(Photo).count() == (1 if deduped else 2)
 
 
+DATETIME_ORIGINAL, OFFSET_TIME_ORIGINAL = 0x9003, 0x9011
+
+
+@pytest.mark.parametrize(
+    "offset_tags, taken_at",
+    [
+        ({OFFSET_TIME_ORIGINAL: "+10:00"}, datetime(2026, 1, 1, 13, 30, tzinfo=timezone.utc)),
+        ({}, datetime(2026, 1, 1, 12, 30, tzinfo=timezone.utc)),
+    ],
+)
+@pytest.mark.stores_items("photo")
+def test_sync_photo_stores_the_camera_time_in_its_zone(db_session, regular_user, offset_tags, taken_at):
+    regular_user.timezone = "Australia/Sydney"
+    db_session.commit()
+    path = settings.PHOTO_STORAGE_DIR / "sydney.jpg"
+    exif = Image.Exif()
+    exif.get_ifd(IFD.Exif).update({DATETIME_ORIGINAL: "2026:01:01 23:30:00", **offset_tags})
+    Image.new("RGB", (8, 8), "red").save(path, exif=exif)
+
+    result = photo.sync_photo(str(path), creator_id=regular_user.id)
+
+    assert db_session.get(Photo, result.get("photo_id")).exif_taken_at == taken_at
+
+
 def test_sync_photo_links_the_job_to_the_uploaders_own_photo(
     db_session, admin_user, regular_user
 ):
@@ -587,6 +632,19 @@ def test_sync_photo_links_the_job_to_the_uploaders_own_photo(
     assert job.status == "complete"
     assert job.result_id == own.get("photo_id") != others.get("photo_id")
     assert again == {"status": "already_exists", "photo_id": own.get("photo_id")}
+
+
+def test_a_photo_that_fails_before_processing_fails_its_job(db_session, regular_user):
+    job = PendingJob(job_type="content_ingest")
+    db_session.add(job)
+    db_session.commit()
+
+    with patch.object(photo, "create_photo_from_file", side_effect=RuntimeError("boom")):
+        with pytest.raises(RuntimeError):
+            upload_photo(regular_user, job_id=job.id)
+
+    db_session.refresh(job)
+    assert (job.status, job.error_message) == ("failed", "boom")
 
 
 # Test reprocess_photo

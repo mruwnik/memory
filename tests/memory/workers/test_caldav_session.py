@@ -1,6 +1,7 @@
 import ipaddress
 import socket
 import threading
+import time
 from collections.abc import Callable, Iterator
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -9,10 +10,11 @@ import pytest
 from caldav.davclient import DAVClient
 
 from memory.common.safe_http import BlockedDestination, NetworkPolicy
-from memory.workers.caldav_session import pin_session
+from memory.workers.caldav_session import CalDAVDeadlineExceeded, pin_session
 from memory.workers.tasks.calendar import CalDAVSyncError, fetch_caldav_events
 
-Answer = tuple[int, dict[str, str], bytes]
+# A body given as an iterator is sent part by part as it yields them
+Answer = tuple[int, dict[str, str], bytes | Iterator[bytes]]
 Handler = Callable[[BaseHTTPRequestHandler], Answer]
 ALLOWED = ipaddress.ip_address("127.0.0.1")
 # Loopback, but not ALLOWED. 127.0.0.2 would do on Linux, but macOS only
@@ -53,9 +55,13 @@ class Server:
                     **headers,
                 }.items():
                     self.send_header(name, value)
-                self.send_header("Content-Length", str(len(body)))
+                # An iterator body has no length: it ends when the connection closes
+                if isinstance(body, bytes):
+                    self.send_header("Content-Length", str(len(body)))
                 self.end_headers()
-                self.wfile.write(body)
+                for part in [body] if isinstance(body, bytes) else body:
+                    self.wfile.write(part)
+                    self.wfile.flush()
 
             do_GET = do_PROPFIND = do_REPORT = do_OPTIONS = handle_any
 
@@ -190,3 +196,36 @@ def test_server_auth_challenges_are_answered(servers, challenge, scheme):
     client.principal()
 
     assert (dav.hits[-1][2] or "").startswith(scheme)
+
+
+def trickle(body: bytes, pause: float) -> Iterator[bytes]:
+    for i in range(len(body)):
+        time.sleep(pause)
+        yield body[i : i + 1]
+
+
+def test_a_trickling_server_is_cut_off_at_the_deadline(servers):
+    # Each byte arrives well inside the per-read timeout; only a deadline on
+    # the whole exchange stops it.
+    dav = servers("127.0.0.1", lambda h: (200, {}, trickle(b"BEGIN:VCALENDAR" * 4, 0.1)))
+    client = pin_session(
+        DAVClient(url=dav.url + "/"), OnlyFirstLoopback(), deadline=time.monotonic() + 0.5
+    )
+    started = time.monotonic()
+
+    with pytest.raises(CalDAVDeadlineExceeded):
+        client.request(dav.url + "/event.ics", "GET")
+
+    assert time.monotonic() - started < 2
+
+
+def test_no_request_starts_after_the_deadline(servers):
+    dav = servers("127.0.0.1", principal_answer)
+    client = pin_session(
+        DAVClient(url=dav.url + "/"), OnlyFirstLoopback(), deadline=time.monotonic() - 1
+    )
+
+    with pytest.raises(CalDAVDeadlineExceeded):
+        client.request(dav.url + "/", "GET")
+
+    assert dav.hits == []

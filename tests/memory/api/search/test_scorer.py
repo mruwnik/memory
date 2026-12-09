@@ -92,13 +92,16 @@ async def malformed():
 
 @pytest.mark.parametrize("answer", [slow, rate_limited, model_refused, malformed])
 @pytest.mark.asyncio
-async def test_a_failed_score_keeps_the_rerankers_score(db_session, llm_key, scripted_llm, answer):
+async def test_a_failed_score_keeps_the_chunk_and_its_score(db_session, llm_key, scripted_llm, answer):
     scripted_llm.script = [answer]
-    chunk = chunk_with_text("text", score=0.6)
+    # An RRF score, as without reranking: far under min_score, which is on the LLM's scale.
+    chunk = chunk_with_text("text", score=0.03)
 
-    ranked = await scorer.rank_chunks("query", [chunk], credential(llm_key, None), timeout=0.05)
+    ranked = await scorer.rank_chunks(
+        "query", [chunk], credential(llm_key, None), min_score=0.3, timeout=0.05
+    )
 
-    assert [(c, c.relevance_score) for c in ranked] == [(chunk, 0.6)]
+    assert [(c, c.relevance_score) for c in ranked] == [(chunk, 0.03)]
 
 
 @pytest.mark.asyncio
@@ -172,7 +175,7 @@ async def test_a_slow_provider_bounds_both_the_wait_and_the_calls_in_flight(
 async def test_image_only_chunks_keep_their_score_unscored(db_session, llm_key, scripted_llm):
     chunk = MagicMock(data=[Image.new("RGB", (1, 1))], relevance_score=0.4, boost=0.0)
 
-    ranked = await scorer.rank_chunks("query", [chunk], credential(llm_key, None))
+    ranked = await scorer.rank_chunks("query", [chunk], credential(llm_key, None), min_score=0.5)
 
     assert ([c.relevance_score for c in ranked], scripted_llm.requests) == ([0.4], [])
 

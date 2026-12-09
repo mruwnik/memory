@@ -2,7 +2,7 @@ import React, { useState, useEffect, useCallback } from 'react'
 import { Link, useParams, useSearchParams } from 'react-router-dom'
 import { getPollBySlug, submitPollResponse, getPollResults, getResponseByToken, updatePollResponse } from '../../hooks/usePolls'
 import type { Poll, AvailabilitySlot, SlotAggregation, AvailabilityLevel } from '../../hooks/usePolls'
-import PollGrid from './PollGrid'
+import PollGrid, { offersSlot, pollDailyWindow } from './PollGrid'
 import { getUserTimezone, COMMON_TIMEZONES, formatTimezone } from '../../utils/timezones'
 import { Button, ButtonLink, Card, Field, FieldRow, Input, Notice, Page, Select, ToggleGroup, useActionNotice, requiredLabel, copyText } from '@/components/shared/ui'
 
@@ -25,6 +25,7 @@ export const PollRespond: React.FC = () => {
   const [responseEditToken, setResponseEditToken] = useState<string | null>(null)
   const [existingResponseId, setExistingResponseId] = useState<number | null>(null)
   const [isEditMode, setIsEditMode] = useState(false)
+  const [droppedSlots, setDroppedSlots] = useState(0)
   const { run, notice } = useActionNotice()
 
   // Helper to get/set edit token from localStorage
@@ -67,7 +68,10 @@ export const PollRespond: React.FC = () => {
             const existingResponse = await getResponseByToken(slug, tokenToUse)
             setExistingResponseId(existingResponse.response_id)
             setRespondentName(existingResponse.respondent_name || '')
-            setSelectedSlots(existingResponse.availabilities)
+            // Slots the owner has since removed can't be unticked in the grid and would fail the whole update.
+            const offered = existingResponse.availabilities.filter(offersSlot(pollData))
+            setSelectedSlots(offered)
+            setDroppedSlots(existingResponse.availabilities.length - offered.length)
             setResponseEditToken(tokenToUse)
             setIsEditMode(true)
             // Ensure token is stored (in case it came from URL)
@@ -221,10 +225,6 @@ export const PollRespond: React.FC = () => {
 
   return (
     <Page title={poll.title} description={poll.description} width="narrow">
-        {error && (
-          <Notice tone="error">{error}</Notice>
-        )}
-
         <form onSubmit={handleSubmit} className="space-y-6">
           {/* Name and Timezone */}
           <Card>
@@ -263,12 +263,21 @@ export const PollRespond: React.FC = () => {
               options={[{ value: '1', label: 'Available' }, { value: '2', label: 'If needed' }]} />
           </Card>
 
+          {droppedSlots > 0 && (
+            <Notice tone="warning">
+              {droppedSlots === 1
+                ? '1 of your earlier answers is for a time this poll no longer offers. It will be removed when you save.'
+                : `${droppedSlots} of your earlier answers are for times this poll no longer offers. They will be removed when you save.`}
+            </Notice>
+          )}
+
           {/* Grid */}
           <Card className="overflow-x-auto">
             <PollGrid
               datetimeStart={new Date(poll.datetime_start)}
               datetimeEnd={new Date(poll.datetime_end)}
               slotDurationMinutes={poll.slot_duration_minutes}
+              dailyWindow={pollDailyWindow(poll)}
               displayTimezone={displayTimezone}
               selectedSlots={selectedSlots}
               onSlotsChange={handleSlotsChange}
@@ -276,20 +285,9 @@ export const PollRespond: React.FC = () => {
             />
           </Card>
 
-          {/* Legend */}
-          <div className="flex justify-center gap-6 text-sm">
-            <div className="flex items-center gap-2">
-              <span className="w-4 h-4 rounded bg-green-500" />
-              <span className="text-slate-600">Available</span>
-            </div>
-            <div className="flex items-center gap-2">
-              <span className="w-4 h-4 rounded bg-yellow-400" />
-              <span className="text-slate-600">If needed</span>
-            </div>
-          </div>
-
           {/* Submit */}
-          <div className="flex justify-center">
+          <div className="flex flex-col items-center gap-3">
+            {error && <Notice tone="error">{error}</Notice>}
             <Button variant="primary"
               type="submit"
               disabled={isSubmitting || !respondentName.trim()}

@@ -6,11 +6,12 @@ from datetime import datetime
 from typing import cast
 from unittest.mock import MagicMock, patch
 
+import httpx
 import pytest
 from bs4 import BeautifulSoup, Tag
 from PIL import Image as PILImage
 
-from memory.common import settings
+from memory.common import downloads, settings
 from memory.parsers.html import (
     BaseHTMLParser,
     convert_to_markdown,
@@ -21,10 +22,12 @@ from memory.parsers.html import (
     extract_metadata,
     extract_title,
     extract_url,
+    fetch_html,
     get_base_url,
     is_bloomberg,
     is_substack,
     is_wordpress,
+    make_soup,
     parse_date,
     process_image,
     process_images,
@@ -61,6 +64,22 @@ def test_get_base_url(url, expected):
 )
 def test_to_absolute_url(url, base_url, expected):
     assert to_absolute_url(url, base_url) == expected
+
+
+@pytest.mark.parametrize(
+    "html, expected",
+    [
+        ("<p>one</p><p>two</p>", "<p>one</p><p>two</p>"),
+        # The cut lands on a tag boundary, never inside a tag.
+        ("<p>one</p><p>two</p><p>three</p>", "<p>one</p><p>two</p>"),
+        # Scripts and styles are dropped before the cap is applied.
+        ("<script>" + "x" * 100 + "</script><p>one</p>", " <p>one</p>"),
+        ("<style>" + "x" * 100 + "</style><p>one</p>", " <p>one</p>"),
+    ],
+)
+def test_make_soup_caps_parsed_html(html, expected, monkeypatch):
+    monkeypatch.setattr(settings, "MAX_HTML_PARSE_CHARS", 25)
+    assert str(make_soup(html)) == expected
 
 
 def test_remove_unwanted_elements():
@@ -412,67 +431,38 @@ def test_is_safe_url_rejects_ssrf_targets(url):
     assert is_safe_url(url) is False
 
 
-def make_fetch_response(status_code=200, body=b"<rss/>"):
-    """Build a minimal ``safe_get`` response double for fetch_html tests."""
-    response = MagicMock()
-    response.status_code = status_code
-    response.headers = {}
-    response.iter_content.return_value = [body] if body else []
-    return response
+def serve_fetch(monkeypatch, response: httpx.Response) -> list[httpx.Request]:
+    sent: list[httpx.Request] = []
 
+    def handler(request: httpx.Request) -> httpx.Response:
+        sent.append(request)
+        return response
 
-@patch("memory.parsers.html.is_safe_url", return_value=True)
-@patch("memory.parsers.html.safe_get")
-def test_fetch_html_sends_if_modified_since(mock_safe_get, mock_is_safe):
-    """A ``modified`` datetime is sent as an RFC 7231 If-Modified-Since header."""
-    from memory.parsers.html import fetch_html
-
-    mock_safe_get.return_value = make_fetch_response(body=b"<rss>body</rss>")
-
-    result = fetch_html(
-        "https://example.com/feed.xml", modified=datetime(2023, 1, 2, 3, 4, 5)
+    monkeypatch.setattr("memory.parsers.html.is_safe_url", lambda url: True)
+    monkeypatch.setattr(
+        downloads, "public_sync_http_client", lambda **kwargs: httpx.Client(transport=httpx.MockTransport(handler))
     )
-
-    assert result == "<rss>body</rss>"
-    headers = mock_safe_get.call_args.kwargs["headers"]
-    assert headers["If-Modified-Since"] == "Mon, 02 Jan 2023 03:04:05 GMT"
+    return sent
 
 
-@patch("memory.parsers.html.is_safe_url", return_value=True)
-@patch("memory.parsers.html.safe_get")
-def test_fetch_html_no_if_modified_since_without_modified(mock_safe_get, mock_is_safe):
-    """Without ``modified`` no conditional header is sent."""
-    from memory.parsers.html import fetch_html
+@pytest.mark.parametrize(
+    "modified, expected",
+    [(datetime(2023, 1, 2, 3, 4, 5), "Mon, 02 Jan 2023 03:04:05 GMT"), (None, None)],
+)
+def test_fetch_html_sends_if_modified_since_only_when_given(monkeypatch, modified, expected):
+    sent = serve_fetch(monkeypatch, httpx.Response(200, content=b"<rss>body</rss>"))
 
-    mock_safe_get.return_value = make_fetch_response()
-
-    fetch_html("https://example.com/feed.xml")
-
-    assert "If-Modified-Since" not in mock_safe_get.call_args.kwargs["headers"]
+    assert fetch_html("https://example.com/feed.xml", modified=modified) == "<rss>body</rss>"
+    assert sent[0].headers.get("If-Modified-Since") == expected
 
 
 @pytest.mark.parametrize("as_bytes, expected", [(False, ""), (True, b"")])
-@patch("memory.parsers.html.is_safe_url", return_value=True)
-@patch("memory.parsers.html.safe_get")
-def test_fetch_html_304_short_circuits(
-    mock_safe_get, mock_is_safe, as_bytes, expected
-):
-    """A 304 returns empty content without touching the (empty) body."""
-    from memory.parsers.html import fetch_html
+def test_fetch_html_304_short_circuits(monkeypatch, as_bytes, expected):
+    serve_fetch(monkeypatch, httpx.Response(304))
 
-    response = make_fetch_response(status_code=304, body=b"")
-    mock_safe_get.return_value = response
-
-    result = fetch_html(
-        "https://example.com/feed.xml",
-        as_bytes=as_bytes,
-        modified=datetime(2023, 1, 1),
-    )
+    result = fetch_html("https://example.com/feed.xml", as_bytes=as_bytes, modified=datetime(2023, 1, 1))
 
     assert result == expected
-    response.raise_for_status.assert_not_called()
-    response.iter_content.assert_not_called()
-    response.close.assert_called_once()
 
 
 @patch("memory.parsers.html.is_safe_url", return_value=True)
@@ -544,7 +534,7 @@ def test_process_images_basic(mock_process_image):
         """,
         "html.parser",
     )
-    assert updated_content.prettify() == expected.prettify()  # type: ignore
+    assert updated_content.prettify() == expected.prettify()  # pyright: ignore[reportOptionalMemberAccess]
     assert images == {
         "images/image1.jpg": mock_images[0],
         "images/image2.jpg": mock_images[1],
@@ -584,7 +574,7 @@ def test_process_images_with_failures(mock_process_image):
     expected = BeautifulSoup(
         html.replace("good.jpg", "images/good.jpg"), "html.parser"
     ).prettify()
-    assert updated_content.prettify() == expected  # type: ignore
+    assert updated_content.prettify() == expected  # pyright: ignore[reportOptionalMemberAccess]
     assert images == {"images/good.jpg": mock_good_image}
 
 
@@ -792,106 +782,110 @@ def test_is_bloomberg(html, expected):
     assert is_bloomberg(soup) == expected
 
 
-class TestBaseHTMLParser:
-    def test_init_with_base_url(self):
-        parser = BaseHTMLParser("https://example.com/path")
-        assert parser.base_url == "https://example.com/path"
-        assert "example.com" in str(parser.image_dir)
+def test_init_with_base_url():
+    parser = BaseHTMLParser("https://example.com/path")
+    assert parser.base_url == "https://example.com/path"
+    assert "example.com" in str(parser.image_dir)
 
-    def test_init_without_base_url(self):
-        parser = BaseHTMLParser()
-        assert parser.base_url is None
 
-    def test_parse_basic_article(self):
-        html = """
-        <html>
-            <head>
-                <title>Test Article</title>
-                <meta name="author" content="Jane Doe">
-            </head>
-            <body>
-                <article>
-                    <h1>Article Title</h1>
-                    <div class="author">By John Smith</div>
-                    <time datetime="2023-01-15">January 15, 2023</time>
-                    <div class="content">
-                        <p>This is the main content of the article.</p>
-                        <p>It has multiple paragraphs.</p>
-                    </div>
-                </article>
-            </body>
-        </html>
-        """
+def test_init_without_base_url():
+    parser = BaseHTMLParser()
+    assert parser.base_url is None
 
-        parser = BaseHTMLParser("https://example.com")
-        article = parser.parse(html, "https://example.com/article")
 
-        assert article.title == "Article Title"
-        assert article.author == "John Smith"  # Should prefer content over meta
-        assert article.published_date == datetime(2023, 1, 15)
-        assert article.url == "https://example.com/article"
-        assert "This is the main content" in article.content
-        assert article.metadata["author"] == "Jane Doe"
+def test_parse_basic_article():
+    html = """
+    <html>
+        <head>
+            <title>Test Article</title>
+            <meta name="author" content="Jane Doe">
+        </head>
+        <body>
+            <article>
+                <h1>Article Title</h1>
+                <div class="author">By John Smith</div>
+                <time datetime="2023-01-15">January 15, 2023</time>
+                <div class="content">
+                    <p>This is the main content of the article.</p>
+                    <p>It has multiple paragraphs.</p>
+                </div>
+            </article>
+        </body>
+    </html>
+    """
 
-    def test_parse_with_custom_selectors(self):
-        class CustomParser(BaseHTMLParser):
-            title_selector = ".custom-title"
-            author_selector = ".custom-author"
-            content_selector = ".custom-content"
+    parser = BaseHTMLParser("https://example.com")
+    article = parser.parse(html, "https://example.com/article")
 
-        html = """
-        <div class="custom-title">Custom Title</div>
-        <div class="custom-author">Custom Author</div>
-        <div class="custom-content">
-            <p>Custom content here.</p>
+    assert article.title == "Article Title"
+    assert article.author == "John Smith"  # Should prefer content over meta
+    assert article.published_date == datetime(2023, 1, 15)
+    assert article.url == "https://example.com/article"
+    assert "This is the main content" in article.content
+    assert article.metadata["author"] == "Jane Doe"
+
+
+def test_parse_with_custom_selectors():
+    class CustomParser(BaseHTMLParser):
+        title_selector = ".custom-title"
+        author_selector = ".custom-author"
+        content_selector = ".custom-content"
+
+    html = """
+    <div class="custom-title">Custom Title</div>
+    <div class="custom-author">Custom Author</div>
+    <div class="custom-content">
+        <p>Custom content here.</p>
+    </div>
+    """
+
+    parser = CustomParser("https://example.com")
+    article = parser.parse(html, "https://example.com/page")
+
+    assert article.title == "Custom Title"
+    assert article.author == "Custom Author"
+    assert "Custom content here" in article.content
+
+
+def test_parse_with_fixed_author():
+    class FixedAuthorParser(BaseHTMLParser):
+        author = "Fixed Author"
+
+    html = """
+    <h1>Title</h1>
+    <div class="author">HTML Author</div>
+    <div class="content">Content</div>
+    """
+
+    parser = FixedAuthorParser("https://example.com")
+    article = parser.parse(html, "https://example.com/page")
+
+    assert article.author == "Fixed Author"
+
+
+@patch("memory.parsers.html.process_images")
+def test_parse_with_images(mock_process_images):
+    # Mock the image processing to return test data
+    mock_image = MagicMock(spec=PILImage.Image)
+    mock_process_images.return_value = (MagicMock(), {"test_image.jpg": mock_image})
+
+    html = """
+    <article>
+        <h1>Article with Images</h1>
+        <div class="content">
+            <p>Content with image:</p>
+            <img src="test.jpg" alt="Test image">
         </div>
-        """
+    </article>
+    """
 
-        parser = CustomParser("https://example.com")
-        article = parser.parse(html, "https://example.com/page")
+    parser = BaseHTMLParser("https://example.com")
+    article = parser.parse(html, "https://example.com/article")
 
-        assert article.title == "Custom Title"
-        assert article.author == "Custom Author"
-        assert "Custom content here" in article.content
-
-    def test_parse_with_fixed_author(self):
-        class FixedAuthorParser(BaseHTMLParser):
-            author = "Fixed Author"
-
-        html = """
-        <h1>Title</h1>
-        <div class="author">HTML Author</div>
-        <div class="content">Content</div>
-        """
-
-        parser = FixedAuthorParser("https://example.com")
-        article = parser.parse(html, "https://example.com/page")
-
-        assert article.author == "Fixed Author"
-
-    @patch("memory.parsers.html.process_images")
-    def test_parse_with_images(self, mock_process_images):
-        # Mock the image processing to return test data
-        mock_image = MagicMock(spec=PILImage.Image)
-        mock_process_images.return_value = (MagicMock(), {"test_image.jpg": mock_image})
-
-        html = """
-        <article>
-            <h1>Article with Images</h1>
-            <div class="content">
-                <p>Content with image:</p>
-                <img src="test.jpg" alt="Test image">
-            </div>
-        </article>
-        """
-
-        parser = BaseHTMLParser("https://example.com")
-        article = parser.parse(html, "https://example.com/article")
-
-        assert len(article.images) == 1
-        assert "test_image.jpg" in article.images
-        assert article.images["test_image.jpg"] == mock_image
-        mock_process_images.assert_called_once()
+    assert len(article.images) == 1
+    assert "test_image.jpg" in article.images
+    assert article.images["test_image.jpg"] == mock_image
+    mock_process_images.assert_called_once()
 
 
 def stored_image(name: str, size: int) -> MagicMock:
@@ -899,6 +893,25 @@ def stored_image(name: str, size: int) -> MagicMock:
     image.filename = str(settings.WEBPAGE_STORAGE_DIR / name)
     pathlib.Path(image.filename).write_bytes(b"x" * size)
     return image
+
+
+@patch("memory.parsers.html.process_image")
+def test_process_images_share_one_time_budget_per_page(mock_process_image):
+    # A page of trickling images would otherwise hold the worker for each image's own cap.
+    clock = [0.0]
+
+    def slow_image(url, image_dir, max_seconds):
+        clock[0] += 40
+        return None
+
+    mock_process_image.side_effect = slow_image
+    html = "<div>" + "".join(f'<img src="i{n}.jpg">' for n in range(5)) + "</div>"
+    content = cast(Tag, BeautifulSoup(html, "html.parser").find("div"))
+
+    with patch("memory.parsers.html.time.monotonic", side_effect=lambda: clock[0]):
+        process_images(content, "https://example.com", settings.WEBPAGE_STORAGE_DIR)
+
+    assert [c.kwargs["max_seconds"] for c in mock_process_image.call_args_list] == [60, 20]
 
 
 @pytest.mark.parametrize(

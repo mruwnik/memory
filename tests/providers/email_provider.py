@@ -22,6 +22,8 @@ class MockEmailProvider:
         unselectable: set[str] | None = None,
         unfetchable: set[int] | None = None,
         select_code: str | None = None,
+        uidvalidity: dict[str, int] | None = None,
+        uid_after_literal: bool = False,
     ):
         """
         Initialize with a dictionary of emails organized by folder.
@@ -29,12 +31,20 @@ class MockEmailProvider:
         Args:
             emails_by_folder: A dictionary mapping folder names to lists of email dictionaries.
                 Each email dict should have: 'uid', 'flags', 'date', 'from', 'to', 'subject',
-                'message_id', 'body', and optionally 'attachments'.
+                'message_id', 'body', and optionally 'attachments', or 'raw': the
+                message's exact bytes.
             folder_flags: Extra LIST attributes per folder, e.g. ``{"Bin": "\\Trash"}``.
             unselectable: Folders whose SELECT the server answers NO.
             unfetchable: UIDs whose FETCH the server answers NO.
             select_code: Response code of that NO (e.g. "NONEXISTENT"), if any.
+            uidvalidity: UIDVALIDITY per folder that SELECT reports (default 1).
+            uid_after_literal: FETCH responses put ``UID n`` after the header
+                literal, as some servers do, rather than before it.
         """
+        self.uid_after_literal = uid_after_literal
+        self.uidvalidity = uidvalidity or {}
+        # Message-ID header SEARCH commands sent
+        self.header_searches = 0
         self.unselectable = unselectable or set()
         self.unfetchable = unfetchable or set()
         self.select_code = select_code
@@ -47,13 +57,15 @@ class MockEmailProvider:
             "Archive": [],
         }
         self.current_folder = None
+        # CappedResponses drops untagged responses before each command it sends
+        self.untagged_uidvalidity: int | None = None
         self.is_connected = False
         # UIDs whose body a FETCH returned, in order
         self.fetched_bodies: List[int] = []
 
     def _generate_email_string(self, email_data: dict[str, Any]) -> str:
         """Generate a raw email string from the provided email data."""
-        msg = email.message.EmailMessage()  # type: ignore
+        msg = email.message.EmailMessage()  # pyright: ignore[reportAttributeAccessIssue]
         msg["From"] = email_data.get("from", "sender@example.com")
         msg["To"] = email_data.get("to", "recipient@example.com")
         msg["Subject"] = email_data.get("subject", "Test Subject")
@@ -106,6 +118,7 @@ class MockEmailProvider:
         Returns:
             IMAP-style response with message count
         """
+        self.untagged_uidvalidity = None
         wire = folder.decode() if isinstance(folder, bytes) else folder
         # imaplib sends str arguments ASCII-encoded, unquoted
         wire.encode("ascii")
@@ -118,11 +131,20 @@ class MockEmailProvider:
             code = f"[{self.select_code}] " if self.select_code else ""
             return ("NO", [f"{code}Mailbox unavailable".encode()])
         self.current_folder = folder_name
+        self.untagged_uidvalidity = self.uidvalidity.get(folder_name, 1)
         message_count = len(self.emails_by_folder.get(folder_name, []))
         return ("OK", [str(message_count).encode()])
 
+    def response(self, code: str):
+        """Like ``CappedResponses.response``: the untagged data for ``code`` that
+        the latest command received, so UIDVALIDITY only right after a SELECT."""
+        if code == "UIDVALIDITY" and self.untagged_uidvalidity is not None:
+            return (code, [str(self.untagged_uidvalidity).encode()])
+        return (code, [None])
+
     def list(self, directory: str = "", pattern: str = "*") -> tuple[str, list[bytes]]:
         """List available folders."""
+        self.untagged_uidvalidity = None
         folders = []
         for folder in self.emails_by_folder.keys():
             flags = " ".join(["\\HasNoChildren", self.folder_flags.get(folder, "")]).strip()
@@ -148,15 +170,15 @@ class MockEmailProvider:
         the real UID. This mirrors real IMAP, where the two are distinct and the
         UID must be read from the ``UID`` data item, not the leading token.
         """
-        email_string = self._generate_email_string(email_data)
+        raw = email_data.get("raw") or self._generate_email_string(email_data).encode()
         uid = email_data["uid"]
         flags = email_data.get("flags", "\\Seen")
         date = email_data.get("date_internal", "01-Jan-2023 00:00:00 +0000")
         header = (
             f'{seqno} (UID {uid} FLAGS ({flags}) INTERNALDATE "{date}" RFC822 '
-            f"{{{len(email_string)}}}"
+            f"{{{len(raw)}}}"
         ).encode()
-        return ("OK", [(header, email_string.encode())])
+        return ("OK", [(header, raw)])
 
     def _size_response(self, emails: List[dict[str, Any]], uid_set: str):
         """``UID FETCH <uid,uid,...> (UID RFC822.SIZE)``: one line per existing message."""
@@ -167,12 +189,33 @@ class MockEmailProvider:
             if e["uid"] in wanted
         ])
 
+    def message_id(self, email_data: dict[str, Any]) -> str:
+        return email_data.get("message_id", f"<test-{email_data['uid']}@example.com>")
+
+    def _message_id_response(self, emails: List[dict[str, Any]], uid_set: str):
+        """``UID FETCH <uids> (BODY.PEEK[HEADER.FIELDS (MESSAGE-ID)])``."""
+        wanted = {int(uid) for uid in uid_set.split(",")}
+        data: list = []
+        for seqno, e in enumerate(emails, start=1):
+            if e["uid"] not in wanted:
+                continue
+            header = f"Message-ID: {self.message_id(e)}\r\n\r\n".encode()
+            literal = f"BODY[HEADER.FIELDS (MESSAGE-ID)] {{{len(header)}}}"
+            before, after = (
+                (f"{seqno} ({literal}", f" UID {e['uid']})")
+                if self.uid_after_literal
+                else (f"{seqno} (UID {e['uid']} {literal}", ")")
+            )
+            data += [(before.encode(), header), after.encode()]
+        return ("OK", data)
+
     def search(self, charset, *criteria):
         """Sequence-number SEARCH: returns 1-based message positions.
 
         Like ``imaplib.IMAP4.search``, this returns message *sequence numbers*,
         NOT UIDs. Criteria are ignored (the mock returns the whole folder).
         """
+        self.untagged_uidvalidity = None
         emails = self._current_emails()
         seqs = [str(i + 1).encode() for i in range(len(emails))]
         return ("OK", [b" ".join(seqs) if seqs else b""])
@@ -183,19 +226,32 @@ class MockEmailProvider:
         Mirrors ``imaplib.IMAP4.uid``: ``SEARCH`` returns the messages' real
         UIDs; ``FETCH`` selects the message whose UID matches the argument.
         """
+        self.untagged_uidvalidity = None
         cmd = command.upper()
         emails = self._current_emails()
+        # imaplib sends str arguments ASCII-encoded; a strict server rejects CR/LF
+        for arg in (a for a in args if isinstance(a, str)):
+            arg.encode("ascii")
+            if "\r" in arg or "\n" in arg:
+                return ("BAD", [b"Invalid command"])
+        # RFC 7162 only asks servers to take 8192-octet command lines
+        if len(" ".join(str(a) for a in (command, *args))) > 8192:
+            return ("BAD", [b"Command line too long"])
         if cmd == "SEARCH" and "HEADER" in args:
-            wanted = args[-1].removeprefix('"').removesuffix('"')
-            emails = [
-                e
-                for e in emails
-                if e.get("message_id", f"<test-{e['uid']}@example.com>") == wanted
+            self.header_searches += 1
+            # Each HEADER Message-ID "<id>" term, ORed: substring match, as RFC 3501
+            wanted = [
+                re.sub(r"\\(.)", r"\1", args[i + 2][1:-1])
+                for i, arg in enumerate(args)
+                if arg == "HEADER"
             ]
+            emails = [e for e in emails if any(w in self.message_id(e) for w in wanted)]
         if cmd == "SEARCH":
             self.searched_at = datetime.now(timezone.utc)
             uids = [str(e["uid"]).encode() for e in emails]
             return ("OK", [b" ".join(uids) if uids else b""])
+        if cmd == "FETCH" and "HEADER.FIELDS (MESSAGE-ID)" in args[1]:
+            return self._message_id_response(emails, str(args[0]))
         if cmd == "FETCH" and "BODY" not in args[1]:
             return self._size_response(emails, str(args[0]))
         if cmd == "FETCH":
@@ -211,6 +267,7 @@ class MockEmailProvider:
 
     def fetch(self, message_set: bytes | str, message_parts: bytes | str):
         """Sequence-number FETCH: ``message_set`` is a 1-based position."""
+        self.untagged_uidvalidity = None
         emails = self._current_emails()
         seq = int(
             message_set.decode() if isinstance(message_set, bytes) else message_set

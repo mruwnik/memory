@@ -3,6 +3,7 @@ MCP subserver for notes management.
 """
 
 import logging
+from pathlib import PurePosixPath
 
 from fastmcp import FastMCP
 
@@ -39,11 +40,16 @@ def visible_notes(session, user: UserLike):
     return apply_access_filter_to_query(session.query(Note), access_filter)
 
 
+def notes_relative(db_filename: str) -> str:
+    """A note's stored filename as upsert's filename argument takes it: relative to the notes folder."""
+    return str(PurePosixPath(db_filename).relative_to(paths.to_db_filename(settings.NOTES_STORAGE_DIR)))
+
+
 @notes_mcp.tool()
 @visible_when(require_scopes(SCOPE_NOTES_WRITE))
 async def upsert(
-    subject: str,
     content: str,
+    subject: str | None = None,
     filename: str | None = None,
     note_type: str | None = None,
     confidences: dict[str, float] | None = None,
@@ -53,10 +59,16 @@ async def upsert(
     """
     Create or update a note when user asks to save or record something.
     Use when user explicitly requests noting information for future reference.
-    If a note with the same filename exists, it will be updated; only its creator or an admin can update it.
+    With a filename, a note already at that path is updated; only its creator or an admin can update it.
+    Without one, the note is stored at a path made from the subject and is only ever created: if a
+    note is already there the call fails, and to update a note you pass its filename.
+    Returns the task id, status "queued" and the note's filename, as the filename argument takes it.
+    The save happens in a worker, which may still refuse it (not yours to update) or skip it
+    (identical content already stored). On update, tags and note_type can be changed but not cleared.
 
     Args:
-        subject: What the note is about (used for organization)
+        subject: What the note is about (its title). Needed without a filename; omitted on
+            an update, the note keeps its subject, and a new note at a filename takes the file's name
         content: Note content as a markdown string
         filename: Optional markdown path relative to notes folder (e.g., "project/ideas.md"); no hidden (dot-prefixed) segments
         note_type: Optional categorization of the note
@@ -66,7 +78,10 @@ async def upsert(
     """
     confidences = confidences or {}
     tags = tags or []
-    logger.info("MCP: upserting note: %s", subject)
+    create_only = create_only or not filename
+    if not filename and not subject:
+        raise ValueError("a note without a filename needs a subject")
+    logger.info("MCP: upserting a note")
     try:
         if filename:
             # An absolute path is taken as is, never re-rooted under the notes
@@ -87,8 +102,9 @@ async def upsert(
         existing = visible_notes(session, user).filter(Note.filename == filename).first()
         taken = existing is not None
         editable = taken and user_can_edit(user, existing)
+        subject = subject or (existing and existing.subject) or PurePosixPath(filename).stem
     if taken and create_only:
-        raise ValueError(f"A note already exists at {filename}")
+        raise ValueError(f"A note already exists at {filename}; pass filename={notes_relative(filename)!r} to update it")
     if taken and not editable:
         raise PermissionError(f"Only the note's creator or an admin can edit {filename}")
 
@@ -115,6 +131,7 @@ async def upsert(
     return {
         "task_id": task.id,
         "status": "queued",
+        "filename": notes_relative(filename),
     }
 
 
@@ -126,10 +143,11 @@ async def note_files(path: str = "/"):
     Use to discover existing notes before reading or to help user navigate their collection.
 
     Args:
-        path: Directory path to search (e.g., "/", "/projects", "/meetings")
+        path: Directory under the notes folder to search (e.g., "/", "/projects", "/meetings")
         Use "/" for root, or subdirectories to narrow scope
 
-    Returns: List of file paths relative to notes directory
+    Returns: List of file paths relative to file storage, with a leading slash
+        ("/notes/projects/ideas.md")
     """
     # Validate and normalise the requested path prefix (prevents traversal)
     try:

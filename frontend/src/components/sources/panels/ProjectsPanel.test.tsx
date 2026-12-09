@@ -72,7 +72,7 @@ beforeEach(() => {
   listProjects.mockResolvedValue([])
   getProjectTree.mockResolvedValue([])
   getProject.mockResolvedValue({ project: project(), journal_entries: [] })
-  listPeople.mockResolvedValue([{ id: 1, identifier: 'alice', display_name: 'Alice', aliases: [], contact_info: {}, tags: [], created_at: null }])
+  listPeople.mockResolvedValue([{ id: 1, identifier: 'alice', display_name: 'Alice', aliases: [], contact_info: {}, created_at: null }])
   listTeams.mockResolvedValue([{ id: 5, name: 'Team A', slug: 'team-a' }])
   listProjectTeams.mockResolvedValue([])
   createProject.mockResolvedValue(project())
@@ -118,8 +118,34 @@ describe('ProjectsPanel - load states', () => {
 
     await user.selectOptions(screen.getByDisplayValue('Open'), 'closed')
     await waitFor(() =>
-      expect(listProjects).toHaveBeenLastCalledWith({ state: 'closed', include_teams: true, limit: 500 }),
+      expect(listProjects).toHaveBeenLastCalledWith({ state: 'closed', include_teams: true }),
     )
+  })
+
+  it('keeps the page, the list and the focused filter while reloading', async () => {
+    listProjects.mockResolvedValue([project()])
+    const { user } = renderWithUser(<ProjectsPanel />)
+    await screen.findByText('Alpha')
+    let release: (value: unknown[]) => void = () => {}
+    listProjects.mockReturnValueOnce(new Promise(resolve => { release = resolve }))
+
+    await user.selectOptions(screen.getByRole('combobox', { name: 'State' }), 'closed')
+    expect(screen.getByRole('combobox', { name: 'State' })).toHaveFocus()
+    expect(screen.getByText('Alpha')).toBeInTheDocument()
+    release([project({ title: 'Closed one', state: 'closed' })])
+    expect(await screen.findByText('Closed one')).toBeInTheDocument()
+    expect(screen.getByRole('combobox', { name: 'State' })).toHaveFocus()
+  })
+
+  it('shows a failed reload as a notice above the list it keeps', async () => {
+    listProjects.mockResolvedValue([project()])
+    const { user } = renderWithUser(<ProjectsPanel />)
+    await screen.findByText('Alpha')
+    listProjects.mockRejectedValueOnce(new Error('reload failed'))
+
+    await user.selectOptions(screen.getByRole('combobox', { name: 'State' }), 'closed')
+    expect(await screen.findByText('reload failed')).toBeInTheDocument()
+    expect(screen.getByText('Alpha')).toBeInTheDocument()
   })
 
   it('works when localStorage is blocked', async () => {
@@ -198,10 +224,11 @@ describe('ProjectsPanel - edit flow', () => {
     const titleInput = screen.getByPlaceholderText('Project name')
     await user.clear(titleInput)
     await user.type(titleInput, 'Alpha Renamed')
+    await user.clear(screen.getByPlaceholderText('Optional description'))
     await user.click(screen.getByRole('button', { name: 'Save changes' }))
 
     await waitFor(() =>
-      expect(updateProject).toHaveBeenCalledWith(1, expect.objectContaining({ title: 'Alpha Renamed' })),
+      expect(updateProject).toHaveBeenCalledWith(1, expect.objectContaining({ title: 'Alpha Renamed', description: '' })),
     )
   })
 
@@ -232,8 +259,38 @@ describe('ProjectsPanel - edit flow', () => {
     await waitFor(() => expect(updateProject).toHaveBeenCalledWith(1, expect.objectContaining({ owner_id: null })))
   })
 
-  it('restricts editable fields for GitHub-backed projects', async () => {
-    listProjects.mockResolvedValue([project({ repo_path: 'org/repo', number: 3 })])
+  it.each([
+    ['standalone', {}],
+    ['GitHub-backed', { repo_path: 'org/repo', number: 3 }],
+  ])('makes a %s project top-level by sending clear_parent', async (_kind, over) => {
+    localStorage.setItem('projects-view-mode', 'list')
+    listProjects.mockResolvedValue([project({ parent_id: 9, ...over }), project({ id: 9, title: 'Parent' })])
+    const { user } = renderWithUser(<ProjectsPanel />)
+    await user.click((await screen.findAllByRole('button', { name: 'Edit' }))[0])
+    expect(screen.getByRole('combobox', { name: 'Parent project' })).toHaveValue('9')
+    await user.selectOptions(screen.getByRole('combobox', { name: 'Parent project' }), '')
+    await user.click(screen.getByRole('button', { name: 'Save changes' }))
+
+    await waitFor(() => expect(updateProject).toHaveBeenCalledWith(1, expect.objectContaining({ clear_parent: true })))
+  })
+
+  it('shows a parent hidden by the state filter as the current parent', async () => {
+    listProjects.mockResolvedValue([project({ parent_id: 9 })])
+    getProject.mockResolvedValue({ project: project({ id: 9, title: 'Closed parent', state: 'closed' }), journal_entries: [] })
+    const { user } = renderWithUser(<ProjectsPanel />)
+    await screen.findByText('Alpha')
+    await user.click(screen.getByRole('button', { name: 'Edit' }))
+
+    const parent = screen.getByRole('combobox', { name: 'Parent project' })
+    await waitFor(() => expect(within(parent).getByRole('option', { selected: true })).toHaveTextContent('Closed parent'))
+    await user.click(screen.getByRole('button', { name: 'Save changes' }))
+    await waitFor(() => expect(updateProject).toHaveBeenCalledWith(1, expect.objectContaining({ parent_id: 9 })))
+    expect(updateProject.mock.calls[0][1].clear_parent).toBeFalsy()
+  })
+
+  it('restricts editable fields for GitHub-backed projects, and leaves an unchanged due date alone', async () => {
+    // GitHub's midnight Pacific: resent as midnight UTC it would rewrite the milestone.
+    listProjects.mockResolvedValue([project({ repo_path: 'org/repo', number: 3, due_on: '2026-12-10T08:00:00Z' })])
     const { user } = renderWithUser(<ProjectsPanel />)
     await screen.findByText('Alpha')
 
@@ -246,6 +303,7 @@ describe('ProjectsPanel - edit flow', () => {
     const payload = updateProject.mock.calls[0][1]
     expect(payload).not.toHaveProperty('title')
     expect(payload).toHaveProperty('parent_id')
+    expect(payload.due_on).toBeUndefined()
   })
 })
 
@@ -331,7 +389,6 @@ describe('ProjectsPanel - teams modal', () => {
 describe('ProjectsPanel - due dates', () => {
   afterEach(() => {
     vi.useRealTimers()
-    vi.unstubAllEnvs()
   })
 
   it('shows the picked calendar day west of UTC, and is not overdue until that day ends', async () => {
@@ -362,6 +419,49 @@ describe('ProjectsPanel - tree view', () => {
     expect(screen.getByText('Child')).toBeInTheDocument()
     expect(screen.getByRole('button', { name: 'Tree' })).toBeInTheDocument()
     expect(screen.getByRole('button', { name: 'List' })).toBeInTheDocument()
+  })
+
+  it('loads a tree project missing from the list before editing it, so its owner is kept', async () => {
+    listProjects.mockResolvedValue([project({ id: 2, title: 'Listed', parent_id: 1 })])
+    getProjectTree.mockResolvedValue([
+      {
+        id: 1, title: 'Alpha', description: null, state: 'open', doc_url: null, repo_path: null, parent_id: null,
+        children: [
+          { id: 2, title: 'Listed', description: null, state: 'open', doc_url: null, repo_path: null, parent_id: 1, children: [] },
+        ],
+      },
+    ])
+    getProject.mockResolvedValue({ project: project({ owner_id: 7, owner: { id: 7, identifier: 'zed', display_name: 'Zed' } }) })
+    const { user } = renderWithUser(<ProjectsPanel />)
+    await screen.findByText('Alpha')
+
+    await user.click(screen.getAllByRole('button', { name: 'Edit' })[0])
+    expect(await screen.findByRole('combobox', { name: 'Owner' })).toHaveValue('Zed')
+    await user.click(screen.getByRole('button', { name: 'Save changes' }))
+
+    await waitFor(() => expect(updateProject).toHaveBeenCalledWith(1, expect.objectContaining({ owner_id: 7 })))
+  })
+
+  it.each([
+    ['the fetch fails', () => getProject.mockRejectedValue(new Error('Project 1 not found')), 'Project 1 not found'],
+    ['no project comes back', () => getProject.mockResolvedValue({ project: null }), 'Project not found'],
+  ])('reports editing a tree project missing from the list when %s', async (_, mock, message) => {
+    listProjects.mockResolvedValue([project({ id: 2, title: 'Listed', parent_id: 1 })])
+    getProjectTree.mockResolvedValue([
+      {
+        id: 1, title: 'Alpha', description: null, state: 'open', doc_url: null, repo_path: null, parent_id: null,
+        children: [
+          { id: 2, title: 'Listed', description: null, state: 'open', doc_url: null, repo_path: null, parent_id: 1, children: [] },
+        ],
+      },
+    ])
+    mock()
+    const { user } = renderWithUser(<ProjectsPanel />)
+    await screen.findByText('Alpha')
+
+    await user.click(screen.getAllByRole('button', { name: 'Edit' })[0])
+    expect(await screen.findByText(message)).toBeInTheDocument()
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument()
   })
 
   it('persists the view mode to localStorage when switching to list', async () => {

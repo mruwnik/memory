@@ -2,9 +2,11 @@
 
 Runs in ingest-hub (``python -m memory.beeper.collector``). Message and chat
 events go to Celery. The socket delivers at most once with no replay, so a
-(re)connect queues a sync of the account, which re-reads its collected chats,
-unless one ran or was queued within RECONNECT_SYNC_AFTER_SECONDS: a flapping
-socket would otherwise flood the workers.
+(re)connect queues a sync of the account, which re-reads its collected chats.
+Within RECONNECT_SYNC_AFTER_SECONDS of the last one the sync is delayed to the
+end of that window rather than skipped, one pending at a time, so a flapping
+socket can't flood the workers yet every gap is read. An event the broker
+refuses is covered the same way, by a sync queued as soon as it accepts one.
 """
 
 import asyncio
@@ -13,12 +15,13 @@ import json
 import logging
 import signal
 from dataclasses import dataclass
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 from time import monotonic
 from typing import Any
 
 import redis
 from celery import Celery
+from kombu.exceptions import OperationalError
 from pydantic import ValidationError
 from websockets.asyncio.client import ClientConnection, connect
 from websockets.exceptions import InvalidStatus, WebSocketException
@@ -118,7 +121,10 @@ class AccountCollector:
         self.info = info
         self.celery = celery
         self.connected = False
-        self.sync_queued_at: float | None = None
+        # When the last queued sync runs (monotonic); one due later covers any gap before it.
+        self.sync_runs_at: float | None = None
+        # An event was lost to a refused publish; the next accepted sync must not wait.
+        self.lost_events = False
 
     async def run(self) -> None:
         """Stay connected until cancelled, backing off exponentially while
@@ -163,22 +169,50 @@ class AccountCollector:
             self.connected = True
             await record_connected(self.info.id, True)
             logger.info("Beeper account %s: WebSocket subscribed", self.info.id)
-            if await self.reconcile_due():
-                self.sync_queued_at = monotonic()
-                self.celery.send_task(SYNC_BEEPER_ACCOUNT, args=[self.info.id])
+            await self.queue_reconcile()
         elif kind == "app.state.updated":
             await asyncio.to_thread(record_app_state, self.info.id, message.get("appState") or {})
         elif kind in QUEUED_EVENTS:
-            self.celery.send_task(HANDLE_BEEPER_EVENT, kwargs={"account_id": self.info.id, "event": message})
+            if await self.publish(HANDLE_BEEPER_EVENT, kwargs={"account_id": self.info.id, "event": message}):
+                await self.reconcile_lost_events()
+            else:
+                self.lost_events = True
         elif kind == "error":
             logger.warning("Beeper account %s: WebSocket error %s", self.info.id, message.get("code"))
 
-
-    async def reconcile_due(self) -> bool:
-        if self.sync_queued_at is not None and monotonic() - self.sync_queued_at < RECONNECT_SYNC_AFTER_SECONDS:
+    async def publish(self, name: str, **options: Any) -> bool:
+        """Queue a task off the event loop, so a broker that is retrying holds up
+        no socket; False when the broker refused it."""
+        try:
+            await asyncio.to_thread(self.celery.send_task, name, **options)
+        except (OperationalError, OSError) as e:
+            logger.warning("Beeper account %s: could not queue %s (%s)", self.info.id, name, type(e).__name__)
             return False
+        return True
+
+    async def queue_reconcile(self) -> None:
+        now = monotonic()
+        if self.sync_runs_at is not None and self.sync_runs_at > now:
+            return
+        delay = await self.reconcile_delay(now)
+        if await self.publish(SYNC_BEEPER_ACCOUNT, args=[self.info.id], **({"countdown": delay} if delay else {})):
+            self.sync_runs_at = now + delay
+        else:
+            self.lost_events = True
+
+    async def reconcile_lost_events(self) -> None:
+        if not self.lost_events:
+            return
+        if await self.publish(SYNC_BEEPER_ACCOUNT, args=[self.info.id]):
+            self.lost_events = False
+            self.sync_runs_at = monotonic()
+
+    async def reconcile_delay(self, now: float) -> float:
+        """Seconds until RECONNECT_SYNC_AFTER_SECONDS have passed since the last sync queued or run."""
         last = await asyncio.to_thread(last_reconcile_at, self.info.id)
-        return last is None or datetime.now(timezone.utc) - last >= timedelta(seconds=RECONNECT_SYNC_AFTER_SECONDS)
+        since_run = (datetime.now(timezone.utc) - last).total_seconds() if last else RECONNECT_SYNC_AFTER_SECONDS
+        since_queued = now - self.sync_runs_at if self.sync_runs_at is not None else RECONNECT_SYNC_AFTER_SECONDS
+        return max(0.0, RECONNECT_SYNC_AFTER_SECONDS - min(since_run, since_queued))
 
 
 class CollectorManager:
@@ -208,6 +242,7 @@ class CollectorManager:
                 for collector in self.collectors.values():
                     if collector.connected:
                         await record_connected(collector.info.id, True)
+                    await collector.reconcile_lost_events()
             except Exception:
                 logger.exception("Beeper collector sync failed")
 

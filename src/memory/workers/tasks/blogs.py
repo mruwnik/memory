@@ -3,10 +3,12 @@ from datetime import datetime, timedelta, timezone
 from typing import Iterable, cast
 
 from memory.common.db.connection import make_session
+from memory.common.db.upsert import add_or_find
 from sqlalchemy import delete
 from sqlalchemy.dialects.postgresql import insert
 
 from memory.common.db.models import ArticleFeed, BlogPost, DelayedFeedItem
+from memory.common.one_line_logs import log_url
 from memory.parsers.blogs import parse_webpage
 from memory.parsers.feeds import FeedItem, get_feed_parser
 from memory.parsers.archives import get_archive_fetcher
@@ -46,12 +48,12 @@ def sync_webpage(
         dict: Summary of what was processed
     """
     tags = tags or []
-    logger.info(f"Syncing webpage: {url}")
+    logger.info(f"Syncing webpage: {log_url(url)}")
     article = parse_webpage(url)
-    logger.debug(f"Article: {article.title} - {article.url}")
+    logger.debug(f"Article from {log_url(article.url)}")
 
     if not article.content:
-        logger.warning(f"Article content too short or empty: {url}")
+        logger.warning(f"Article content too short or empty: {log_url(url)}")
         return {
             "url": url,
             "title": article.title,
@@ -78,7 +80,7 @@ def sync_webpage(
             session, BlogPost, url=article.url, sha256=blog_post.sha256
         )
         if existing_post:
-            logger.info(f"Blog post already exists: {existing_post.title}")
+            logger.info(f"Blog post already exists: {existing_post.id}")
             return create_task_result(existing_post, "already_exists", url=article.url)
 
         return process_content_item(blog_post, session)
@@ -144,7 +146,7 @@ def sync_article_feed(feed_id: int) -> dict:
             session.commit()
             return {"status": "error", "error": f"URL not allowed: {exc}"}
 
-        logger.info(f"Syncing feed: {feed.title} ({feed.url})")
+        logger.info(f"Syncing feed {feed.id} ({log_url(feed.url)})")
 
         parser = get_feed_parser(feed.url, feed.last_sync_at)
         if not parser:
@@ -227,7 +229,7 @@ def add_article_feed(
     with make_session() as session:
         feed = session.query(ArticleFeed).filter(ArticleFeed.url == url).first()
         if feed:
-            logger.info(f"Feed already exists: {url}")
+            logger.info(f"Feed already exists: {log_url(url)}")
             return {"status": "error", "error": "Feed already exists"}
 
         feed = ArticleFeed(
@@ -263,20 +265,16 @@ def sync_website_archive(
         dict: Summary of archive sync operation
     """
     tags = tags or []
-    logger.info(f"Starting archive sync for: {url}")
+    logger.info(f"Starting archive sync for: {log_url(url)}")
 
     feed_id = None
     if add_feed:
         with make_session() as session:
-            feed = session.query(ArticleFeed).filter(ArticleFeed.url == url).first()
-            if not feed:
-                feed = ArticleFeed(
-                    url=url,
-                    title=url,
-                    active=True,
-                )
-                session.add(feed)
-                session.commit()
+            def find_feed() -> ArticleFeed | None:
+                return session.query(ArticleFeed).filter(ArticleFeed.url == url).first()
+
+            feed = find_feed() or add_or_find(session, ArticleFeed(url=url, title=url, active=True), find_feed)[0]
+            session.commit()
             feed_id = feed.id
 
     # Get archive fetcher for the website
@@ -303,7 +301,7 @@ def sync_website_archive(
             task_ids.append(sync_webpage.delay(feed_item.url, list(tags), feed_id).id)
             new_articles += 1
 
-            logger.info(f"Scheduled sync for: {feed_item.title} ({feed_item.url})")
+            logger.info(f"Scheduled sync for {log_url(feed_item.url)}")
 
     return {
         "status": "completed",

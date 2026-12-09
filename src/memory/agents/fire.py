@@ -6,7 +6,7 @@ from datetime import datetime, timedelta, timezone
 
 from sqlalchemy import or_, select, tuple_
 
-from memory.agents.caps import CapExceeded, RateExceeded
+from memory.agents.caps import CapExceeded
 from memory.agents.enqueue import TriggerInfo, enqueue_run
 from memory.agents.prebuilt import code_agent
 from memory.agents.spec import MAX_TEXT_CHARS, AgentSpec
@@ -16,8 +16,6 @@ from memory.agents.subscriptions import (
     FAILED,
     INGEST,
     PENDING,
-    SHED_BUDGET,
-    SHED_RATE,
     SKIPPED_INACCESSIBLE,
     SKIPPED_POSTED,
     THROTTLE_WINDOW,
@@ -32,9 +30,10 @@ from memory.agents.subscriptions import (
     removals,
     parse_ref,
     posted_among,
-    tell_owner,
-    tell_throttled,
-    throttled,
+    commit_throttled,
+    shed_as,
+    tell_tripped,
+    trip,
     acting_key,
     end_episode,
 )
@@ -51,34 +50,12 @@ from memory.common.db.models import (
 logger = logging.getLogger(__name__)
 
 
-def trip(db: DBSession, subscription_id: int, owner: User, reason: str) -> bool:
-    """Disable the subscription and tell its owner, rather than failing every later delivery.
-
-    Only the first of several concurrent fires to trip it notifies; returns whether
-    this call did.
-    """
-    subscription = lock_subscription(db, subscription_id)
-    if subscription is None or not subscription.enabled:
-        db.commit()
-        return False
-    subscription.enabled = False
-    subscription.state = (subscription.state or {}) | {
-        "tripped": {"reason": reason, "at": datetime.now(timezone.utc).isoformat()}
-    }
+def trip_now(db: DBSession, subscription_id: int, reason: str) -> None:
+    """Trip the subscription and commit; its owner hears of it if this call tripped it."""
+    subscription = trip(db, subscription_id, reason)
     db.commit()
-    name = subscription.definition.name if subscription.definition else subscription.name
-    logger.warning("agent subscription %s (%s) tripped: %s", subscription.id, name, reason)
-    tell_owner(
-        db,
-        owner,
-        subject=f"Agent subscription paused: {name}",
-        message=(
-            f"Subscription {subscription.id} ('{name}') was disabled: {reason}\n"
-            "Re-enable it once that's resolved. Enabling it with "
-            "resume also delivers what it missed while paused."
-        ),
-    )
-    return True
+    if subscription is not None:
+        tell_tripped(db, subscription, reason)
 
 
 def due_deliveries(db: DBSession, subscription_id: int, refs: list[str]) -> list[Delivery]:
@@ -104,14 +81,14 @@ def due_deliveries(db: DBSession, subscription_id: int, refs: list[str]) -> list
 
 
 def handler_agent(
-    db: DBSession, subscription: Subscription, owner: User
+    db: DBSession, owner_id: int, handler: dict
 ) -> tuple[AgentSpec, AgentDefinition | None, str | None]:
     """The spec an agent handler runs, with its definition or code slug."""
-    agent = subscription.handler["agent"]
+    agent = handler["agent"]
     if isinstance(agent, str):
-        return code_agent(db, owner.id, agent), None, agent
-    definition = subscription.definition
-    if definition is None:
+        return code_agent(db, owner_id, agent), None, agent
+    definition = db.get(AgentDefinition, agent)
+    if definition is None or definition.user_id != owner_id:
         raise ValueError("its agent definition no longer exists")
     return AgentSpec.model_validate(definition.spec), definition, None
 
@@ -155,7 +132,7 @@ def start_run(
     item_ids = sorted(d.item_id for d in delivered)
     items = db.query(SourceItem).filter(SourceItem.id.in_(item_ids)).order_by(SourceItem.id).all()
     changes = changes_by_item(delivered)
-    spec, definition, slug = handler_agent(db, subscription, owner)
+    spec, definition, slug = handler_agent(db, owner.id, subscription.handler)
     run = enqueue_run(
         db,
         user_id=owner.id,
@@ -186,22 +163,17 @@ def hold_back(db: DBSession, subscription_id: int, refs: list[str], cap: CapExce
     subscription = lock_subscription(db, subscription_id)
     if subscription is None:
         return
-    shed_as = SHED_RATE if isinstance(cap, RateExceeded) else SHED_BUDGET
     retry_at = datetime.now(timezone.utc) + THROTTLE_WINDOW
     shed = 0
     for d in due_deliveries(db, subscription_id, refs):
-        if d.not_before is None:
-            d.not_before, d.dispatched_at, d.sends = retry_at, None, 0
+        if not d.held_back:
+            d.not_before, d.held_back, d.dispatched_at, d.sends = retry_at, True, None, 0
         else:
-            d.status = shed_as
+            d.status = shed_as(cap)
             shed += 1
-    reason = str(cap)
-    episode = throttled(subscription, reason)
-    db.commit()
     if shed:
         logger.warning("agent subscription %s shed %d deliveries over its caps", subscription_id, shed)
-    if episode:
-        tell_throttled(db, subscription, reason)
+    commit_throttled(db, subscription, str(cap))
 
 
 def count_failure(
@@ -249,7 +221,7 @@ def fire_subscription(subscription_id: int, refs: list[str]) -> str | None:
         # breaker: a visible stop beats failing every later delivery.
         except ValueError as e:
             db.rollback()
-            trip(db, subscription_id, owner, str(e))
+            trip_now(db, subscription_id, str(e))
         except Exception as e:
             db.rollback()
             count_failure(db, subscription_id, refs, e)

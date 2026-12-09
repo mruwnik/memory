@@ -7,6 +7,17 @@ from memory.common.db.models import APIKey, User
 from memory.common.scopes import SCOPE_ADMIN
 
 
+def dead_key(db: DBSession, key_id: int | None) -> str | None:
+    """Why the API key a queued run was started with can no longer run it; None if it can.
+    Revoking a key must stop the work it queued, not only what it starts next."""
+    if key_id is None:
+        return None
+    key = db.get(APIKey, key_id)
+    if key is None or not key.is_valid():
+        return f"the API key that started this run ({key_id}) is no longer valid"
+    return None
+
+
 class PrincipalRevoked(ValueError):
     """The credentials that set up an unattended run no longer allow it."""
 

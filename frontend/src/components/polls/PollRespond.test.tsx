@@ -23,6 +23,9 @@ function makePoll(overrides: Partial<Poll> = {}): Poll {
     datetime_start: '2024-01-15T09:00:00.000Z',
     datetime_end: '2024-01-15T11:00:00.000Z',
     slot_duration_minutes: 60,
+    window_timezone: null,
+    window_start_hour: null,
+    window_end_hour: null,
     response_count: 0,
     created_at: '2024-01-01T00:00:00.000Z',
     closes_at: null,
@@ -209,12 +212,16 @@ describe('PollRespond - submission', () => {
     expect(await screen.findByText('Link copied')).toBeInTheDocument()
   })
 
-  it('shows an error banner when submission fails', async () => {
+  it('shows a submit failure next to the submit button, below the grid', async () => {
     mockRespond({ submitResult: new Error('save failed') })
     const { user } = renderRespond()
     await user.type(await screen.findByLabelText(/Your name/), 'Carol')
-    await user.click(screen.getByRole('button', { name: 'Submit availability' }))
-    expect(await screen.findByText('save failed')).toBeInTheDocument()
+    const submit = screen.getByRole('button', { name: 'Submit availability' })
+    await user.click(submit)
+    const alert = await screen.findByRole('alert')
+    expect(alert).toHaveTextContent('save failed')
+    expect(screen.getByRole('grid').compareDocumentPosition(alert) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
+    expect(alert.parentElement).toBe(submit.parentElement)
   })
 
   it('returns to the form in edit mode when clicking Edit Response from the success screen', async () => {
@@ -281,6 +288,29 @@ describe('PollRespond - edit mode via token', () => {
     expect(
       screen.getByRole('button', { name: 'Update availability' }),
     ).toBeInTheDocument()
+  })
+
+  it.each([
+    ['outside the range', { slot_start: '2024-01-15T11:00:00.000Z', slot_end: '2024-01-15T12:00:00.000Z', availability_level: 1 as const }, {}],
+    ['of an old length', { slot_start: '2024-01-15T10:00:00.000Z', slot_end: '2024-01-15T10:30:00.000Z', availability_level: 1 as const }, {}],
+    [
+      'outside the daily hours',
+      { slot_start: '2024-01-15T10:00:00.000Z', slot_end: '2024-01-15T11:00:00.000Z', availability_level: 1 as const },
+      { window_timezone: 'UTC', window_start_hour: 9, window_end_hour: 10 },
+    ],
+  ])('drops a saved slot %s, says so, and saves the rest', async (_why, stale, window) => {
+    const mock = mockRespond({
+      poll: makePoll(window),
+      existing: { ...existing, availabilities: [...existing.availabilities, stale] },
+    })
+    const { user } = renderRespond('/polls/respond/respond-me?edit=tok-xyz')
+    await screen.findByDisplayValue('Existing User')
+    expect(screen.getByText(/1 of your earlier answers is for a time this poll no longer offers/)).toBeInTheDocument()
+
+    await user.click(screen.getByRole('button', { name: 'Update availability' }))
+    await screen.findByText('Response submitted')
+    const put = mock.mock.calls.find(([, init]) => init?.method === 'PUT')!
+    expect(JSON.parse(put[1]!.body as string).availabilities).toEqual(existing.availabilities)
   })
 
   it('updates the existing response and shows the success screen', async () => {

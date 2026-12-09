@@ -11,10 +11,10 @@ from datetime import datetime, timedelta, timezone
 from sqlalchemy import func
 
 from memory.common import discord_events
-from memory.common.celery_app import ADD_DISCORD_MESSAGE, BACKFILL_DISCORD_CHANNEL, DELETE_DISCORD_MESSAGES
+from memory.common.celery_app import ADD_DISCORD_MESSAGE, BACKFILL_DISCORD_CHANNEL
 from memory.common.db.connection import make_session
 from memory.common.db.models import DiscordBot, DiscordChannel, DiscordMessage
-from memory.discord.rest import PAGE_SIZE, BotAccess, DiscordAPIError, DiscordRest
+from memory.discord.rest import BotAccess, DiscordAPIError, DiscordRest
 
 logger = logging.getLogger(__name__)
 
@@ -39,24 +39,27 @@ def stored_message_id_bounds(channel_id: int) -> tuple[int | None, int | None]:
         return low, high
 
 
-def delete_unlisted(
+def verify_unlisted(
     access: BotAccess, channel_id: int, celery_app, listed: set[int], after: int, before: int
 ) -> None:
-    """Queue the delete of stored messages between two ids that a full listing
-    of that range left out, limited to those this bot's owner may change."""
+    """Queue a per-message check of stored messages between two ids that a full
+    listing of that range left out, limited to those this bot's owner may
+    change. A listing is no proof of deletion: Discord lists nothing to a bot
+    without Read Message History, which the gateway still feeds."""
     with make_session() as session:
         bot = session.get(DiscordBot, access.bot_id)
         if bot is None:
             return
-        bot_ids = sorted(discord_events.owner_bot_ids(session, bot))
-        stored = session.query(DiscordMessage.message_id).filter(
+        bot_ids = discord_events.owner_bot_ids(session, bot)
+        stored = session.query(DiscordMessage).filter(
             DiscordMessage.channel_id == channel_id,
             DiscordMessage.message_id > after,
             DiscordMessage.message_id < before,
         )
-        gone = sorted(row[0] for row in stored if row[0] not in listed)
-    if gone:
-        celery_app.send_task(DELETE_DISCORD_MESSAGES, kwargs={"message_ids": gone, "bot_ids": bot_ids})
+        unlisted = sorted(
+            m.id for m in stored if m.message_id not in listed and discord_events.may_change(session, m, bot_ids)
+        )
+    discord_events.queue_verification(celery_app, access.bot_id, unlisted)
 
 
 def queue_messages(
@@ -115,10 +118,21 @@ async def crawl(
             oldest = int(taken[-1]["id"])
         if len(taken) < len(fresh):
             break
-        if len(page) < PAGE_SIZE or len(fresh) < len(page):
+        # Only an empty page ends the channel: a compatible API may cap pages below PAGE_SIZE.
+        if not page or len(fresh) < len(page):
             return processed, oldest, True
         before = int(page[-1]["id"])
     return processed, oldest, False
+
+
+def catching_up(processed: int, oldest: int | None, stop_at: int) -> dict:
+    """A run whose catch-up ran out of budget: its continuation resumes it."""
+    return {
+        "processed": processed,
+        "done": False,
+        "oldest_message_id": None,
+        "catch_up": [oldest, stop_at],
+    }
 
 
 async def backfill_channel_messages(
@@ -128,6 +142,7 @@ async def backfill_channel_messages(
     max_messages: int,
     before_id: int | None = None,
     catch_up_days: int = 2,
+    catch_up: tuple[int, int] | list[int] | None = None,
 ) -> dict:
     """Catch up on recent messages, then queue up to ``max_messages`` older
     than what is stored. Each pass has its own budget of ``max_messages``.
@@ -135,11 +150,15 @@ async def backfill_channel_messages(
     The first run (``before_id`` None) re-reads the last ``catch_up_days`` and
     everything after the newest stored message, storing messages a webhook
     missed and rewriting ones whose content changed (missed edits), and when
-    it read that whole window deleting stored messages it no longer lists
-    (missed deletes); then it crawls history from the oldest stored message.
+    it read that whole window having each stored message it no longer lists
+    checked, so the deleted ones go (missed deletes); then it crawls history from the oldest stored message.
     Missed reactions are not repaired: a message listing doesn't show them per user. Continuation
     runs carry the history cursor in ``before_id``: messages are stored
     asynchronously, so re-reading MIN(stored) would refetch the same window.
+    A catch-up that runs out of budget returns ``catch_up`` (where it stopped,
+    and where it stops), and the continuation passed it finishes the catch-up
+    before any history: history starts below the oldest stored message, so the
+    rest of a long outage would otherwise never be read.
 
     A DM's history is crawled only once its owner switches it on: one
     collected by default may predate its bot's arrival in Memory, so it gets
@@ -162,20 +181,29 @@ async def backfill_channel_messages(
         async with DiscordRest(access) as rest:
             if before_id is None:
                 low, high = stored_message_id_bounds(channel_id)
-                if high is not None or recent_only:
+                if catch_up is not None:
+                    resume_at, stop_at = catch_up
+                    processed, oldest, read_all = await crawl(
+                        rest, access, channel_id, server_id, celery_app,
+                        max_messages, before=resume_at, stop_at=stop_at, is_edit=True,
+                    )
+                    if not read_all:
+                        return catching_up(processed, oldest or resume_at, stop_at)
+                elif high is not None or recent_only:
                     started = datetime.now(timezone.utc)
                     window = snowflake_at(started - timedelta(days=catch_up_days))
                     stop_at = window if recent_only or high is None else min(high, window)
                     listed: set[int] = set()
-                    processed, _, read_all = await crawl(
+                    processed, oldest, read_all = await crawl(
                         rest, access, channel_id, server_id, celery_app,
                         max_messages, before=None, stop_at=stop_at, is_edit=True, seen=listed,
                     )
-                    if read_all:
-                        # Messages sent after the listing began aren't in it; the margin covers clock skew.
-                        delete_unlisted(
-                            access, channel_id, celery_app, listed, stop_at, snowflake_at(started - CLOCK_MARGIN)
-                        )
+                    if not read_all:
+                        return catching_up(processed, oldest, stop_at)
+                    # Messages sent after the listing began aren't in it; the margin covers clock skew.
+                    verify_unlisted(
+                        access, channel_id, celery_app, listed, stop_at, snowflake_at(started - CLOCK_MARGIN)
+                    )
                 before_id = low
             if recent_only:
                 return {"processed": processed, "done": True, "oldest_message_id": None}

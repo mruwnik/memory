@@ -287,6 +287,9 @@ def test_check_run_routes_by_its_listed_pull_requests(client, repo, no_celery_di
         ("issue_comment", {"action": "created", "issue": {"number": 4, "pull_request": {}}}, [4, "pr"]),
         ("issue_comment", {"action": "created", "issue": {"number": 5}}, [5, "issue"]),
         ("issues", {"action": "opened", "issue": {"number": 6}}, [6, "issue"]),
+        # The refetch confirms the issue is gone before removing it.
+        ("issues", {"action": "deleted", "issue": {"number": 6}}, [6, "issue"]),
+        ("issues", {"action": "transferred", "issue": {"number": 6}}, [6, "issue"]),
     ],
 )
 def test_events_queue_a_refetch_of_their_item(client, repo, no_celery_dispatch, event, payload, expected):
@@ -302,9 +305,6 @@ def test_events_queue_a_refetch_of_their_item(client, repo, no_celery_dispatch, 
         ("push", {"ref": "refs/heads/main"}),
         ("issues", {"action": "opened"}),
         ("pull_request", {"action": "opened"}),
-        # GitHub no longer has the issue in this repo to fetch.
-        ("issues", {"action": "deleted", "issue": {"number": 6}}),
-        ("issues", {"action": "transferred", "issue": {"number": 6}}),
     ],
 )
 def test_other_events_queue_nothing_but_count_as_events(client, db_session, repo, no_celery_dispatch, event, payload):

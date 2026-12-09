@@ -7,7 +7,7 @@ from PIL import EpsImagePlugin, Image, UnidentifiedImageError
 
 from memory.common import extract
 from memory.common.images import RASTER_FORMATS, open_image
-from memory.common.ingest_routing import is_image_bytes
+from memory.common.ingest_routing import is_image_file
 
 SRC = pathlib.Path(__file__).parents[3] / "src" / "memory"
 
@@ -39,7 +39,7 @@ def test_eps_labelled_png_is_refused_before_the_eps_plugin(eps_opens):
 
 
 def test_eps_is_not_routed_as_an_image(eps_opens):
-    assert is_image_bytes(EPS) is False
+    assert is_image_file(io.BytesIO(EPS)) is False
     assert eps_opens == []
 
 

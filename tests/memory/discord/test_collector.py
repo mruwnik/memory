@@ -71,7 +71,7 @@ async def test_the_collector_runs_active_gateway_bots_only(db_session, idle_gate
     with patch("memory.common.chat_urls.settings.CHAT_API_ALLOWED_ORIGINS", []):
         add_bot(db_session, 5, api_base_url=PROXY_API)
 
-        manager = CollectorManager(celery_app=None)  # type: ignore[arg-type]
+        manager = CollectorManager(celery_app=None)  # pyright: ignore[reportArgumentType]
         await manager.sync()
 
     assert running(manager) == {gateway.id: BotInfo(gateway.id, "bot1", "tok", DEFAULT_DISCORD_API_BASE_URL)}
@@ -81,7 +81,7 @@ async def test_the_collector_runs_active_gateway_bots_only(db_session, idle_gate
 @pytest.mark.asyncio
 async def test_the_collector_follows_mode_and_url_changes(db_session, idle_gateway):
     bot = add_bot(db_session, 1, public_key="ab" * 32)
-    manager = CollectorManager(celery_app=None)  # type: ignore[arg-type]
+    manager = CollectorManager(celery_app=None)  # pyright: ignore[reportArgumentType]
     seen = []
 
     with patch("memory.common.chat_urls.settings.CHAT_API_ALLOWED_ORIGINS", ["https://chat.example.com"]):
@@ -104,14 +104,14 @@ async def test_the_collector_follows_mode_and_url_changes(db_session, idle_gatew
 
 @pytest.mark.asyncio
 async def test_a_discord_bot_uses_discord_py_unchanged():
-    collector = MessageCollector(BotInfo(1, "bot", "tok", DEFAULT_DISCORD_API_BASE_URL), celery_app=None)  # type: ignore[arg-type]
+    collector = MessageCollector(BotInfo(1, "bot", "tok", DEFAULT_DISCORD_API_BASE_URL), celery_app=None)  # pyright: ignore[reportArgumentType]
 
     assert type(collector.http) is HTTPClient
 
 
 @pytest.mark.asyncio
 async def test_a_proxied_bot_sends_rest_and_gateway_through_one_client():
-    collector = MessageCollector(BotInfo(1, "bot", "tok", PROXY_API), celery_app=None)  # type: ignore[arg-type]
+    collector = MessageCollector(BotInfo(1, "bot", "tok", PROXY_API), celery_app=None)  # pyright: ignore[reportArgumentType]
 
     assert isinstance(collector.http, ProxiedHTTPClient)
     assert collector._connection.http is collector.http
@@ -127,7 +127,7 @@ async def test_a_bot_discord_refuses_waits_for_new_settings(db_session, refusal)
         logins.append(token)
         raise refusal
 
-    manager = CollectorManager(celery_app=None)  # type: ignore[arg-type]
+    manager = CollectorManager(celery_app=None)  # pyright: ignore[reportArgumentType]
     close = AsyncMock()
     with patch.object(MessageCollector, "start", refuse), patch.object(MessageCollector, "close", close):
         for token in ("tok", "tok", "new-token"):
@@ -152,7 +152,7 @@ async def test_pausing_and_resuming_a_refused_bot_retries_it(db_session, refusal
         logins.append(token)
         raise refusal
 
-    manager = CollectorManager(celery_app=None)  # type: ignore[arg-type]
+    manager = CollectorManager(celery_app=None)  # pyright: ignore[reportArgumentType]
     with patch.object(MessageCollector, "start", refuse), patch.object(MessageCollector, "close", AsyncMock()):
         for active in (True, False, True):
             bot.is_active = active
@@ -175,7 +175,7 @@ async def test_a_bot_missing_privileged_intents_is_retried_hourly(db_session):
         starts.append(clock[0])
         raise PrivilegedIntentsRequired(None)
 
-    manager = CollectorManager(celery_app=None)  # type: ignore[arg-type]
+    manager = CollectorManager(celery_app=None)  # pyright: ignore[reportArgumentType]
     with (
         patch.object(MessageCollector, "start", refuse),
         patch.object(MessageCollector, "close", AsyncMock()),
@@ -210,7 +210,7 @@ async def test_a_crashing_bot_is_retried_with_growing_delays(db_session, ready_o
             self.is_ready = lambda: True
         raise RuntimeError("gateway fell over")
 
-    manager = CollectorManager(celery_app=None)  # type: ignore[arg-type]
+    manager = CollectorManager(celery_app=None)  # pyright: ignore[reportArgumentType]
     with (
         patch.object(MessageCollector, "start", crash),
         patch.object(MessageCollector, "close", AsyncMock()),
@@ -238,7 +238,7 @@ async def test_a_crashed_collector_is_closed_before_its_restart(db_session):
     async def close(self):
         events.append(("close", id(self)))
 
-    manager = CollectorManager(celery_app=None)  # type: ignore[arg-type]
+    manager = CollectorManager(celery_app=None)  # pyright: ignore[reportArgumentType]
     with (
         patch.object(MessageCollector, "start", crash),
         patch.object(MessageCollector, "close", close),

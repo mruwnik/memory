@@ -279,6 +279,23 @@ def slack_api_base_url(app: SlackApp) -> str:
     return app.api_base_url
 
 
+# auth.revoke answers with these for a token that no longer works anyway.
+DEAD_TOKEN_ERRORS = frozenset({"token_revoked", "invalid_auth", "account_inactive", "not_authed"})
+
+
+def revoke_slack_token(client: SlackClient) -> bool:
+    """Ask Slack to revoke the client's token; whether it is dead now."""
+    try:
+        with client:
+            client.call("auth.revoke")
+    except SlackAPIError as e:
+        return e.error in DEAD_TOKEN_ERRORS
+    except (httpx.HTTPError, ValueError):
+        logger.warning("Slack token revoke failed to reach the API")
+        return False
+    return True
+
+
 def slack_client_for(
     credentials: SlackUserCredentials, rate_limit_retries: int = MAX_RATE_LIMIT_RETRIES
 ) -> SlackClient:

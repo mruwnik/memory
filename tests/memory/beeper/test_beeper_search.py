@@ -5,10 +5,10 @@ import pytest
 
 from memory.api.MCP.servers.core import count_items, list_items
 from memory.api.search.bm25 import run_bm25_query
-from memory.api.search.embeddings import search_chunks
+from memory.api.search.embeddings import vector_scores
 from memory.api.search.types import SearchFilters
 from memory.beeper import ingest
-from memory.common import beeper, extract
+from memory.common import beeper
 from memory.common.db.models import BeeperChat, BeeperNetwork, Chunk
 from memory.common.db.models.source_items import BeeperMessage
 from tests.conftest import mcp_auth_context
@@ -90,11 +90,11 @@ def source_ids(db_session, chunk_ids) -> set[int]:
 )
 async def test_search_filters_by_network_and_chat(db_session, chats, filters, expected):
     wanted = {chats[name].id for name in expected}
-    query = extract.extract_text(TEXT, skip_summary=True)
+    query = [TEXT]
 
     admin_filters = SearchFilters(**filters, access_filter=None)
 
-    vector_hits = await search_chunks(query, {"message"}, limit=20, min_score=0, filters=admin_filters)
+    vector_hits = await vector_scores(query, {"message"}, limit=20, min_score=0, filters=admin_filters)
     bm25_hits = run_bm25_query("family dinner saturday", {"message"}, 20, admin_filters)
 
     assert source_ids(db_session, vector_hits) == wanted

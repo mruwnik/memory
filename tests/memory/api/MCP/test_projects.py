@@ -1,40 +1,54 @@
 """Tests for Projects MCP tools with access control."""
 
-from datetime import datetime, timedelta
-from unittest.mock import MagicMock, patch
+import contextlib
+import threading
 import uuid
+from contextlib import contextmanager
+from datetime import datetime, timedelta, timezone
+from unittest.mock import MagicMock, Mock, patch
 
 import pytest
-from fastmcp.server.auth.auth import AccessToken  # type: ignore[reportPrivateImportUsage]
+from fastmcp.server.auth.auth import AccessToken
 
-from memory.common.db.models import Person, Team, HumanUser, UserSession
-from memory.common.db.models.users import hash_token
-from memory.common.db.models.sources import GithubRepo, Project, team_members, project_teams
+from memory.api.MCP.error_middleware import EXPECTED_ERRORS
+from memory.api.MCP.servers.projects import delete, fetch, list_all, upsert
+from memory.common.access_control import user_can_administer_project
 from memory.common.db import connection as db_connection
+from memory.common.db.models import (
+    GithubItem,
+    HumanUser,
+    Person,
+    Project,
+    SourceItem,
+    Team,
+    UserSession,
+)
+from memory.common.db.models.sources import (
+    GithubAccount,
+    GithubRepo,
+    project_teams,
+    team_members,
+)
+from memory.common.db.models.users import hash_token
+from memory.common.github import GithubClient, GithubCredentials, GithubRateLimited
+from memory.common.project import creation
+from memory.common.project.client import ensure_github_repo
+from memory.common.project.errors import (
+    MilestoneMissingError,
+    MilestoneNotFoundOnGithubError,
+    ProjectAccessDeniedError,
+    RepoArchivedError,
+    RepoMissingError,
+)
+from memory.common.project.sync import refresh_from_github
+from tests.conftest import unique_sha256
 
 
-@pytest.fixture(autouse=True)
-def reset_db_cache():
-    """Reset the cached database engine between tests."""
-    db_connection._engine = None
-    db_connection._session_factory = None
-    yield
-    db_connection._engine = None
-    db_connection._session_factory = None
-
-
-@pytest.fixture
-def admin_user(db_session):
-    """Create an admin user with superadmin scope."""
-    user = HumanUser(
-        name="Admin User",
-        email="admin@example.com",
-        password_hash="bcrypt_hash_placeholder",
-        scopes=["*"],  # Admin scope
-    )
-    db_session.add(user)
-    db_session.commit()
-    return user
+async def refusal(call) -> str:
+    """The message of the refusal `call` raises, which the error middleware passes to the client."""
+    with pytest.raises(EXPECTED_ERRORS) as e:
+        await call
+    return str(e.value)
 
 
 @pytest.fixture
@@ -49,32 +63,6 @@ def regular_user(db_session):
     db_session.add(user)
     db_session.commit()
     return user
-
-
-@pytest.fixture
-def user_session(db_session, regular_user):
-    """Create a user session for the regular user."""
-    session = UserSession(
-        token="test-session-token",
-        user_id=regular_user.id,
-        expires_at=datetime.now() + timedelta(days=1),
-    )
-    db_session.add(session)
-    db_session.commit()
-    return session
-
-
-@pytest.fixture
-def admin_session(db_session, admin_user):
-    """Create a user session for the admin user."""
-    session = UserSession(
-        token="admin-session-token",
-        user_id=admin_user.id,
-        expires_at=datetime.now() + timedelta(days=1),
-    )
-    db_session.add(session)
-    db_session.commit()
-    return session
 
 
 @pytest.fixture
@@ -183,7 +171,6 @@ async def test_project_list_access_control(
     use_admin, expected_min_count, must_include, must_exclude
 ):
     """Test that project_list respects access control."""
-    from memory.api.MCP.servers.projects import list_all
 
     session_id = admin_session.token if use_admin else user_session.token
     mock_token = make_mock_access_token(session_id)
@@ -204,9 +191,60 @@ async def test_project_list_access_control(
 
 
 @pytest.mark.asyncio
+async def test_project_list_pages_are_disjoint_when_titles_repeat(db_session, admin_session):
+    """Every milestone is a project, so titles like "Sprint 3" repeat across repos."""
+
+    ids = [-301, -302, -303, -304, -305, -306]
+    db_session.add_all([Project(id=i, title="Sprint 3", state="open") for i in ids])
+    db_session.commit()
+
+    with (
+        patch("memory.api.MCP.access.get_access_token", return_value=make_mock_access_token(admin_session.token)),
+        patch("memory.api.MCP.servers.projects.make_session") as mock_make_session,
+    ):
+        mock_make_session.return_value.__enter__.return_value = db_session
+        pages = [await get_fn(list_all)(search="Sprint 3", limit=2, offset=o) for o in (0, 2, 4)]
+
+    assert [p["id"] for page in pages for p in page["projects"]] == sorted(ids)
+
+
+@pytest.mark.asyncio
+async def test_project_list_search_takes_wildcards_literally(db_session, admin_session):
+    db_session.add_all([Project(id=-311, title="100% done", state="open"), Project(id=-312, title="Other", state="open")])
+    db_session.commit()
+
+    with (
+        patch("memory.api.MCP.access.get_access_token", return_value=make_mock_access_token(admin_session.token)),
+        patch("memory.api.MCP.servers.projects.make_session") as mock_make_session,
+    ):
+        mock_make_session.return_value.__enter__.return_value = db_session
+        found = await get_fn(list_all)(search="%")
+
+    assert [p["id"] for p in found["projects"]] == [-311]
+
+
+@pytest.mark.asyncio
+async def test_project_tree_counts_and_pages_root_nodes(db_session, admin_session):
+    db_session.add_all([
+        Project(id=-321, title="Tree A", state="open"),
+        Project(id=-322, title="Tree A child", state="open", parent_id=-321),
+        Project(id=-323, title="Tree B", state="open"),
+    ])
+    db_session.commit()
+
+    with (
+        patch("memory.api.MCP.access.get_access_token", return_value=make_mock_access_token(admin_session.token)),
+        patch("memory.api.MCP.servers.projects.make_session") as mock_make_session,
+    ):
+        mock_make_session.return_value.__enter__.return_value = db_session
+        page = await get_fn(list_all)(search="Tree", as_tree=True, limit=1)
+
+    assert ([n["id"] for n in page["tree"]], page["count"], page["total"]) == ([-321], 1, 2)
+
+
+@pytest.mark.asyncio
 async def test_project_list_filter_by_state(db_session, user_session, teams_and_projects):
     """Test filtering projects by state."""
-    from memory.api.MCP.servers.projects import list_all
 
     mock_token = make_mock_access_token(user_session.token)
 
@@ -226,7 +264,6 @@ async def test_project_list_filter_by_state(db_session, user_session, teams_and_
 @pytest.mark.asyncio
 async def test_project_list_filter_by_parent(db_session, user_session, teams_and_projects):
     """Test filtering projects by parent_id."""
-    from memory.api.MCP.servers.projects import list_all
 
     mock_token = make_mock_access_token(user_session.token)
 
@@ -246,17 +283,15 @@ async def test_project_list_filter_by_parent(db_session, user_session, teams_and
 @pytest.mark.asyncio
 async def test_project_list_unauthenticated(db_session):
     """Unauthenticated requests should return an error."""
-    from memory.api.MCP.servers.projects import list_all
 
     with (
         patch("memory.api.MCP.access.get_access_token", return_value=None),
         patch("memory.api.MCP.servers.projects.make_session") as mock_make_session,
     ):
         mock_make_session.return_value.__enter__.return_value = db_session
-        result = await get_fn(list_all)()
+        error = await refusal(get_fn(list_all)())
 
-    assert "error" in result
-    assert "Not authenticated" in result["error"]
+    assert "Not authenticated" in error
 
 
 # =============================================================================
@@ -277,7 +312,6 @@ async def test_project_get_access_control_success(
     use_admin, project_id
 ):
     """Test that project_get grants access to authorized projects."""
-    from memory.api.MCP.servers.projects import fetch
 
     session_id = admin_session.token if use_admin else user_session.token
     mock_token = make_mock_access_token(session_id)
@@ -298,7 +332,6 @@ async def test_project_get_access_control_denied(
     db_session, user_session, teams_and_projects
 ):
     """Test that project_get denies access to projects the user cannot see."""
-    from memory.api.MCP.servers.projects import fetch
 
     mock_token = make_mock_access_token(user_session.token)
 
@@ -307,16 +340,14 @@ async def test_project_get_access_control_denied(
         patch("memory.api.MCP.servers.projects.make_session") as mock_make_session,
     ):
         mock_make_session.return_value.__enter__.return_value = db_session
-        result = await get_fn(fetch)(-3)
+        error = await refusal(get_fn(fetch)(-3))
 
-    assert "error" in result
-    assert "Project not found" in result["error"]
+    assert "Project not found" in error
 
 
 @pytest.mark.asyncio
 async def test_project_get_includes_teams(db_session, user_session, teams_and_projects):
     """project_get should include teams when include_teams=True."""
-    from memory.api.MCP.servers.projects import fetch
 
     mock_token = make_mock_access_token(user_session.token)
 
@@ -336,7 +367,6 @@ async def test_project_get_includes_teams(db_session, user_session, teams_and_pr
 @pytest.mark.asyncio
 async def test_project_get_children_count(db_session, user_session, teams_and_projects):
     """project_get should return children_count."""
-    from memory.api.MCP.servers.projects import fetch
 
     mock_token = make_mock_access_token(user_session.token)
 
@@ -359,7 +389,6 @@ async def test_project_get_children_count(db_session, user_session, teams_and_pr
 @pytest.mark.asyncio
 async def test_project_create_requires_non_empty_team_ids(db_session, user_session, teams_and_projects):
     """project_create should require a non-empty team_ids list."""
-    from memory.api.MCP.servers.projects import upsert
 
     mock_token = make_mock_access_token(user_session.token)
 
@@ -368,16 +397,14 @@ async def test_project_create_requires_non_empty_team_ids(db_session, user_sessi
         patch("memory.api.MCP.servers.projects.make_session") as mock_make_session,
     ):
         mock_make_session.return_value.__enter__.return_value = db_session
-        result = await get_fn(upsert)("New Project", team_ids=[])
+        error = await refusal(get_fn(upsert)("New Project", team_ids=[]))
 
-    assert "error" in result
-    assert "non-empty" in result["error"].lower()
+    assert "non-empty" in error.lower()
 
 
 @pytest.mark.asyncio
 async def test_project_create_validates_team_ids(db_session, user_session, teams_and_projects):
     """project_create should validate that team_ids exist."""
-    from memory.api.MCP.servers.projects import upsert
 
     mock_token = make_mock_access_token(user_session.token)
 
@@ -386,10 +413,9 @@ async def test_project_create_validates_team_ids(db_session, user_session, teams
         patch("memory.api.MCP.servers.projects.make_session") as mock_make_session,
     ):
         mock_make_session.return_value.__enter__.return_value = db_session
-        result = await get_fn(upsert)("New Project", team_ids=[99999])
+        error = await refusal(get_fn(upsert)("New Project", team_ids=[99999]))
 
-    assert "error" in result
-    assert "invalid" in result["error"].lower() or "do not exist" in result["error"].lower()
+    assert "invalid" in error.lower() or "do not exist" in error.lower()
 
 
 @pytest.mark.asyncio
@@ -397,7 +423,6 @@ async def test_project_create_requires_team_access_for_non_admin(
     db_session, user_session, teams_and_projects
 ):
     """Non-admin users can only create projects with teams they belong to."""
-    from memory.api.MCP.servers.projects import upsert
 
     mock_token = make_mock_access_token(user_session.token)
     team_gamma_id = teams_and_projects["team_gamma"].id
@@ -407,16 +432,14 @@ async def test_project_create_requires_team_access_for_non_admin(
         patch("memory.api.MCP.servers.projects.make_session") as mock_make_session,
     ):
         mock_make_session.return_value.__enter__.return_value = db_session
-        result = await get_fn(upsert)("New Project", team_ids=[team_gamma_id])
+        error = await refusal(get_fn(upsert)("New Project", team_ids=[team_gamma_id]))
 
-    assert "error" in result
-    assert "access" in result["error"].lower()
+    assert "access" in error.lower()
 
 
 @pytest.mark.asyncio
 async def test_project_create_success(db_session, user_session, teams_and_projects):
     """Successful project creation with valid team_ids."""
-    from memory.api.MCP.servers.projects import upsert
 
     mock_token = make_mock_access_token(user_session.token)
     team_alpha_id = teams_and_projects["team_alpha"].id
@@ -444,7 +467,6 @@ async def test_project_create_success(db_session, user_session, teams_and_projec
 @pytest.mark.asyncio
 async def test_project_create_admin_can_use_any_team(db_session, admin_session, teams_and_projects):
     """Admin can create projects with any team."""
-    from memory.api.MCP.servers.projects import upsert
 
     mock_token = make_mock_access_token(admin_session.token)
     team_gamma_id = teams_and_projects["team_gamma"].id
@@ -472,7 +494,6 @@ async def test_project_update_access_control(
     db_session, user_session, teams_and_projects
 ):
     """Test that project_update respects access control."""
-    from memory.api.MCP.servers.projects import upsert as project_upsert
 
     mock_token = make_mock_access_token(user_session.token)
 
@@ -482,16 +503,14 @@ async def test_project_update_access_control(
     ):
         mock_make_session.return_value.__enter__.return_value = db_session
         # Try to update inaccessible project
-        result = await get_fn(project_upsert)(title="Updated Title", project_id=-3)
+        error = await refusal(get_fn(upsert)(title="Updated Title", project_id=-3))
 
-    assert "error" in result
-    assert "Project not found" in result["error"]
+    assert "Project not found" in error
 
 
 @pytest.mark.asyncio
 async def test_project_update_success(db_session, user_session, teams_and_projects):
     """A team lead updates their project."""
-    from memory.api.MCP.servers.projects import upsert as project_upsert
 
     mock_token = make_mock_access_token(user_session.token)
 
@@ -500,7 +519,7 @@ async def test_project_update_success(db_session, user_session, teams_and_projec
         patch("memory.api.MCP.servers.projects.make_session") as mock_make_session,
     ):
         mock_make_session.return_value.__enter__.return_value = db_session
-        result = await get_fn(project_upsert)(title="Updated Title", project_id=-2, description="Updated desc")
+        result = await get_fn(upsert)(title="Updated Title", project_id=-2, description="Updated desc")
 
     assert result.get("success") is True, f"Expected success, got: {result}"
     assert result["project"]["title"] == "Updated Title"
@@ -510,7 +529,6 @@ async def test_project_update_success(db_session, user_session, teams_and_projec
 @pytest.mark.asyncio
 async def test_project_update_clear_parent(db_session, admin_session, teams_and_projects):
     """project_update with clear_parent=True removes the parent."""
-    from memory.api.MCP.servers.projects import upsert as project_upsert
 
     mock_token = make_mock_access_token(admin_session.token)
 
@@ -519,7 +537,7 @@ async def test_project_update_clear_parent(db_session, admin_session, teams_and_
         patch("memory.api.MCP.servers.projects.make_session") as mock_make_session,
     ):
         mock_make_session.return_value.__enter__.return_value = db_session
-        result = await get_fn(project_upsert)(title="Child Project", project_id=-4, clear_parent=True)
+        result = await get_fn(upsert)(title="Child Project", project_id=-4, clear_parent=True)
 
     assert result.get("success") is True
     assert result["project"]["parent_id"] is None
@@ -528,7 +546,6 @@ async def test_project_update_clear_parent(db_session, admin_session, teams_and_
 @pytest.mark.asyncio
 async def test_project_update_prevents_circular_parent(db_session, admin_session, teams_and_projects):
     """project_update should prevent circular parent references."""
-    from memory.api.MCP.servers.projects import upsert as project_upsert
 
     mock_token = make_mock_access_token(admin_session.token)
 
@@ -538,10 +555,9 @@ async def test_project_update_prevents_circular_parent(db_session, admin_session
     ):
         mock_make_session.return_value.__enter__.return_value = db_session
         # Try to make parent (-1) a child of its child (-4)
-        result = await get_fn(project_upsert)(title="Project One", project_id=-1, parent_id=-4)
+        error = await refusal(get_fn(upsert)(title="Project One", project_id=-1, parent_id=-4))
 
-    assert "error" in result
-    assert "circular" in result["error"].lower()
+    assert "circular" in error.lower()
 
 
 def test_circular_parent_walk_terminates_on_orphan_cycle():
@@ -553,7 +569,6 @@ def test_circular_parent_walk_terminates_on_orphan_cycle():
     state the loop reads: a chain of objects with `.parent_id`, and a
     `session.get(Project, id)` that returns them.
     """
-    from unittest.mock import MagicMock
 
     # Build the cycle: A(id=-50, parent=-52), B(id=-51, parent=-50), C(id=-52, parent=-51)
     a = MagicMock(id=-50, parent_id=-52)
@@ -609,8 +624,6 @@ async def test_project_update_detects_orphan_cycle_in_existing_data(
     *any* upsert pointing into it. Now we track every ancestor visited
     and bail on a repeat.
     """
-    from memory.api.MCP.servers.projects import upsert as project_upsert
-    from memory.common.db.models import Project
 
     # Create a cycle in raw rows: A→B→C→A (none of these is project -1).
     project_a = Project(id=-50, title="Cycle A", state="open")
@@ -630,12 +643,11 @@ async def test_project_update_detects_orphan_cycle_in_existing_data(
         patch("memory.api.MCP.servers.projects.make_session") as mock_make_session,
     ):
         mock_make_session.return_value.__enter__.return_value = db_session
-        result = await get_fn(project_upsert)(
+        error = await refusal(get_fn(upsert)(
             title="Project One", project_id=-1, parent_id=-52
-        )
+        ))
 
-    assert "error" in result
-    err = result["error"].lower()
+    err = error.lower()
     # Either the cycle-detection or depth-cap message is acceptable; both
     # are non-hang outcomes which is the regression we care about.
     assert "circular" in err or "too deep" in err
@@ -649,7 +661,6 @@ async def test_project_update_detects_orphan_cycle_in_existing_data(
 @pytest.mark.asyncio
 async def test_project_delete_access_control(db_session, user_session, teams_and_projects):
     """Test that project_delete respects access control."""
-    from memory.api.MCP.servers.projects import delete
 
     mock_token = make_mock_access_token(user_session.token)
 
@@ -658,16 +669,14 @@ async def test_project_delete_access_control(db_session, user_session, teams_and
         patch("memory.api.MCP.servers.projects.make_session") as mock_make_session,
     ):
         mock_make_session.return_value.__enter__.return_value = db_session
-        result = await get_fn(delete)(-3)
+        error = await refusal(get_fn(delete)(-3))
 
-    assert "error" in result
-    assert "Project not found" in result["error"]
+    assert "Project not found" in error
 
 
 @pytest.mark.asyncio
 async def test_project_delete_success(db_session, user_session, teams_and_projects):
     """Successful project deletion."""
-    from memory.api.MCP.servers.projects import delete
 
     mock_token = make_mock_access_token(user_session.token)
 
@@ -683,6 +692,35 @@ async def test_project_delete_success(db_session, user_session, teams_and_projec
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "force, expectation, remaining",
+    [
+        (False, pytest.raises(ValueError, match=r"still holds content \(source_item: 1\)"), 1),
+        (True, contextlib.nullcontext(), 0),
+    ],
+)
+async def test_project_delete_with_content_needs_force(
+    db_session, user_session, teams_and_projects, force, expectation, remaining
+):
+    """Deleting a project unlinks everything filed in it, out of its teams' reach."""
+
+    item = SourceItem(modality="text", sha256=unique_sha256("project"), content="x", project_id=-2)
+    db_session.add(item)
+    db_session.commit()
+
+    with (
+        patch("memory.api.MCP.access.get_access_token", return_value=make_mock_access_token(user_session.token)),
+        patch("memory.api.MCP.servers.projects.make_session") as mock_make_session,
+    ):
+        mock_make_session.return_value.__enter__.return_value = db_session
+        with expectation:
+            await get_fn(delete)(-2, force=force)
+
+    db_session.expire_all()
+    assert db_session.query(Project).filter(Project.id == -2).count() == remaining
+
+
+@pytest.mark.asyncio
 async def test_project_delete_rejects_bare_member(
     db_session, user_session, teams_and_projects
 ):
@@ -693,7 +731,6 @@ async def test_project_delete_rejects_bare_member(
     the project. The new authority check requires lead/admin on a current
     team (or global admin scope).
     """
-    from memory.api.MCP.servers.projects import delete
 
     # regular_user is a `member` on team_alpha which owns project_one (-1).
     # That gives read access but not authority to delete.
@@ -703,10 +740,9 @@ async def test_project_delete_rejects_bare_member(
         patch("memory.api.MCP.servers.projects.make_session") as mock_make_session,
     ):
         mock_make_session.return_value.__enter__.return_value = db_session
-        result = await get_fn(delete)(-1)
+        error = await refusal(get_fn(delete)(-1))
 
-    assert "error" in result
-    assert "Forbidden" in result["error"] or "lead or admin" in result["error"]
+    assert "Forbidden" in error or "lead or admin" in error
     # The project must NOT have been deleted.
     db_session.expire_all()
     assert (
@@ -719,7 +755,6 @@ async def test_project_delete_allowed_for_admin_scope(
     db_session, admin_session, teams_and_projects
 ):
     """Global admin scope must keep the bypass — admins can delete any project."""
-    from memory.api.MCP.servers.projects import delete
 
     mock_token = make_mock_access_token(admin_session.token)
     with (
@@ -743,7 +778,6 @@ async def test_project_upsert_rejects_team_replacement_by_bare_member(
     `member`/`contributor` role. Wholesale-replacing the team list is the
     hijack vector — kicks every other team off the project.
     """
-    from memory.api.MCP.servers.projects import upsert as project_upsert
 
     # project_one (-1) has team_alpha. regular_user is `member` on team_alpha
     # — read access yes, administer authority no.
@@ -755,12 +789,11 @@ async def test_project_upsert_rejects_team_replacement_by_bare_member(
         patch("memory.api.MCP.servers.projects.make_session") as mock_make_session,
     ):
         mock_make_session.return_value.__enter__.return_value = db_session
-        result = await get_fn(project_upsert)(
+        error = await refusal(get_fn(upsert)(
             project_id=-1, team_ids=[team_alpha_id]
-        )
+        ))
 
-    assert "error" in result
-    err = result["error"].lower()
+    err = error.lower()
     assert "forbidden" in err or "lead or admin" in err
 
     # Team list must be unchanged.
@@ -779,7 +812,6 @@ async def test_project_upsert_team_replacement_allowed_for_lead(
     list. regular_user is `lead` on team_beta (project_two), so they can
     administer project_two.
     """
-    from memory.api.MCP.servers.projects import upsert as project_upsert
 
     team_beta_id = teams_and_projects["team_beta"].id
 
@@ -789,14 +821,9 @@ async def test_project_upsert_team_replacement_allowed_for_lead(
         patch("memory.api.MCP.servers.projects.make_session") as mock_make_session,
     ):
         mock_make_session.return_value.__enter__.return_value = db_session
-        result = await get_fn(project_upsert)(
-            project_id=-2, team_ids=[team_beta_id]
-        )
+        result = await get_fn(upsert)(project_id=-2, team_ids=[team_beta_id])
 
-    # Should not be the new "Forbidden" error — the lead is authorised.
-    if "error" in result:
-        assert "Forbidden" not in result["error"]
-        assert "lead or admin" not in result["error"]
+    assert result["success"]
 
 
 @pytest.mark.parametrize(
@@ -818,9 +845,7 @@ async def test_project_upsert_team_replacement_allowed_for_lead(
 )
 def test_user_can_administer_project_unit(scopes, project_role, expected):
     """Pure-unit test of the role gate: admin scope OR manager/admin project role."""
-    from unittest.mock import patch
 
-    from memory.common.access_control import user_can_administer_project
 
     user = MagicMock()
     user.scopes = scopes
@@ -844,7 +869,6 @@ async def test_project_tree_access_control(
     db_session, user_session, admin_session, teams_and_projects
 ):
     """Test that project_tree respects access control."""
-    from memory.api.MCP.servers.projects import list_all as project_list_all
 
     mock_token = make_mock_access_token(user_session.token)
 
@@ -853,7 +877,7 @@ async def test_project_tree_access_control(
         patch("memory.api.MCP.servers.projects.make_session") as mock_make_session,
     ):
         mock_make_session.return_value.__enter__.return_value = db_session
-        result = await get_fn(project_list_all)(as_tree=True)
+        result = await get_fn(list_all)(as_tree=True)
 
     assert "tree" in result
     # Regular user should not see Project Three
@@ -873,7 +897,6 @@ async def test_project_tree_access_control(
 @pytest.mark.asyncio
 async def test_project_tree_nesting(db_session, user_session, teams_and_projects):
     """Test that project_tree correctly nests children."""
-    from memory.api.MCP.servers.projects import list_all as project_list_all
 
     mock_token = make_mock_access_token(user_session.token)
 
@@ -882,7 +905,7 @@ async def test_project_tree_nesting(db_session, user_session, teams_and_projects
         patch("memory.api.MCP.servers.projects.make_session") as mock_make_session,
     ):
         mock_make_session.return_value.__enter__.return_value = db_session
-        result = await get_fn(project_list_all)(as_tree=True)
+        result = await get_fn(list_all)(as_tree=True)
 
     assert "tree" in result
     # Find Project One and verify Child Project is nested under it
@@ -929,7 +952,6 @@ def github_user_session(db_session, github_user):
 @pytest.fixture
 def github_account(db_session, github_user):
     """Create a GitHub account for testing repo-level projects."""
-    from memory.common.db.models.sources import GithubAccount
 
     account = GithubAccount(
         user_id=github_user.id,
@@ -946,7 +968,6 @@ def github_account(db_session, github_user):
 @pytest.fixture
 def github_repo(db_session, github_account):
     """Create a GithubRepo for testing."""
-    from memory.common.db.models.sources import GithubRepo
 
     repo = GithubRepo(
         account_id=github_account.id,
@@ -967,7 +988,6 @@ async def test_repo_project_create_with_existing_repo(
     db_session, github_user_session, teams_and_projects, github_repo
 ):
     """Creating a repo-level project with an existing tracked repo."""
-    from memory.api.MCP.servers.projects import upsert
 
     mock_token = make_mock_access_token(github_user_session.token)
     team_alpha_id = teams_and_projects["team_alpha"].id
@@ -1000,7 +1020,6 @@ async def test_repo_project_create_with_title_override(
     db_session, github_user_session, teams_and_projects, github_repo
 ):
     """Creating a repo-level project with a custom title."""
-    from memory.api.MCP.servers.projects import upsert
 
     mock_token = make_mock_access_token(github_user_session.token)
     team_alpha_id = teams_and_projects["team_alpha"].id
@@ -1030,7 +1049,6 @@ async def test_repo_project_requires_create_repo_flag_for_untracked(
     db_session, github_user_session, teams_and_projects, github_account
 ):
     """Repo must exist or create_repo=True must be set."""
-    from memory.api.MCP.servers.projects import upsert
 
     mock_token = make_mock_access_token(github_user_session.token)
     team_alpha_id = teams_and_projects["team_alpha"].id
@@ -1051,15 +1069,14 @@ async def test_repo_project_requires_create_repo_flag_for_untracked(
         mock_get_client.return_value = (mock_client, None)  # No tracked repo in DB
         mock_get_client_helpers.return_value = (mock_client, None)
 
-        result = await get_fn(upsert)(
+        error = await refusal(get_fn(upsert)(
             repo="neworg/newrepo",
             team_ids=[team_alpha_id],
             create_repo=False,  # Don't create
-        )
+        ))
 
-    assert "error" in result
-    assert "not found" in result["error"].lower()
-    assert "create_repo=True" in result["error"]
+    assert "not found" in error.lower()
+    assert "create_repo=True" in error
 
 
 @pytest.mark.asyncio
@@ -1067,8 +1084,6 @@ async def test_repo_project_with_create_repo_flag(
     db_session, github_user_session, teams_and_projects, github_account
 ):
     """Creating a repo-level project with create_repo=True creates the repo on GitHub."""
-    from memory.api.MCP.servers.projects import upsert
-    from memory.common.db.models.sources import GithubRepo
 
     mock_token = make_mock_access_token(github_user_session.token)
     team_alpha_id = teams_and_projects["team_alpha"].id
@@ -1115,8 +1130,6 @@ async def test_repo_project_idempotent_update(
     db_session, github_user_session, teams_and_projects, github_repo
 ):
     """Calling upsert on existing repo-level project updates it."""
-    from memory.api.MCP.servers.projects import upsert
-    from memory.common.db.models.sources import Project, project_teams
 
     mock_token = make_mock_access_token(github_user_session.token)
     team_alpha_id = teams_and_projects["team_alpha"].id
@@ -1148,6 +1161,7 @@ async def test_repo_project_idempotent_update(
         patch("memory.api.MCP.access.get_access_token", return_value=mock_token),
         patch("memory.api.MCP.servers.projects.make_session") as mock_make_session,
         patch("memory.api.MCP.servers.projects.get_github_client") as mock_get_client,
+        patch("memory.api.MCP.servers.projects.account_client", return_value=mock_client),
     ):
         mock_make_session.return_value.__enter__.return_value = db_session
         mock_get_client.return_value = (mock_client, github_repo)
@@ -1175,8 +1189,6 @@ async def test_milestone_project_with_create_repo(
     db_session, github_user_session, teams_and_projects, github_account
 ):
     """Creating milestone project with create_repo=True creates repo first."""
-    from memory.api.MCP.servers.projects import upsert
-    from memory.common.db.models.sources import GithubRepo
 
     mock_token = make_mock_access_token(github_user_session.token)
     team_alpha_id = teams_and_projects["team_alpha"].id
@@ -1217,6 +1229,7 @@ async def test_milestone_project_with_create_repo(
             milestone="v1.0",
             team_ids=[team_alpha_id],
             create_repo=True,
+            create_milestone=True,
         )
 
     assert result.get("success") is True, f"Expected success, got: {result}"
@@ -1237,7 +1250,6 @@ async def test_milestone_project_with_create_repo(
 
 def test_ensure_github_repo_finds_existing(db_session, github_account, github_repo):
     """ensure_github_repo returns existing tracking entry."""
-    from memory.common.project.client import ensure_github_repo
 
     mock_client = MagicMock()
 
@@ -1262,7 +1274,6 @@ def test_ensure_github_repo_creates_tracking_for_existing_github_repo(
     db_session, github_account
 ):
     """ensure_github_repo creates tracking entry for repo that exists on GitHub."""
-    from memory.common.project.client import ensure_github_repo
 
     mock_client = MagicMock()
     mock_client.fetch_repository_info.return_value = {
@@ -1292,7 +1303,6 @@ def test_ensure_github_repo_returns_none_when_not_found_and_no_create(
     db_session, github_account
 ):
     """ensure_github_repo returns None if repo doesn't exist and create_if_missing=False."""
-    from memory.common.project.client import ensure_github_repo
 
     mock_client = MagicMock()
     mock_client.fetch_repository_info.return_value = None  # Not found
@@ -1314,7 +1324,6 @@ def test_ensure_github_repo_returns_none_when_not_found_and_no_create(
 
 def test_ensure_github_repo_creates_repo_when_missing(db_session, github_account):
     """ensure_github_repo creates repo on GitHub when create_if_missing=True."""
-    from memory.common.project.client import ensure_github_repo
 
     mock_client = MagicMock()
     mock_client.fetch_repository_info.return_value = None  # Not found initially
@@ -1357,7 +1366,6 @@ def test_ensure_github_repo_creates_repo_when_missing(db_session, github_account
 
 def test_github_client_fetch_repository_info():
     """Test GithubClient.fetch_repository_info."""
-    from memory.common.github import GithubClient, GithubCredentials
 
     mock_response = {
         "repository": {
@@ -1389,7 +1397,6 @@ def test_github_client_fetch_repository_info():
 
 def test_github_client_fetch_repository_info_not_found():
     """Test GithubClient.fetch_repository_info when repo doesn't exist."""
-    from memory.common.github import GithubClient, GithubCredentials
 
     with patch.object(GithubClient, "_graphql", return_value=({"repository": None}, None)):
         credentials = GithubCredentials(auth_type="pat", access_token="fake")
@@ -1401,8 +1408,6 @@ def test_github_client_fetch_repository_info_not_found():
 
 def test_github_client_create_repository():
     """Test GithubClient.create_repository."""
-    from memory.common.github import GithubClient, GithubCredentials
-    from unittest.mock import Mock
 
     mock_response = Mock()
     mock_response.ok = True
@@ -1437,7 +1442,6 @@ def test_github_client_create_repository():
 
 def test_github_client_ensure_repository_finds_existing():
     """Test GithubClient.ensure_repository when repo exists."""
-    from memory.common.github import GithubClient, GithubCredentials
 
     mock_repo_info = {
         "github_id": 12345,
@@ -1457,7 +1461,6 @@ def test_github_client_ensure_repository_finds_existing():
 
 def test_github_client_ensure_repository_creates_when_missing():
     """Test GithubClient.ensure_repository creates repo when missing."""
-    from memory.common.github import GithubClient, GithubCredentials
 
     mock_created_repo = {
         "github_id": 99999,
@@ -1480,6 +1483,21 @@ def test_github_client_ensure_repository_creates_when_missing():
     assert was_created is True
 
 
+def test_github_client_ensure_milestone_reuses_one_with_the_title():
+    """A retried create after a failure that came after GitHub made the milestone
+    attaches to it instead of making another."""
+    milestone = {"number": 3, "title": "v1.0", "github_id": 77, "state": "open"}
+    client = GithubClient(GithubCredentials(auth_type="pat", access_token="fake"))
+
+    with (
+        patch.object(client, "fetch_milestones", return_value=[milestone]),
+        patch.object(client, "create_milestone") as create,
+    ):
+        found, was_created = client.ensure_milestone("testorg", "testrepo", "v1.0")
+
+    assert (found, was_created, create.called) == ({**milestone, "description": None, "due_on": None}, False, False)
+
+
 # =============================================================================
 # GitHub milestone due_on sync tests
 # =============================================================================
@@ -1493,7 +1511,6 @@ def github_milestone_project(db_session):
     test isolation issues with shared fixtures (ObjectDeletedError when running
     tests in sequence).
     """
-    from memory.common.db.models.sources import GithubAccount, GithubRepo, project_teams
 
     unique_id = uuid.uuid4().hex[:8]
 
@@ -1573,32 +1590,35 @@ def github_milestone_project(db_session):
     db_session.commit()
 
     # Attach session_id to the project so tests can use it for auth
-    project._test_session_id = session.token  # type: ignore[attr-defined]
-    project._test_repo = repo  # type: ignore[attr-defined]
+    project._test_session_id = session.token  # pyright: ignore[reportAttributeAccessIssue]
+    project._test_repo = repo  # pyright: ignore[reportAttributeAccessIssue]
 
     return project
 
 
 @pytest.mark.asyncio
+# GitHub keeps a milestone's date in Pacific time, where midnight UTC is the day before.
+@pytest.mark.parametrize("due_date", ["2026-06-15T12:00:00+00:00", "2026-06-15T00:00:00+00:00"])
 async def test_update_github_project_due_on_syncs_to_milestone(
-    db_session, github_milestone_project
+    db_session, github_milestone_project, due_date
 ):
-    """Updating due_on on a GitHub-backed milestone project syncs to GitHub."""
-    from datetime import timezone as tz
-    from memory.api.MCP.servers.projects import upsert
+    """Updating due_on on a GitHub-backed milestone project sends GitHub noon UTC of
+    that day, off the event loop."""
 
     mock_token = make_mock_access_token(github_milestone_project._test_session_id)
-    due_date = "2026-06-15T12:00:00+00:00"
 
+    github_threads = []
     mock_github_client = MagicMock()
-    mock_github_client.update_milestone.return_value = {"number": 5, "due_on": due_date}
+    mock_github_client.update_milestone.side_effect = lambda **_: (
+        github_threads.append(threading.get_ident()) or {"number": 5, "due_on": due_date}
+    )
     mock_github_client.get_repo.return_value = {
         "archived": False,
         "id": 99999,
         "owner": {"login": "testorg"},
         "name": "testrepo",
     }
-    fixed_time = datetime(2026, 1, 1, tzinfo=tz.utc)
+    fixed_time = datetime(2026, 1, 1, tzinfo=timezone.utc)
     mock_github_client.fetch_milestone.return_value = {
         "github_id": 111,
         "number": 5,
@@ -1631,7 +1651,7 @@ async def test_update_github_project_due_on_syncs_to_milestone(
         )
 
     assert result.get("success") is True, f"Expected success, got: {result}"
-    assert result["project"]["due_on"] == "2026-06-15T12:00:00+00:00"
+    assert result["project"]["due_on"] == due_date
 
     # Verify update_milestone was called with correct args
     mock_github_client.update_milestone.assert_called_once_with(
@@ -1640,6 +1660,73 @@ async def test_update_github_project_due_on_syncs_to_milestone(
         milestone_number=5,
         due_on="2026-06-15T12:00:00Z",
     )
+    assert threading.get_ident() not in github_threads
+
+
+@pytest.mark.asyncio
+async def test_update_github_project_calls_github_outside_the_transaction(
+    db_session, github_milestone_project
+):
+    """Sync-on-mutate and the due-date push wait on GitHub; Postgres kills a
+    connection idle in a transaction for a minute."""
+
+    open_during = []
+
+    def recording(result):
+        return lambda *args, **kwargs: open_during.append(db_session.in_transaction()) or result
+
+    fixed_time = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    client = MagicMock()
+    client.get_repo.side_effect = recording({"archived": False})
+    client.fetch_milestone.side_effect = recording({
+        "github_id": 111, "number": 5, "title": "v1.0 Release", "description": None,
+        "state": "open", "due_on": None, "github_created_at": fixed_time,
+        "github_updated_at": fixed_time, "closed_at": None,
+    })
+    client.update_milestone.side_effect = recording({"number": 5})
+
+    # GithubClient is built, not looked up: an App account fetches its token then.
+    with (
+        patch(
+            "memory.api.MCP.access.get_access_token",
+            return_value=make_mock_access_token(github_milestone_project._test_session_id),
+        ),
+        patch("memory.api.MCP.servers.projects.make_session", lambda: contextlib.nullcontext(db_session)),
+        patch("memory.common.project.client.GithubClient", side_effect=recording(client)),
+    ):
+        result = await get_fn(upsert)(
+            project_id=github_milestone_project.id, due_on="2026-06-15T12:00:00+00:00"
+        )
+
+    assert result.get("success") is True, result
+    assert open_during == [False] * 5
+
+
+@pytest.mark.asyncio
+async def test_update_github_project_when_rate_limited_reports_it_and_keeps_the_repo(
+    db_session, github_milestone_project
+):
+    mock_github_client = MagicMock()
+    mock_github_client.get_repo.side_effect = GithubRateLimited(1800)
+    mock_github_client.fetch_milestone.side_effect = GithubRateLimited(1800)
+    lookup = (mock_github_client, github_milestone_project._test_repo)
+
+    with (
+        patch(
+            "memory.api.MCP.access.get_access_token",
+            return_value=make_mock_access_token(github_milestone_project._test_session_id),
+        ),
+        patch("memory.api.MCP.servers.projects.account_client", return_value=mock_github_client),
+        patch("memory.common.project.client.get_github_client", return_value=lookup),
+    ):
+        error = await refusal(get_fn(upsert)(
+            project_id=github_milestone_project.id, due_on="2026-06-15T12:00:00+00:00"
+        ))
+
+    assert "rate limit" in error
+    db_session.expire_all()
+    assert github_milestone_project.due_on is None
+    assert github_milestone_project._test_repo.active is True
 
 
 @pytest.mark.asyncio
@@ -1647,11 +1734,9 @@ async def test_update_github_project_clear_due_on_syncs_to_milestone(
     db_session, github_milestone_project
 ):
     """Clearing due_on on a GitHub-backed milestone project syncs null to GitHub."""
-    from datetime import timezone as tz
-    from memory.api.MCP.servers.projects import upsert
 
     # Set initial due date on the project
-    initial_due = datetime(2026, 3, 1, tzinfo=tz.utc)
+    initial_due = datetime(2026, 3, 1, tzinfo=timezone.utc)
     github_milestone_project.due_on = initial_due
     db_session.commit()
 
@@ -1665,7 +1750,7 @@ async def test_update_github_project_clear_due_on_syncs_to_milestone(
         "owner": {"login": "testorg"},
         "name": "testrepo",
     }
-    fixed_time = datetime(2026, 1, 1, tzinfo=tz.utc)
+    fixed_time = datetime(2026, 1, 1, tzinfo=timezone.utc)
     mock_github_client.fetch_milestone.return_value = {
         "github_id": 111,
         "number": 5,
@@ -1714,8 +1799,6 @@ async def test_update_github_project_due_on_fails_gracefully(
     db_session, github_milestone_project
 ):
     """When GitHub API fails to update milestone, the operation returns an error."""
-    from datetime import timezone as tz
-    from memory.api.MCP.servers.projects import upsert
 
     mock_token = make_mock_access_token(github_milestone_project._test_session_id)
     due_date = "2026-06-15T12:00:00+00:00"
@@ -1728,7 +1811,7 @@ async def test_update_github_project_due_on_fails_gracefully(
         "owner": {"login": "testorg"},
         "name": "testrepo",
     }
-    fixed_time = datetime(2026, 1, 1, tzinfo=tz.utc)
+    fixed_time = datetime(2026, 1, 1, tzinfo=timezone.utc)
     mock_github_client.fetch_milestone.return_value = {
         "github_id": 111,
         "number": 5,
@@ -1755,13 +1838,76 @@ async def test_update_github_project_due_on_fails_gracefully(
     ):
         mock_client_class.return_value = mock_github_client
 
-        result = await get_fn(upsert)(
+        error = await refusal(get_fn(upsert)(
             project_id=github_milestone_project.id,
             due_on=due_date,
-        )
+        ))
 
-    assert "error" in result
-    assert "Failed to update GitHub milestone" in result["error"]
+    assert "Failed to update GitHub milestone" in error
+
+
+def due_date_refusing_client(title: str) -> MagicMock:
+    """A GitHub client that knows milestone 7 as ``title`` and refuses every due-date change."""
+    fixed_time = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    milestone = {
+        "github_id": 555, "number": 7, "title": title, "description": None, "state": "open",
+        "due_on": None, "github_created_at": fixed_time, "github_updated_at": fixed_time, "closed_at": None,
+    }
+    client = MagicMock()
+    client.get_repo.return_value = {"archived": False, "id": 12345, "owner": {"login": "testorg"}, "name": "testrepo"}
+    client.ensure_milestone.return_value = (milestone, False)
+    client.fetch_milestone.return_value = milestone
+    client.update_milestone.return_value = None
+    return client
+
+
+@pytest.mark.asyncio
+async def test_a_refused_due_date_after_a_promote_saves_nothing(
+    db_session, github_user_session, teams_and_projects, github_repo
+):
+    project = Project(repo_id=github_repo.id, title="repo-level", state="open")
+    project.teams.append(teams_and_projects["team_alpha"])
+    db_session.add(project)
+    db_session.commit()
+    client = due_date_refusing_client("v2.0")
+
+    with (
+        patch("memory.api.MCP.access.get_access_token", return_value=make_mock_access_token(github_user_session.token)),
+        patch("memory.api.MCP.servers.projects.make_session", lambda: contextlib.nullcontext(db_session)),
+        patch("memory.api.MCP.servers.projects.get_github_client", return_value=(client, github_repo)),
+        patch("memory.common.project.client.GithubClient", return_value=client),
+    ):
+        error = await refusal(get_fn(upsert)(
+            project_id=project.id, milestone="v2.0", create_milestone=True, due_on="2026-06-15T12:00:00+00:00"
+        ))
+    db_session.rollback()
+
+    stored = db_session.get(Project, project.id)
+    assert "Failed to update GitHub milestone" in error
+    assert stored is not None
+    assert (stored.number, stored.github_id, stored.title, stored.due_on) == (None, None, "repo-level", None)
+
+
+@pytest.mark.asyncio
+async def test_a_refused_due_date_saves_neither_the_refresh_nor_other_edits(db_session, github_milestone_project):
+    client = due_date_refusing_client("Renamed on GitHub")
+
+    with (
+        patch(
+            "memory.api.MCP.access.get_access_token",
+            return_value=make_mock_access_token(github_milestone_project._test_session_id),
+        ),
+        patch("memory.api.MCP.servers.projects.make_session", lambda: contextlib.nullcontext(db_session)),
+        patch("memory.common.project.client.GithubClient", return_value=client),
+    ):
+        await refusal(get_fn(upsert)(
+            project_id=github_milestone_project.id, due_on="2026-06-15T12:00:00+00:00", doc_url="https://example.com/doc"
+        ))
+    db_session.rollback()
+
+    stored = db_session.get(Project, github_milestone_project.id)
+    assert stored is not None
+    assert (stored.title, stored.due_on, stored.doc_url) == ("v1.0 Release", None, None)
 
 
 @pytest.mark.asyncio
@@ -1769,8 +1915,6 @@ async def test_update_github_project_owner_does_not_call_github(
     db_session, github_milestone_project, teams_and_projects
 ):
     """Updating owner on a GitHub-backed project does NOT call GitHub API."""
-    from datetime import timezone as tz
-    from memory.api.MCP.servers.projects import upsert
 
     mock_token = make_mock_access_token(github_milestone_project._test_session_id)
     person = teams_and_projects["person1"]
@@ -1782,7 +1926,7 @@ async def test_update_github_project_owner_does_not_call_github(
         "owner": {"login": "testorg"},
         "name": "testrepo",
     }
-    fixed_time = datetime(2026, 1, 1, tzinfo=tz.utc)
+    fixed_time = datetime(2026, 1, 1, tzinfo=timezone.utc)
     mock_github_client.fetch_milestone.return_value = {
         "github_id": 111,
         "number": 5,
@@ -1820,15 +1964,22 @@ async def test_update_github_project_owner_does_not_call_github(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "sent",
+    [
+        "2026-06-15T08:00:00+00:00",
+        # The edit form sends the day it shows as midnight UTC.
+        "2026-06-15T00:00:00Z",
+        "2026-06-15T12:00:00+00:00",
+    ],
+)
 async def test_update_github_project_same_due_on_does_not_call_github(
-    db_session, github_milestone_project
+    db_session, github_milestone_project, sent
 ):
-    """Setting due_on to its current value does NOT call GitHub API."""
-    from datetime import timezone as tz
-    from memory.api.MCP.servers.projects import upsert
+    """Setting due_on to the day it already is does NOT call GitHub or move the stored time."""
 
-    # Set initial due date on the project
-    initial_due = datetime(2026, 6, 15, 12, 0, 0, tzinfo=tz.utc)
+    # GitHub's midnight Pacific
+    initial_due = datetime(2026, 6, 15, 8, 0, 0, tzinfo=timezone.utc)
     github_milestone_project.due_on = initial_due
     db_session.commit()
 
@@ -1841,7 +1992,7 @@ async def test_update_github_project_same_due_on_does_not_call_github(
         "owner": {"login": "testorg"},
         "name": "testrepo",
     }
-    fixed_time = datetime(2026, 1, 1, tzinfo=tz.utc)
+    fixed_time = datetime(2026, 1, 1, tzinfo=timezone.utc)
     mock_github_client.fetch_milestone.return_value = {
         "github_id": 111,
         "number": 5,
@@ -1870,11 +2021,11 @@ async def test_update_github_project_same_due_on_does_not_call_github(
 
         result = await get_fn(upsert)(
             project_id=github_milestone_project.id,
-            due_on="2026-06-15T12:00:00+00:00",
+            due_on=sent,
         )
 
     assert result.get("success") is True, f"Expected success, got: {result}"
-    # Verify update_milestone was NOT called (no change in due_on)
+    assert result["project"]["due_on"] == "2026-06-15T08:00:00+00:00"
     mock_github_client.update_milestone.assert_not_called()
 
 
@@ -1888,8 +2039,6 @@ async def test_update_rejects_clear_repo_and_repo_together(
     db_session, github_user_session, teams_and_projects, github_repo
 ):
     """clear_repo=True and repo=... together must error."""
-    from memory.api.MCP.servers.projects import upsert
-    from memory.common.db.models.sources import Project
 
     project = Project(
         repo_id=github_repo.id,
@@ -1909,14 +2058,13 @@ async def test_update_rejects_clear_repo_and_repo_together(
     ):
         mock_make_session.return_value.__enter__.return_value = db_session
 
-        result = await get_fn(upsert)(
+        error = await refusal(get_fn(upsert)(
             project_id=project.id,
             clear_repo=True,
             repo="testorg/testrepo",
-        )
+        ))
 
-    assert "error" in result
-    assert "clear_repo" in result["error"].lower()
+    assert "clear_repo" in error.lower()
 
 
 @pytest.mark.asyncio
@@ -1924,8 +2072,6 @@ async def test_update_rejects_clear_milestone_and_milestone_together(
     db_session, github_user_session, teams_and_projects, github_repo
 ):
     """clear_milestone=True and milestone=... together must error."""
-    from memory.api.MCP.servers.projects import upsert
-    from memory.common.db.models.sources import Project
 
     project = Project(
         repo_id=github_repo.id,
@@ -1945,14 +2091,13 @@ async def test_update_rejects_clear_milestone_and_milestone_together(
     ):
         mock_make_session.return_value.__enter__.return_value = db_session
 
-        result = await get_fn(upsert)(
+        error = await refusal(get_fn(upsert)(
             project_id=project.id,
             clear_milestone=True,
             milestone="v2.0",
-        )
+        ))
 
-    assert "error" in result
-    assert "clear_milestone" in result["error"].lower()
+    assert "clear_milestone" in error.lower()
 
 
 @pytest.mark.asyncio
@@ -1960,7 +2105,6 @@ async def test_detach_standalone_project_is_noop(
     db_session, user_session, teams_and_projects
 ):
     """clear_repo=True on a standalone project succeeds without changes."""
-    from memory.api.MCP.servers.projects import upsert
 
     project = teams_and_projects["project_two"]
     assert project.repo_id is None
@@ -1985,8 +2129,6 @@ async def test_detach_github_project_no_items_succeeds(
     db_session, github_user_session, teams_and_projects, github_repo
 ):
     """Detaching a GitHub-backed project with no linked items clears the link."""
-    from memory.api.MCP.servers.projects import upsert
-    from memory.common.db.models.sources import Project
 
     team = teams_and_projects["team_alpha"]
     project = Project(
@@ -2026,9 +2168,6 @@ async def test_detach_with_linked_items_refused_without_force(
     db_session, github_user_session, teams_and_projects, github_repo
 ):
     """Detach is refused when GithubItems point at the project."""
-    from memory.api.MCP.servers.projects import upsert
-    from memory.common.db.models.sources import Project
-    from memory.common.db.models import GithubItem
 
     team = teams_and_projects["team_alpha"]
     project = Project(
@@ -2070,14 +2209,13 @@ async def test_detach_with_linked_items_refused_without_force(
     ):
         mock_make_session.return_value.__enter__.return_value = db_session
 
-        result = await get_fn(upsert)(
+        error = await refusal(get_fn(upsert)(
             project_id=project.id,
             clear_repo=True,
-        )
+        ))
 
-    assert "error" in result
-    assert "linked items" in result["error"].lower() or "linked" in result["error"].lower()
-    assert "force" in result["error"].lower()
+    assert "linked items" in error.lower() or "linked" in error.lower()
+    assert "force" in error.lower()
 
 
 @pytest.mark.asyncio
@@ -2085,9 +2223,6 @@ async def test_detach_with_linked_items_succeeds_with_force(
     db_session, github_user_session, teams_and_projects, github_repo
 ):
     """Detach with force=True succeeds even with linked items."""
-    from memory.api.MCP.servers.projects import upsert
-    from memory.common.db.models.sources import Project
-    from memory.common.db.models import GithubItem
 
     team = teams_and_projects["team_alpha"]
     project = Project(
@@ -2145,8 +2280,6 @@ async def test_clear_milestone_demotes_to_repo_level(
     db_session, github_user_session, teams_and_projects, github_repo
 ):
     """clear_milestone clears github_id/number but keeps repo_id."""
-    from memory.api.MCP.servers.projects import upsert
-    from memory.common.db.models.sources import Project
 
     team = teams_and_projects["team_alpha"]
     project = Project(
@@ -2185,8 +2318,6 @@ async def test_clear_milestone_on_repo_level_is_noop(
     db_session, github_user_session, teams_and_projects, github_repo
 ):
     """clear_milestone on a repo-level project (no milestone) is a no-op."""
-    from memory.api.MCP.servers.projects import upsert
-    from memory.common.db.models.sources import Project
 
     team = teams_and_projects["team_alpha"]
     project = Project(
@@ -2223,9 +2354,6 @@ async def test_clear_milestone_with_linked_items_refused_without_force(
     db_session, github_user_session, teams_and_projects, github_repo
 ):
     """clear_milestone is refused when GithubItems are linked."""
-    from memory.api.MCP.servers.projects import upsert
-    from memory.common.db.models.sources import Project
-    from memory.common.db.models import GithubItem
 
     team = teams_and_projects["team_alpha"]
     project = Project(
@@ -2267,13 +2395,12 @@ async def test_clear_milestone_with_linked_items_refused_without_force(
     ):
         mock_make_session.return_value.__enter__.return_value = db_session
 
-        result = await get_fn(upsert)(
+        error = await refusal(get_fn(upsert)(
             project_id=project.id,
             clear_milestone=True,
-        )
+        ))
 
-    assert "error" in result
-    assert "force" in result["error"].lower()
+    assert "force" in error.lower()
 
 
 def test_refresh_from_github_repo_archived_deactivates_repo(
@@ -2281,9 +2408,6 @@ def test_refresh_from_github_repo_archived_deactivates_repo(
 ):
     """When GitHub reports archived=True, refresh marks repo inactive (in
     memory — caller decides whether to commit) and raises RepoArchivedError."""
-    from memory.common.project.sync import refresh_from_github
-    from memory.common.project.errors import RepoArchivedError
-    from memory.common.db.models.sources import Project
 
     project = Project(
         repo_id=github_repo.id,
@@ -2315,9 +2439,6 @@ def test_refresh_from_github_repo_not_found_keeps_the_repo_and_says_it_may_be_hi
     db_session, github_repo
 ):
     """GitHub answers 404 for a private repo the App or token lost access to, as for a deleted one."""
-    from memory.common.project.sync import refresh_from_github
-    from memory.common.project.errors import RepoMissingError
-    from memory.common.db.models.sources import Project
 
     project = Project(
         repo_id=github_repo.id,
@@ -2346,9 +2467,6 @@ def test_refresh_from_github_milestone_pulls_fresh_state(
     db_session, github_repo
 ):
     """When milestone state on GitHub differs, refresh applies it."""
-    from datetime import datetime, timezone
-    from memory.common.project.sync import refresh_from_github
-    from memory.common.db.models.sources import Project
 
     project = Project(
         repo_id=github_repo.id,
@@ -2395,9 +2513,6 @@ def test_refresh_from_github_missing_milestone_returns_error(
     db_session, github_repo
 ):
     """When the milestone is gone (returns None), refresh raises but does not deactivate the repo."""
-    from memory.common.project.sync import refresh_from_github
-    from memory.common.project.errors import MilestoneMissingError
-    from memory.common.db.models.sources import Project
 
     project = Project(
         repo_id=github_repo.id,
@@ -2432,9 +2547,6 @@ async def test_update_github_project_refreshes_state_first(
     db_session, github_user_session, teams_and_projects, github_repo
 ):
     """Updating a GitHub-backed project pulls fresh state from GitHub first."""
-    from datetime import datetime, timezone
-    from memory.api.MCP.servers.projects import upsert
-    from memory.common.db.models.sources import Project
 
     team = teams_and_projects["team_alpha"]
     project = Project(
@@ -2477,6 +2589,10 @@ async def test_update_github_project_refreshes_state_first(
             "memory.api.MCP.servers.projects.get_github_client",
             return_value=(mock_client, github_repo),
         ),
+        patch(
+            "memory.api.MCP.servers.projects.account_client",
+            return_value=mock_client,
+        ),
     ):
         mock_make_session.return_value.__enter__.return_value = db_session
 
@@ -2500,8 +2616,6 @@ async def test_update_against_an_unusable_repo_errors_and_deactivates_only_an_ar
     db_session, github_user_session, teams_and_projects, github_repo, repo_data, said, active
 ):
     """GitHub answers 404 for a private repo the App or token lost access to, as for a deleted one."""
-    from memory.api.MCP.servers.projects import upsert
-    from memory.common.db.models.sources import Project
 
     team = teams_and_projects["team_alpha"]
     project = Project(
@@ -2527,15 +2641,19 @@ async def test_update_against_an_unusable_repo_errors_and_deactivates_only_an_ar
             "memory.api.MCP.servers.projects.get_github_client",
             return_value=(mock_client, github_repo),
         ),
+        patch(
+            "memory.api.MCP.servers.projects.account_client",
+            return_value=mock_client,
+        ),
     ):
         mock_make_session.return_value.__enter__.return_value = db_session
 
-        result = await get_fn(upsert)(
+        error = await refusal(get_fn(upsert)(
             project_id=project.id,
             clear_parent=True,
-        )
+        ))
 
-    assert said in result["error"]
+    assert said in error
     db_session.refresh(github_repo)
     assert github_repo.active is active
 
@@ -2545,8 +2663,6 @@ async def test_detach_skips_sync_on_mutate(
     db_session, github_user_session, teams_and_projects, github_repo
 ):
     """clear_repo=True must work even if GitHub side is broken — does not call refresh."""
-    from memory.api.MCP.servers.projects import upsert
-    from memory.common.db.models.sources import Project
 
     team = teams_and_projects["team_alpha"]
     project = Project(
@@ -2591,8 +2707,6 @@ async def test_attach_standalone_project_to_existing_repo(
     db_session, github_user_session, teams_and_projects, github_repo
 ):
     """Attach a standalone project to an existing tracked GithubRepo."""
-    from memory.api.MCP.servers.projects import upsert
-    from memory.common.db.models.sources import Project
 
     team = teams_and_projects["team_alpha"]
     project = Project(
@@ -2657,10 +2771,7 @@ async def test_attach_with_invalid_due_on_does_not_persist_attach(
     tests in this file patch `make_session` with a non-committing mock,
     which is why they did not catch this regression.
     """
-    from contextlib import contextmanager
 
-    from memory.api.MCP.servers.projects import upsert
-    from memory.common.db.models.sources import Project
 
     project = Project(
         repo_id=None,
@@ -2708,14 +2819,13 @@ async def test_attach_with_invalid_due_on_does_not_persist_attach(
             return_value=(mock_client, github_repo),
         ),
     ):
-        result = await get_fn(upsert)(
+        error = await refusal(get_fn(upsert)(
             project_id=project_id,
             repo="testorg/testrepo",
             due_on="not-a-real-date",
-        )
+        ))
 
-    assert "error" in result, f"Expected error, got: {result}"
-    assert "due_on" in result["error"].lower() or "iso" in result["error"].lower()
+    assert "due_on" in error.lower() or "iso" in error.lower()
 
     # Key assertion: the project must NOT have been attached to the repo
     # despite the error. Validation must run before any mutation.
@@ -2733,8 +2843,6 @@ async def test_attach_rejects_repo_when_already_attached_to_different_repo(
     db_session, github_user_session, teams_and_projects, github_repo
 ):
     """Cannot attach to a different repo without first detaching."""
-    from memory.api.MCP.servers.projects import upsert
-    from memory.common.db.models.sources import Project
 
     team = teams_and_projects["team_alpha"]
     project = Project(
@@ -2768,14 +2876,13 @@ async def test_attach_rejects_repo_when_already_attached_to_different_repo(
     ):
         mock_make_session.return_value.__enter__.return_value = db_session
 
-        result = await get_fn(upsert)(
+        error = await refusal(get_fn(upsert)(
             project_id=project.id,
             repo="otherorg/otherrepo",
-        )
+        ))
 
-    assert "error" in result
-    assert "already attached" in result["error"].lower()
-    assert "clear_repo" in result["error"].lower()
+    assert "already attached" in error.lower()
+    assert "clear_repo" in error.lower()
 
 
 @pytest.mark.asyncio
@@ -2783,8 +2890,6 @@ async def test_attach_with_same_repo_is_noop_for_link(
     db_session, github_user_session, teams_and_projects, github_repo
 ):
     """Passing repo equal to current attachment is a no-op for the link."""
-    from memory.api.MCP.servers.projects import upsert
-    from memory.common.db.models.sources import Project
 
     team = teams_and_projects["team_alpha"]
     project = Project(
@@ -2816,6 +2921,10 @@ async def test_attach_with_same_repo_is_noop_for_link(
             "memory.api.MCP.servers.projects.get_github_client",
             return_value=(mock_client, github_repo),
         ),
+        patch(
+            "memory.api.MCP.servers.projects.account_client",
+            return_value=mock_client,
+        ),
     ):
         mock_make_session.return_value.__enter__.return_value = db_session
 
@@ -2834,8 +2943,6 @@ async def test_attach_creates_repo_if_missing_with_create_repo_true(
     db_session, github_user_session, teams_and_projects, github_account
 ):
     """Attach to a repo that doesn't have a tracking entry, with create_repo=True, creates it."""
-    from memory.api.MCP.servers.projects import upsert
-    from memory.common.db.models.sources import Project, GithubRepo
 
     team = teams_and_projects["team_alpha"]
     project = Project(
@@ -2887,8 +2994,6 @@ async def test_attach_refuses_when_repo_missing_and_create_repo_false(
     db_session, github_user_session, teams_and_projects, github_account
 ):
     """Attach refuses if the repo doesn't exist and create_repo isn't set."""
-    from memory.api.MCP.servers.projects import upsert
-    from memory.common.db.models.sources import Project
 
     team = teams_and_projects["team_alpha"]
     project = Project(
@@ -2917,14 +3022,13 @@ async def test_attach_refuses_when_repo_missing_and_create_repo_false(
         mock_get_client.return_value = (mock_client, None)
         mock_get_client_helpers.return_value = (mock_client, None)
 
-        result = await get_fn(upsert)(
+        error = await refusal(get_fn(upsert)(
             project_id=project.id,
             repo="neworg/newrepo",
             create_repo=False,
-        )
+        ))
 
-    assert "error" in result
-    assert "not found" in result["error"].lower() or "does not exist" in result["error"].lower()
+    assert "not found" in error.lower() or "does not exist" in error.lower()
 
 
 @pytest.mark.asyncio
@@ -2932,9 +3036,6 @@ async def test_promote_repo_level_to_milestone(
     db_session, github_user_session, teams_and_projects, github_repo
 ):
     """milestone=X on a repo-level project promotes it to milestone-level."""
-    from datetime import datetime, timezone
-    from memory.api.MCP.servers.projects import upsert
-    from memory.common.db.models.sources import Project
 
     team = teams_and_projects["team_alpha"]
     project = Project(
@@ -3008,9 +3109,6 @@ async def test_attach_with_milestone_in_one_step(
     db_session, github_user_session, teams_and_projects, github_repo
 ):
     """repo=X, milestone=Y on a standalone project attaches + promotes."""
-    from datetime import datetime, timezone
-    from memory.api.MCP.servers.projects import upsert
-    from memory.common.db.models.sources import Project
 
     team = teams_and_projects["team_alpha"]
     project = Project(
@@ -3087,8 +3185,6 @@ async def test_milestone_without_repo_on_standalone_errors(
     db_session, github_user_session, teams_and_projects
 ):
     """milestone=X on a standalone project (no repo specified) errors."""
-    from memory.api.MCP.servers.projects import upsert
-    from memory.common.db.models.sources import Project
 
     team = teams_and_projects["team_alpha"]
     project = Project(
@@ -3108,13 +3204,12 @@ async def test_milestone_without_repo_on_standalone_errors(
     ):
         mock_make_session.return_value.__enter__.return_value = db_session
 
-        result = await get_fn(upsert)(
+        error = await refusal(get_fn(upsert)(
             project_id=project.id,
             milestone="v2.0",
-        )
+        ))
 
-    assert "error" in result
-    assert "repo" in result["error"].lower()
+    assert "repo" in error.lower()
 
 
 @pytest.mark.asyncio
@@ -3127,8 +3222,6 @@ async def test_attach_failed_refresh_leaves_project_standalone(
     making the in-memory rollback in `_handle_attach` a no-op against
     persisted state.
     """
-    from memory.api.MCP.servers.projects import upsert
-    from memory.common.db.models.sources import Project
 
     team = teams_and_projects["team_alpha"]
     project = Project(
@@ -3169,13 +3262,12 @@ async def test_attach_failed_refresh_leaves_project_standalone(
     ):
         mock_make_session.return_value.__enter__.return_value = db_session
 
-        result = await get_fn(upsert)(
+        error = await refusal(get_fn(upsert)(
             project_id=project_id,
             repo=f"{github_repo.owner}/{github_repo.name}",
-        )
+        ))
 
-    assert "error" in result
-    assert "archived" in result["error"].lower()
+    assert "archived" in error.lower()
 
     # Re-fetch from the database (not just refresh) to confirm the
     # standalone state actually persisted across the failed attach.
@@ -3201,8 +3293,6 @@ async def test_promote_failed_refresh_leaves_project_at_repo_level(
     successful milestone promote, the project must stay at repo-level.
     Regression against the same internal-commit bug in `refresh_from_github`.
     """
-    from memory.api.MCP.servers.projects import upsert
-    from memory.common.db.models.sources import Project
 
     team = teams_and_projects["team_alpha"]
     project = Project(
@@ -3247,14 +3337,13 @@ async def test_promote_failed_refresh_leaves_project_at_repo_level(
     ):
         mock_make_session.return_value.__enter__.return_value = db_session
 
-        result = await get_fn(upsert)(
+        error = await refusal(get_fn(upsert)(
             project_id=project_id,
             milestone="v2.0",
             create_milestone=True,
-        )
+        ))
 
-    assert "error" in result
-    assert "not-found" in result["error"]
+    assert "not-found" in error
 
     db_session.expire_all()
     refreshed = db_session.get(Project, project_id)
@@ -3292,7 +3381,6 @@ async def test_project_upsert_refuses_contributor_changes(
     db_session, user_session, teams_and_projects, changes
 ):
     """A team `member` (project contributor) can read a project but not change it."""
-    from memory.api.MCP.servers.projects import upsert
 
     # project_child (-4) belongs to team_alpha, where regular_user is a `member`.
     mock_token = make_mock_access_token(user_session.token)
@@ -3302,9 +3390,9 @@ async def test_project_upsert_refuses_contributor_changes(
         patch("memory.api.MCP.servers.projects.handle_attach") as mock_attach,
     ):
         mock_make_session.return_value.__enter__.return_value = db_session
-        result = await get_fn(upsert)(project_id=-4, **changes)
+        error = await refusal(get_fn(upsert)(project_id=-4, **changes))
 
-    assert "Forbidden" in result["error"]
+    assert "Forbidden" in error
     mock_attach.assert_not_called()
     db_session.expire_all()
     child = db_session.get(Project, -4)
@@ -3321,7 +3409,6 @@ async def test_project_upsert_refuses_parent_the_caller_cannot_see(
     db_session, user_session, teams_and_projects
 ):
     """A lead re-parenting under a project outside their teams gets 'not found'."""
-    from memory.api.MCP.servers.projects import upsert
 
     # regular_user leads team_beta (project -2); project -3 is team_gamma's.
     mock_token = make_mock_access_token(user_session.token)
@@ -3330,26 +3417,63 @@ async def test_project_upsert_refuses_parent_the_caller_cannot_see(
         patch("memory.api.MCP.servers.projects.make_session") as mock_make_session,
     ):
         mock_make_session.return_value.__enter__.return_value = db_session
-        result = await get_fn(upsert)(project_id=-2, parent_id=-3)
+        error = await refusal(get_fn(upsert)(project_id=-2, parent_id=-3))
 
-    assert result["error"] == "Parent project not found: -3"
+    assert error == "Parent project not found: -3"
     db_session.expire_all()
     assert db_session.get(Project, -2).parent_id is None
 
 
-def recreate_repo_project(session, user, teams):
-    from memory.common.project import creation
+def milestone_client(github_repo, milestones_on_github):
+    client = MagicMock()
+    client.fetch_milestones.return_value = milestones_on_github
+    client.ensure_milestone.return_value = ({"number": 7, "github_id": 99, "title": "m1"}, True)
+    ensured = (client, github_repo, False, False, "testorg", "testrepo")
+    return client, patch.object(creation, "_ensure_repo_for_create", return_value=ensured)
 
+
+def create_m1(session, user, teams, create_milestone):
+    return creation.create_milestone_project(
+        session, user, teams, "testorg/testrepo", "m1",
+        None, None, None, None, None, None, create_milestone=create_milestone,
+    )
+
+
+@pytest.mark.parametrize(
+    "create_milestone, milestones_on_github, wrote",
+    [(True, [], True), (False, [{"title": "m1", "number": 7, "github_id": 99}], False)],
+)
+def test_milestone_project_writes_to_github_only_when_asked(
+    db_session, admin_user, teams_and_projects, github_repo,
+    create_milestone, milestones_on_github, wrote,
+):
+    client, ensured = milestone_client(github_repo, milestones_on_github)
+    with ensured:
+        result = create_m1(db_session, admin_user, [teams_and_projects["team_alpha"]], create_milestone)
+
+    assert (client.ensure_milestone.called, result.project.number) == (wrote, 7)
+
+
+def test_milestone_project_for_a_missing_milestone_is_refused_without_create_milestone(
+    db_session, admin_user, teams_and_projects, github_repo
+):
+    client, ensured = milestone_client(github_repo, [])
+    with ensured, pytest.raises(MilestoneNotFoundOnGithubError):
+        create_m1(db_session, admin_user, [teams_and_projects["team_alpha"]], False)
+
+    assert not client.ensure_milestone.called
+
+
+def recreate_repo_project(session, user, teams):
     return creation.create_repo_project(
         session, user, teams, "testorg/testrepo", None, "open", None, None, None, None, None
     )
 
 
 def recreate_milestone_project(session, user, teams):
-    from memory.common.project import creation
-
     return creation.create_milestone_project(
-        session, user, teams, "testorg/testrepo", "m1", None, None, None, None, None, None
+        session, user, teams, "testorg/testrepo", "m1", None, None, None, None, None, None,
+        create_milestone=True,
     )
 
 
@@ -3362,8 +3486,6 @@ def test_create_project_existing_branch_refuses_contributor(
 ):
     """Re-creating a repo/milestone project that exists replaces its teams, so it
     needs the same role as changing the project."""
-    from memory.common.project import creation
-    from memory.common.project.errors import ProjectAccessDeniedError
 
     team_alpha = teams_and_projects["team_alpha"]
     team_gamma = teams_and_projects["team_gamma"]

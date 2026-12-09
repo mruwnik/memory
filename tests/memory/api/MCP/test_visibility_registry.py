@@ -1,14 +1,16 @@
 """Visibility checks against the real mounted MCP server and its registry."""
 
 from collections import defaultdict
+from contextlib import suppress
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from fastmcp.exceptions import ToolError
 
 from memory.api.MCP.base import mcp
-from memory.api.MCP.visibility import get_call_checker, get_visibility_checker
+from memory.api.MCP.visibility import get_call_checker, get_required_scopes, get_visibility_checker
 from memory.api.MCP.visibility_middleware import VisibilityMiddleware
+from memory.common.db.models import DiscordBot, EmailAccount, SlackApp, SlackUserCredentials, SlackWorkspace
 
 
 @pytest.mark.asyncio
@@ -34,11 +36,11 @@ async def test_every_mounted_tool_forbids_task_execution():
 
 
 # Forecast lookups only read, but send caller-chosen text to outside services.
+# agent_wait and agent_list_runs mark the runs they hand over seen.
 READ_ONLY_TOOLS = {
     "agent_work_queues",
     *("agent_catalog", "agent_fetch", "agent_key_list", "agent_list_all"),
-    *("agent_list_runs", "agent_server_list", "agent_system_list"),
-    "agent_wait",
+    *("agent_server_list", "agent_system_list"),
     "beeper_list_chats",
     *("books_fetch", "books_list_books"),
     *("claude_session_fetch", "claude_session_search"),
@@ -71,6 +73,205 @@ async def test_exactly_the_tools_that_only_read_are_marked_read_only():
         if t.annotations and t.annotations.readOnlyHint
     }
     assert marked == READ_ONLY_TOOLS
+
+
+# What a credential needs to list and call each tool: a key narrowed to these
+# scopes is the only thing between it and the tool. Any one of a tuple's scopes is enough.
+TOOL_SCOPES = {
+    "agent_cancel": ("agents",),
+    "agent_catalog": ("agents",),
+    "agent_delete": ("agents",),
+    "agent_fetch": ("agents",),
+    "agent_key_delete": ("write",),
+    "agent_key_list": ("write",),
+    "agent_key_upsert": ("write",),
+    "agent_list_all": ("agents",),
+    "agent_list_runs": ("agents",),
+    "agent_run": ("agents",),
+    "agent_server_authorize": ("agents",),
+    "agent_server_delete": ("agents",),
+    "agent_server_disconnect": ("agents",),
+    "agent_server_list": ("agents",),
+    "agent_server_refresh_tools": ("agents",),
+    "agent_server_upsert": ("agents",),
+    "agent_star": ("agents",),
+    "agent_system_list": ("agents", "write"),
+    "agent_upsert": ("agents",),
+    "agent_wait": ("agents",),
+    "agent_work_claim": ("agents:work",),
+    "agent_work_queues": ("agents:work",),
+    "agent_work_submit": ("agents:work",),
+    "beeper_list_chats": ("beeper",),
+    "books_fetch": ("read",),
+    "books_list_books": ("read",),
+    "claude_session_fetch": ("read",),
+    "claude_session_search": ("read",),
+    "core_count_items": ("read",),
+    "core_fetch": ("read",),
+    "core_fetch_file": ("read",),
+    "core_list_items": ("read",),
+    "core_observe": ("observe:write",),
+    "core_search": ("read",),
+    "core_search_observations": ("observe",),
+    "deadlines_attach": ("organizer:write",),
+    "deadlines_delete": ("organizer:write",),
+    "deadlines_detach": ("organizer:write",),
+    "deadlines_fetch": ("organizer",),
+    "deadlines_list_upcoming": ("organizer",),
+    "deadlines_upsert": ("organizer:write",),
+    "discord_channel_history": ("discord",),
+    "discord_list_channels": ("discord",),
+    "discord_send_message": ("discord:write",),
+    "discord_thread": ("discord",),
+    "email_send": ("email:write",),
+    "forecast_clear_cache": ("forecast:write",),
+    "forecast_compare_forecasts": ("forecast",),
+    "forecast_get_forecasts": ("forecast",),
+    "forecast_get_market_depth": ("forecast",),
+    "forecast_get_watchlist": ("forecast",),
+    "forecast_history": ("forecast",),
+    "forecast_resolved": ("forecast",),
+    "forecast_unwatch_market": ("forecast:write",),
+    "forecast_watch_market": ("forecast:write",),
+    "github_pr_diff": ("read",),
+    "ingest_add_content": ("ingest",),
+    "journal_add": ("write",),
+    "journal_list_all": ("read",),
+    "meta_get_current_time": ("read",),
+    "meta_get_metadata_schemas": ("read",),
+    "meta_get_search_defaults": ("read",),
+    "meta_get_tags": ("read",),
+    "meta_get_user": ("read",),
+    "meta_notify_user": ("write",),
+    "notes_note_files": ("notes",),
+    "notes_upsert": ("notes:write",),
+    "organizer_create_task": ("organizer:write",),
+    "organizer_fetch": ("organizer",),
+    "organizer_list_tasks": ("organizer",),
+    "organizer_upcoming": ("organizer",),
+    "organizer_update_task": ("organizer:write",),
+    "people_delete": ("people:write",),
+    "people_fetch": ("people",),
+    "people_list_all": ("people",),
+    "people_merge": ("*",),
+    "people_tidbit_add": ("people:write",),
+    "people_tidbit_delete": ("people:write",),
+    "people_tidbit_list": ("people",),
+    "people_tidbit_update": ("people:write",),
+    "people_upsert": ("people:write",),
+    "polling_delete_poll": ("polling:write",),
+    "polling_fetch": ("polling",),
+    "polling_list_polls": ("polling",),
+    "polling_upsert_poll": ("polling:write",),
+    "projects_delete": ("projects:write",),
+    "projects_fetch": ("projects",),
+    "projects_list_all": ("projects",),
+    "projects_upsert": ("projects:write",),
+    "reports_delete": ("reports:write",),
+    "reports_upsert": ("reports:write",),
+    "slack_add_reaction": ("slack:write",),
+    "slack_get_channel_history": ("slack",),
+    "slack_list_channels": ("slack",),
+    "slack_send": ("slack:write",),
+    "slack_thread": ("slack",),
+    "subscription_delete": ("agents", "agents:work", "schedule:write"),
+    "subscription_fetch": ("agents", "agents:work", "schedule:write", "schedule"),
+    "subscription_list_all": ("agents", "agents:work", "schedule:write", "schedule"),
+    "subscription_test": ("agents", "agents:work", "schedule:write", "schedule"),
+    "subscription_upsert": ("agents", "agents:work", "schedule:write"),
+    "teams_fetch": ("teams",),
+    "teams_list_all": ("teams",),
+    "teams_project_list_access": ("teams",),
+    "teams_team_add_member": ("teams:write",),
+    "teams_team_remove_member": ("teams:write",),
+    "teams_upsert": ("teams:write",),
+}
+
+
+@pytest.mark.asyncio
+async def test_every_mounted_tool_requires_exactly_its_pinned_scopes():
+    mounted_tools = await mcp.get_tools()
+
+    assert {name: get_required_scopes(name) for name in mounted_tools} == {
+        name: (scopes,) for name, scopes in TOOL_SCOPES.items()
+    }
+
+
+# Scopes that only grant reading memory itself.
+READ_SCOPES = {
+    "read", "observe", "notes", "reports", "github", "email", "discord", "slack",
+    "beeper", "forecast", "organizer", "people", "polling", "schedule", "teams", "projects",
+}
+# Forecast lookups only read, but send caller-chosen text to outside services.
+WRITE_TOOLS_ON_READ_SCOPES = {
+    *("forecast_compare_forecasts", "forecast_get_forecasts", "forecast_get_market_depth"),
+    *("forecast_get_watchlist", "forecast_history", "forecast_resolved"),
+}
+
+
+def test_only_read_only_tools_accept_a_read_scope():
+    on_read_scopes = {name for name, scopes in TOOL_SCOPES.items() if READ_SCOPES & set(scopes)}
+
+    assert on_read_scopes - READ_ONLY_TOOLS == WRITE_TOOLS_ON_READ_SCOPES
+
+
+@pytest.fixture
+def connected_caller(db_session, regular_user, user_session, monkeypatch):
+    """The production VisibilityMiddleware, as seen by regular_user holding the scopes
+    given, with a Slack workspace, a Discord bot and a send-enabled email account, so
+    nothing but scopes stands between them and a write tool."""
+    app = SlackApp(client_id="c", name="app")
+    db_session.add_all([app, SlackWorkspace(id="T1", name="w")])
+    db_session.flush()
+    db_session.add_all(
+        [
+            SlackUserCredentials(slack_app_id=app.id, workspace_id="T1", user_id=regular_user.id, slack_user_id="U1"),
+            DiscordBot(id=1, application_id=1, name="bot", created_by_user_id=regular_user.id),
+            EmailAccount(
+                user_id=regular_user.id,
+                name="Work",
+                email_address="me@work.com",
+                account_type="imap",
+                imap_server="imap.work.com",
+                smtp_server="smtp.work.com",
+                smtp_port=587,
+                username="me@work.com",
+                password="pw",
+                send_enabled=True,
+            ),
+        ]
+    )
+    db_session.commit()
+    middleware = next(m for m in mcp.middleware if isinstance(m, VisibilityMiddleware))
+
+    def with_scopes(scopes):
+        user_info = {"authenticated": True, "token": user_session.token, "scopes": scopes}
+        monkeypatch.setattr(middleware, "get_user_info", lambda: user_info)
+        return middleware
+
+    return with_scopes
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "tool, write_scope",
+    [(name, scopes[0]) for name, scopes in TOOL_SCOPES.items() if scopes[0].endswith(":write")],
+)
+@pytest.mark.parametrize(
+    "held, calls",
+    [(lambda write_scope: write_scope, 1), (lambda write_scope: write_scope.removesuffix(":write"), 0)],
+    ids=["write scope", "read scope"],
+)
+async def test_write_tools_are_callable_with_their_write_scope_only(connected_caller, tool, write_scope, held, calls):
+    middleware = connected_caller([held(write_scope)])
+    context = MagicMock()
+    context.message.name = tool
+    call_next = AsyncMock()
+
+    with suppress(ToolError):
+        await middleware.on_call_tool(context, call_next)
+
+    assert call_next.await_count == calls
 
 
 @pytest.mark.asyncio

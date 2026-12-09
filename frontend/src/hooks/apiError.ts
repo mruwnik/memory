@@ -30,3 +30,32 @@ export const apiError = async (response: Response, fallback: string): Promise<Ap
   const { message, fields } = serverDetail(await response.json().catch(() => null))
   return new ApiError(message || `${fallback} (${response.status})`, fields)
 }
+
+type ApiCall = (endpoint: string, options?: RequestInit) => Promise<Response>
+
+export interface JsonRequest {
+  method?: string
+  /** Sent as JSON. */
+  body?: unknown
+  /** Adds `user_id`, for an admin acting on another user's sources. */
+  userId?: number
+}
+
+const send = async (apiCall: ApiCall, path: string, fallback: string, { method, body, userId }: JsonRequest) => {
+  const url = userId === undefined ? path : `${path}${path.includes('?') ? '&' : '?'}user_id=${userId}`
+  const response = await apiCall(url, {
+    ...(method && { method }),
+    ...(body !== undefined && { body: JSON.stringify(body) }),
+  })
+  if (!response.ok) throw await apiError(response, fallback)
+  return response
+}
+
+/** A JSON request's parsed answer; a failure throws an ApiError carrying the server's reason. */
+export const apiJson = async <T>(apiCall: ApiCall, path: string, fallback: string, request: JsonRequest = {}): Promise<T> =>
+  (await send(apiCall, path, fallback, request)).json()
+
+/** Like apiJson, for requests whose answer isn't read. */
+export const apiSend = async (apiCall: ApiCall, path: string, fallback: string, request: JsonRequest = {}): Promise<void> => {
+  await send(apiCall, path, fallback, request)
+}

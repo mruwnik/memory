@@ -3,16 +3,23 @@
 
 import json
 import uuid as uuid_lib
+from datetime import datetime, timezone
 from unittest.mock import AsyncMock, patch
 
 import pytest
 
+from memory.api.MCP.servers import claude
+from memory.api.MCP.servers.claude import (
+    owned_segment_ids,
+    parse_time_arg,
+    session_fetch,
+)
+from memory.api.MCP.servers.core import count_items, fetch, list_items
 from memory.api.search.types import SearchResult
 from memory.common import settings as settings_module
-from memory.common.db.models import Session as CodingSession
 from memory.common.db.models import CodingProject, SessionSegment
+from memory.common.db.models import Session as CodingSession
 from tests.conftest import mcp_auth_context
-
 
 # -- archived transcript search ----------------------------------------------
 
@@ -81,8 +88,6 @@ def make_segment(db_session, session, start=0, end=4, roles=("user", "assistant"
 async def test_session_fetch_owner_only(
     db_session, admin_user, regular_user, user_session, sessions_dir
 ):
-    from memory.api.MCP.servers.claude import session_fetch
-
     other_session = make_coding_session(db_session, admin_user, sessions_dir, events=[])
 
     with mcp_auth_context(user_session.token):
@@ -91,11 +96,22 @@ async def test_session_fetch_owner_only(
 
 
 @pytest.mark.asyncio
+async def test_session_fetch_refuses_a_session_whose_transcript_is_gone(
+    db_session, regular_user, user_session, sessions_dir
+):
+    """A missing file must not read as a session that ended with nothing more to say."""
+
+    session = make_coding_session(db_session, regular_user, sessions_dir, events=None)
+
+    with mcp_auth_context(user_session.token):
+        with pytest.raises(ValueError, match="transcript is not stored"):
+            await session_fetch.fn(session_id=str(session.id))
+
+
+@pytest.mark.asyncio
 async def test_session_fetch_pagination(
     db_session, regular_user, user_session, sessions_dir
 ):
-    from memory.api.MCP.servers.claude import session_fetch
-
     events = [
         transcript_event("user", f"question number {i}", minute=i) for i in range(6)
     ]
@@ -126,8 +142,6 @@ async def test_session_fetch_pagination(
 async def test_session_fetch_around_time(
     db_session, regular_user, user_session, sessions_dir
 ):
-    from memory.api.MCP.servers.claude import session_fetch
-
     events = [
         transcript_event("user", f"message at minute {i}", minute=i) for i in range(10)
     ]
@@ -147,26 +161,24 @@ async def test_session_fetch_around_time(
     assert indices[0] < 5  # window includes context before the pivot
 
 
-@pytest.mark.asyncio
-async def test_session_fetch_no_transcript(
-    db_session, regular_user, user_session, sessions_dir
-):
-    from memory.api.MCP.servers.claude import session_fetch
-
-    session = make_coding_session(db_session, regular_user, sessions_dir)
-
-    with mcp_auth_context(user_session.token):
-        result = await session_fetch.fn(session_id=str(session.id))
-
-    assert result["messages"] == []
-    assert result["next_index"] is None
+@pytest.mark.parametrize(
+    "value, end, expected",
+    [
+        ("2026-12-09", False, datetime(2026, 12, 9, 8, tzinfo=timezone.utc)),
+        # A bare end date includes its day.
+        ("2026-12-09", True, datetime(2026, 12, 10, 8, tzinfo=timezone.utc)),
+        ("2026-12-09T10:00:00", True, datetime(2026, 12, 9, 18, tzinfo=timezone.utc)),
+        ("2026-12-09T10:00:00Z", True, datetime(2026, 12, 9, 10, tzinfo=timezone.utc)),
+        (None, True, None),
+    ],
+)
+def test_session_search_reads_dates_on_the_users_clock(value, end, expected):
+    assert parse_time_arg(value, "end_date", "America/Los_Angeles", end=end) == expected
 
 
 def test_owned_segment_ids_scopes_to_owner(
     db_session, admin_user, regular_user, sessions_dir
 ):
-    from memory.api.MCP.servers.claude import owned_segment_ids
-
     mine = make_coding_session(
         db_session, regular_user, sessions_dir, directory="/code/memory"
     )
@@ -180,8 +192,6 @@ def test_owned_segment_ids_scopes_to_owner(
 
 
 def test_owned_segment_ids_filters(db_session, regular_user, sessions_dir):
-    from memory.api.MCP.servers.claude import owned_segment_ids
-
     memory_session = make_coding_session(
         db_session, regular_user, sessions_dir, directory="/code/memory"
     )
@@ -204,8 +214,6 @@ def test_owned_segment_ids_filters(db_session, regular_user, sessions_dir):
 async def test_session_search_no_sessions_skips_search(
     db_session, regular_user, user_session, sessions_dir
 ):
-    from memory.api.MCP.servers import claude
-
     with patch.object(claude, "search_base", new=AsyncMock()) as mock_search:
         with mcp_auth_context(user_session.token):
             result = await claude.session_search.fn(query="anything")
@@ -218,8 +226,6 @@ async def test_session_search_no_sessions_skips_search(
 async def test_session_search_formats_hits(
     db_session, regular_user, user_session, sessions_dir
 ):
-    from memory.api.MCP.servers import claude
-
     session = make_coding_session(
         db_session, regular_user, sessions_dir, directory="/code/memory"
     )
@@ -261,7 +267,6 @@ async def test_generic_tools_never_expose_session_segments(
     db_session, admin_user, admin_session, sessions_dir
 ):
     """Even superadmins must not reach session segments via list/count/fetch."""
-    from memory.api.MCP.servers.core import count_items, fetch, list_items
 
     session = make_coding_session(db_session, admin_user, sessions_dir)
     segment = make_segment(db_session, session)

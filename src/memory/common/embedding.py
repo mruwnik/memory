@@ -111,7 +111,7 @@ def warn_not_configured() -> None:
 def check_key(key: str) -> int | None:
     """Voyage's HTTP status for a one-word embed with `key`, or None when it accepts it."""
     try:
-        voyageai.Client(api_key=key, timeout=10).embed(  # type: ignore
+        voyageai.Client(api_key=key, timeout=10).embed(  # pyright: ignore[reportPrivateImportUsage]
             ["ok"], model=settings.TEXT_EMBEDDING_MODEL, input_type="query"
         )
     except voyageai.error.VoyageError as e:
@@ -164,7 +164,7 @@ def embed_chunks(
     if not (key := voyage_api_key()):
         raise EmbeddingsNotConfigured()
     logger.debug(f"Embedding {len(chunks)} chunks with model {model}")
-    vo = voyageai.Client(api_key=key, timeout=timeout)  # type: ignore
+    vo = voyageai.Client(api_key=key, timeout=timeout)  # pyright: ignore[reportPrivateImportUsage]
 
     return [
         vector
@@ -186,7 +186,7 @@ def embed_request(
         try:
             if model == settings.MIXED_EMBEDDING_MODEL:
                 return vo.multimodal_embed(
-                    chunks,  # type: ignore[arg-type]
+                    chunks,
                     model=model,
                     input_type=input_type,
                 ).embeddings
@@ -363,8 +363,9 @@ def summariser(key: Credential) -> summarizer.Summarise:
 def embed_source_item(
     item: SourceItem, before_embed: Callable[[], None] = lambda: None
 ) -> list[Chunk]:
-    """Chunk and embed item. before_embed runs once the chunks are built, before
-    any embedding API call, e.g. to end a DB transaction the calls would outlast."""
+    """Chunk and embed item. before_embed runs before chunking, which may call an
+    LLM for summaries, and again before the embedding API calls: e.g. to end a DB
+    transaction the calls would outlast."""
     # Before chunking, which can spend the item's LLM key on summaries.
     if not configured():
         raise EmbeddingsNotConfigured()
@@ -373,6 +374,7 @@ def embed_source_item(
     key = credential(found, ingest_user(item)) if found is not None else None
     batching = key is not None and key.provider in BATCH_APIS and summarizer.batch_enabled()
     inline = summariser(key) if key is not None and not batching else None
+    before_embed()
     with summarizer.summarising(inline), summarizer.deferring(batching) as deferred:
         chunks = list(item.data_chunks())
     if chunks:

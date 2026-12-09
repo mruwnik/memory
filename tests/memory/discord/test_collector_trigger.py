@@ -272,6 +272,37 @@ async def test_syncing_servers_runs_off_the_event_loop_and_records_the_sync(db_s
     assert db_session.get(DiscordBot, 42).last_sync_at is not None
 
 
+@pytest.mark.parametrize(
+    "event, args",
+    [
+        ("on_message", lambda: (fake_message(),)),
+        ("on_raw_message_edit", lambda: (SimpleNamespace(message_id=5, data={"id": "5", "content": "new"}),)),
+        ("on_raw_reaction_clear", lambda: (SimpleNamespace(message_id=5),)),
+        ("on_guild_channel_create", lambda: (fake_guild_channel(channel_id=333, guild_id=222),)),
+        ("on_guild_channel_update", lambda: (None, fake_guild_channel(channel_id=333, guild_id=222))),
+        ("on_guild_channel_delete", lambda: (fake_guild_channel(channel_id=333, guild_id=222),)),
+    ],
+)
+@pytest.mark.asyncio
+async def test_gateway_events_reach_the_database_and_broker_off_the_event_loop(db_session, event, args):
+    db_session.add(DiscordBot(id=42, application_id=42, name="bot"))
+    db_session.add(DiscordServer(id=222, name="Test Server", bot_id=42, collect_messages=True))
+    db_session.commit()
+    used_on = []
+    real_make_session = collector_module.make_session
+
+    def recording_make_session():
+        used_on.append(threading.get_ident())
+        return real_make_session()
+
+    celery_app = MagicMock()
+    celery_app.send_task.side_effect = lambda *a, **kw: used_on.append(threading.get_ident())
+    with patch.object(collector_module, "make_session", recording_make_session):
+        await getattr(collector_with(celery_app), event)(*args())
+
+    assert used_on and threading.get_ident() not in used_on
+
+
 @pytest.mark.asyncio
 async def test_a_refresh_syncs_only_the_bot_asked_for(db_session):
     db_session.add_all([DiscordBot(id=42, application_id=42, name="a"), DiscordBot(id=43, application_id=43, name="b")])

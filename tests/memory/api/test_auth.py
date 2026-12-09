@@ -6,18 +6,22 @@ from types import SimpleNamespace
 from typing import Any, cast
 from unittest.mock import MagicMock, patch
 
+import bcrypt
 import pytest
-from fastapi import FastAPI
+from fastapi import FastAPI, HTTPException
 from fastapi.testclient import TestClient
+from pydantic import BaseModel
+from sqlalchemy.exc import IntegrityError
+from starlette.requests import Request
 
 from memory.api import auth
-from memory.api.auth import is_whitelisted_path
+from memory.api.auth import apply_set_fields, is_whitelisted_path
 from memory.common import settings
-from memory.common.modules import MODULES
 from memory.common.db.models import APIKey, HumanUser, Person, User, UserSession
+from memory.common.db.models.users import hash_password, verify_password
+from memory.common.modules import MODULES
 from memory.common.scopes import SCOPE_AGENTS
 from tests.conftest import tracking_sessions
-
 
 # --- AuthenticationMiddleware whitelist matching ----------------------------
 
@@ -415,8 +419,6 @@ def test_get_user_account_returns_account_when_user_owns_it():
 
 
 def test_get_user_account_raises_404_when_account_not_found():
-    from fastapi import HTTPException
-
     db = MagicMock()
     user = MagicMock()
     user.id = 42
@@ -430,8 +432,6 @@ def test_get_user_account_raises_404_when_account_not_found():
 
 
 def test_get_user_account_raises_404_when_user_does_not_own_account():
-    from fastapi import HTTPException
-
     db = MagicMock()
     user = MagicMock()
     user.id = 42
@@ -452,7 +452,6 @@ def test_get_current_user_uses_request_state_authenticated_user_id():
 
     Endpoints must use this rather than re-authenticating.
     """
-    from memory.common.db.models import User
 
     db = MagicMock()
     user = MagicMock(spec=User)
@@ -480,7 +479,6 @@ def test_get_current_user_falls_back_to_session_auth_without_request_state():
     middleware-auth path and goes directly to get_session_user(). This happens
     for whitelisted paths or when middleware didn't run.
     """
-    from memory.common.db.models import User
 
     db = MagicMock()
     user = MagicMock(spec=User)
@@ -505,8 +503,6 @@ def test_get_current_user_falls_back_to_session_auth_without_request_state():
 
 
 # ====== is_expired (tz-aware UTC handling) ======
-
-
 
 
 def test_is_expired_naive_assumed_utc_in_past():
@@ -563,16 +559,12 @@ def test_is_expired_none_treated_as_expired():
 # ====== create_user TOCTOU on duplicate email ======
 
 
-from fastapi import HTTPException as _HTTPException  # noqa: E402
-from sqlalchemy.exc import IntegrityError as _IntegrityError  # noqa: E402
-
-
 def test_create_user_early_check_returns_400_when_user_exists():
     """Existing user → 400 without ever calling commit()."""
     db = MagicMock()
     db.query.return_value.filter.return_value.first.return_value = MagicMock()  # existing
 
-    with pytest.raises(_HTTPException) as exc:
+    with pytest.raises(HTTPException) as exc:
         auth.create_user("a@b", "pw", "Name", db)
 
     assert exc.value.status_code == 400
@@ -584,10 +576,10 @@ def test_create_user_commit_integrityerror_returns_400():
     and the unique index rejects ours. Must not surface as 500."""
     db = MagicMock()
     db.query.return_value.filter.return_value.first.return_value = None  # no existing
-    db.commit.side_effect = _IntegrityError("INSERT", {}, Exception("simulated"))
+    db.commit.side_effect = IntegrityError("INSERT", {}, Exception("simulated"))
 
     with patch.object(auth.HumanUser, "create_with_password", return_value=MagicMock()):
-        with pytest.raises(_HTTPException) as exc:
+        with pytest.raises(HTTPException) as exc:
             auth.create_user("a@b", "pw", "Name", db)
 
     assert exc.value.status_code == 400
@@ -620,7 +612,6 @@ def test_dummy_password_hash_is_valid_bcrypt_format():
     whole purpose of the dummy check (timing-based user enumeration).
     A valid bcrypt hash is exactly 60 chars: ``$2b$<rounds>$<22-char salt><31-char hash>``.
     """
-    import bcrypt
 
     digest = auth.dummy_password_hash()
 
@@ -643,13 +634,31 @@ def test_dummy_password_hash_is_cached():
 
 def test_dummy_password_hash_actually_verifies():
     """verify_password against the dummy must run a full bcrypt check (returns False, no exception)."""
-    from memory.common.db.models.users import verify_password
 
     # Any password, any number of times — must consistently return False
     # without raising. If the underlying hash were malformed, verify_password
     # would still return False but via a fast exception path.
     assert verify_password("any-password", auth.dummy_password_hash()) is False
     assert verify_password("", auth.dummy_password_hash()) is False
+
+
+@pytest.mark.parametrize(
+    "email, has_password",
+    [("missing@example.com", True), ("u@example.com", False), ("u@example.com", True)],
+    ids=["no account", "passwordless account", "wrong password"],
+)
+def test_failed_logins_all_pay_one_bcrypt_check(db_session, monkeypatch, email, has_password):
+    """Latency must not tell a missing or passwordless account from a wrong password."""
+
+    password_hash = [None, hash_password("right-password")][has_password]
+    db_session.add(HumanUser(name="u", email="u@example.com", password_hash=password_hash))
+    db_session.commit()
+    checks = []
+    real_verify = auth.verify_password
+    monkeypatch.setattr(auth, "verify_password", lambda pw, h: checks.append(h) or real_verify(pw, h))
+
+    assert auth.authenticate_user(email, "wrong-password", db_session) is None
+    assert len(checks) == 1
 
 
 # --- require_scope honours the credential, not just the user ----------------
@@ -738,7 +747,6 @@ def test_require_scope_uses_the_credentials_scopes(
     assert response.status_code == expected
 
 
-
 def add_person(db_session, user_id=None) -> Person:
     person = Person(identifier="me_person", display_name="Test Person", user_id=user_id)
     db_session.add(person)
@@ -813,3 +821,82 @@ def test_me_queries_off_the_event_loop_one_session_at_a_time(db_session, monkeyp
 
     assert response.json()["setup_warnings"] == ["voyage_api_key"]
     assert set(sessions.begins) == {(False, 1)}
+
+
+def csrf_probe_app() -> FastAPI:
+    app = FastAPI()
+    app.add_middleware(auth.AuthenticationMiddleware)
+
+    @app.api_route("/api/thing", methods=["GET", "POST"])
+    def thing():
+        return {"ok": True}
+
+    return app
+
+
+@pytest.mark.parametrize(
+    "method, carrier, headers, status",
+    [
+        ("POST", "cookie", lambda: {"Sec-Fetch-Site": "same-origin"}, 200),
+        ("POST", "cookie", lambda: {"Sec-Fetch-Site": "none"}, 200),
+        ("POST", "cookie", lambda: {"Origin": settings.SERVER_URL.rstrip("/")}, 200),
+        ("POST", "cookie", lambda: {}, 200),
+        ("POST", "cookie", lambda: {"Sec-Fetch-Site": "same-site"}, 403),
+        ("POST", "cookie", lambda: {"Sec-Fetch-Site": "cross-site"}, 403),
+        ("POST", "cookie", lambda: {"Origin": "https://sibling.example.org"}, 403),
+        ("POST", "cookie", lambda: {"Origin": "null"}, 403),
+        ("GET", "cookie", lambda: {"Sec-Fetch-Site": "same-site"}, 200),
+        ("POST", "bearer", lambda: {"Sec-Fetch-Site": "cross-site", "Origin": "https://sibling.example.org"}, 200),
+    ],
+    ids=[
+        "same-origin", "typed-url", "own-origin", "no-browser-headers", "sibling-site", "cross-site",
+        "foreign-origin", "opaque-origin", "cookie-get", "bearer-cross-site",
+    ],
+)
+def test_cookie_authenticated_writes_must_come_from_the_ui_origin(
+    db_session, monkeypatch, method, carrier, headers, status
+):
+    # Cookies ride along on requests a sibling site's page makes, so a cookie alone can't vouch for a write.
+    monkeypatch.setattr(settings, "DISABLE_AUTH", False)
+    token = make_token(db_session, ["*"], None, "session")
+    cookies, auth_headers = {
+        "cookie": ({settings.SESSION_COOKIE_NAME: token}, {}),
+        "bearer": ({}, {"Authorization": f"Bearer {token}"}),
+    }[carrier]
+    client = TestClient(csrf_probe_app(), cookies=cookies)
+
+    response = client.request(method, "/api/thing", headers=auth_headers | headers())
+
+    assert response.status_code == status
+
+
+@pytest.mark.parametrize(
+    "cookies, refused",
+    [([], False), ([f"{settings.SESSION_COOKIE_NAME}=tok"], True), (["access_token=tok"], True)],
+)
+def test_cross_origin_write_is_about_cookie_credentials(cookies, refused):
+    headers = [(b"sec-fetch-site", b"cross-site")] + [(b"cookie", c.encode()) for c in cookies]
+    request = Request({"type": "http", "method": "POST", "path": "/api/thing", "headers": headers})
+
+    assert auth.cross_origin_cookie_write(request) is refused
+
+
+class TagsUpdate(BaseModel):
+    name: str | None = None
+    tags: list[str] | None = None
+
+
+@pytest.mark.parametrize(
+    "body, expected",
+    [
+        ({}, {"name": "old", "tags": ["a"]}),
+        ({"tags": []}, {"name": "old", "tags": []}),
+        # Null on a PATCH means unchanged, never a NULL write.
+        ({"name": None, "tags": None}, {"name": "old", "tags": ["a"]}),
+        ({"name": "new"}, {"name": "new", "tags": ["a"]}),
+    ],
+)
+def test_apply_set_fields_copies_only_given_values(body, expected):
+    target = SimpleNamespace(name="old", tags=["a"])
+    apply_set_fields(target, TagsUpdate(**body), ("name", "tags"))
+    assert vars(target) == expected

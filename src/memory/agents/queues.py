@@ -22,7 +22,7 @@ from sqlalchemy import distinct, exists, func, or_, select, tuple_, union_all
 from sqlalchemy.orm import aliased, undefer
 
 from memory.agents.caps import CapExceeded, check_subscription_rate
-from memory.agents.fire import count_failure, hold_back, trip
+from memory.agents.fire import count_failure, hold_back, trip_now
 from memory.agents.principal import PrincipalRevoked
 from memory.agents.raw_events import ACCOUNTS, ROUTABLE, account_owner, container_of, reads_container
 from memory.agents.spec import MAX_TEXT_CHARS
@@ -73,8 +73,8 @@ CLAIM_SCAN = 200
 # Workers poll about every second, so a claim that fails waits this long before
 # its next attempt, or a passing error would use up every attempt at once.
 CLAIM_RETRY = timedelta(minutes=1)
-# Runs one claim walks past for a worker that can't render them, so a key narrower
-# than the queue's runs can't scan it end to end on every poll.
+# Runs one claim walks past for a worker that can't render or read them, so a key
+# narrower than the queue's can't scan it end to end on every poll.
 MAX_PASSED_RAW = 20
 
 
@@ -375,6 +375,32 @@ def locked_group(
     return next(iter(due_batches(list(pending), batch, now)), [])
 
 
+def left_for_others(
+    db: DBSession, owner: User, claimer: APIKey | None, scan: Collection[Any]
+) -> set[tuple[int, int]]:
+    """The (subscription, item) deliveries of a scanned page that their subscription can
+    read and `claimer` can't. delivery_run would leave them pending for another worker,
+    so a claim passes them without locking or settling anything. Removals, and
+    subscriptions whose key is gone, are left to delivery_run."""
+    items: dict[int, list[int]] = {}
+    for row in scan:
+        if bytes(row.content_hash) != REMOVED_VERSION:
+            items.setdefault(row.subscription_id, []).append(row.item_id)
+    claimer_can = set(accessible_ids(db, owner, claimer, [i for ids in items.values() for i in ids]))
+    left: set[tuple[int, int]] = set()
+    for subscription_id, ids in items.items():
+        unreadable = [i for i in ids if i not in claimer_can]
+        subscription = db.get(Subscription, subscription_id) if unreadable else None
+        if subscription is None:
+            continue
+        try:
+            key = subscription_key(db, subscription, owner)
+        except PrincipalRevoked:
+            continue
+        left |= {(subscription_id, i) for i in accessible_ids(db, owner, key, unreadable)}
+    return left
+
+
 def delivery_run(
     db: DBSession,
     subscription: Subscription,
@@ -463,13 +489,14 @@ def take_from_queue(
         ).all()
         if not scan:
             return None if raw_at is None else queued_run(db, owner, queue, claimer, raw=True)
+        left = left_for_others(db, owner, claimer, scan)
         for created_at, subscription_id, item_id, version in scan:
             if raw_at is not None and raw_at <= created_at:
                 if (run := queued_run(db, owner, queue, claimer, raw=True)) is not None:
                     return run
                 raw_at = None
             cursor = (created_at, item_id)
-            if subscription_id in passed:
+            if subscription_id in passed or (subscription_id, item_id) in left:
                 continue
             subscription = lock_subscription(db, subscription_id)
             if subscription is None:
@@ -498,7 +525,7 @@ def take_from_queue(
             # subscription, as they do an agent subscription.
             except (PrincipalRevoked, ValidationError) as e:
                 db.rollback()
-                trip(db, subscription_id, owner, str(e))
+                trip_now(db, subscription_id, str(e))
             except Exception as e:
                 logger.exception("could not claim deliveries of subscription %s", subscription_id)
                 refs = [delivery_ref(d.item_id, d.content_hash) for d in group]

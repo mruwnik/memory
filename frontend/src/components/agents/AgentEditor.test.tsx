@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest'
-import { Route, Routes, useLocation } from 'react-router-dom'
+import { Route, Routes, useLocation, useNavigate } from 'react-router-dom'
 import { renderWithRouter, screen, waitFor, within } from '@/test/utils'
 import { MCPError } from '@/hooks/useMCP'
 import { defaultSpec, type Catalog } from '@/hooks/useAgents'
@@ -13,7 +13,7 @@ const catalog: Catalog = {
     capabilities: { tool_choice_required: false, strict_tools: true, reasoning_levels: ['medium'], sampling_params: false, native_web_search: true, native_web_fetch: true, max_output_tokens: 128000 },
     extras_schema: {},
   }],
-  ceilings: { max_timeout_sec: 1800, max_runs_per_hour: 60, default_user_key_run_cost_usd: '2.00' },
+  ceilings: { max_timeout_sec: 1800, max_runs_per_hour: 60, default_user_key_run_cost_usd: '2.00', default_user_key_daily_cost_usd: '20.00' },
   default_model: 'anthropic/claude-sonnet-5-5',
   agents: [],
   subscription_source_types: [],
@@ -40,9 +40,13 @@ vi.mock('@/hooks/useAgents', async (orig) => ({
 beforeEach(() => { saveDefinition.mockReset() })
 
 const Where = () => <p data-testid="where">{useLocation().pathname}</p>
+const Back = () => {
+  const navigate = useNavigate()
+  return <button onClick={() => navigate(-1)}>Back</button>
+}
 
 const renderAt = (path: string) => renderWithRouter(
-  <><Routes><Route path="/agents/:id" element={<AgentEditor />} /><Route path="/agents" element={<p>Agent list</p>} /></Routes><Where /></>,
+  <><Routes><Route path="/agents/:id" element={<AgentEditor />} /><Route path="/agents" element={<p>Agent list</p>} /></Routes><Where /><Back /></>,
   { initialEntries: [path] },
 )
 
@@ -78,6 +82,23 @@ describe('AgentEditor', () => {
     expect(screen.getByRole('link', { name: /Agents/ })).toHaveAttribute('href', '/agents')
   })
 
+  it('starts blank when Back returns from a just-created agent to New agent', async () => {
+    const created = { id: 7, name: 'digest', description: 'daily', spec: defaultSpec('anthropic/claude-sonnet-5-5') }
+    saveDefinition.mockResolvedValue(created)
+    agents.getDefinition.mockResolvedValue(created)
+    agents.listRuns.mockResolvedValue([])
+    const { user } = renderAt('/agents/new')
+    await user.type(await screen.findByLabelText('Name'), 'digest')
+    await user.click(screen.getByRole('button', { name: 'Create agent' }))
+    await waitFor(() => expect(screen.getByTestId('where')).toHaveTextContent('/agents/7'))
+
+    await user.click(screen.getByRole('button', { name: 'Back' }))
+
+    expect(await screen.findByRole('button', { name: 'Create agent' })).toBeInTheDocument()
+    expect(screen.getByLabelText('Name')).toHaveValue('')
+    expect(screen.getByLabelText('Description')).toHaveValue('')
+  })
+
   it('does not ask to discard when saving a new agent takes you to its page', async () => {
     saveDefinition.mockResolvedValue({ id: 7, name: 'digest', description: '', spec: defaultSpec('anthropic/claude-sonnet-5-5') })
     agents.getDefinition.mockResolvedValue({ id: 7, name: 'digest', description: '', spec: defaultSpec('anthropic/claude-sonnet-5-5') })
@@ -101,6 +122,23 @@ describe('AgentEditor', () => {
     await waitFor(() => expect(screen.getByTestId('where')).toHaveTextContent('/agents'))
     expect(screen.getByText('Agent list')).toBeInTheDocument()
     expect(screen.queryByText(/Discard unsaved changes/)).not.toBeInTheDocument()
+  })
+
+  it('shows the warnings a save returns, until the next save', async () => {
+    const stored = { id: 7, name: 'digest', description: '', spec: defaultSpec('anthropic/claude-sonnet-5-5') }
+    const warning = 'An ingest subscription feeds this agent: outside content can now steer web_fetch'
+    agents.getDefinition.mockResolvedValue(stored)
+    agents.listRuns.mockResolvedValue([])
+    saveDefinition.mockResolvedValueOnce({ ...stored, name: 'digest!', warnings: [warning] })
+    saveDefinition.mockResolvedValueOnce({ ...stored, name: 'digest!!' })
+    const { user } = renderAt('/agents/7')
+    await user.type(await screen.findByLabelText('Name'), '!')
+    await user.click(screen.getByRole('button', { name: 'Save' }))
+    expect(await screen.findByText(warning)).toBeInTheDocument()
+
+    await user.type(screen.getByLabelText('Name'), '!')
+    await user.click(screen.getByRole('button', { name: 'Save' }))
+    await waitFor(() => expect(screen.queryByText(warning)).not.toBeInTheDocument())
   })
 
   it('asks before leaving a dirty agent', async () => {

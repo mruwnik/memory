@@ -89,6 +89,37 @@ describe('PollCreate - range validation', () => {
   })
 })
 
+it('blocks a poll with more slots than one response can hold', async () => {
+  mockMcp({})
+  const { user } = renderCreate()
+  await user.type(screen.getByLabelText(/Poll title/), 'Offsite')
+  fireEvent.change(screen.getByLabelText(/Start date/), { target: { value: '2030-01-01' } })
+  fireEvent.change(screen.getByLabelText(/End date/), { target: { value: '2030-01-09' } })
+  const duration = screen.getByLabelText('Time slot duration')
+  fireEvent.change(duration, { target: { value: '15' } })
+
+  expect(duration).toHaveAccessibleDescription(/288 time slots; a poll can offer at most 200/)
+  expect(screen.getByRole('button', { name: 'Create poll' })).toBeDisabled()
+
+  fireEvent.change(duration, { target: { value: '30' } })
+  expect(screen.getByRole('button', { name: 'Create poll' })).toBeEnabled()
+})
+
+// The server's 366-day limit needs no check of its own: a day offers at least one slot, so the slot cap binds first.
+it('blocks a poll running longer than the server allows', async () => {
+  mockMcp({})
+  const { user } = renderCreate()
+  await user.type(screen.getByLabelText(/Poll title/), 'Year planner')
+  fireEvent.change(screen.getByLabelText(/Start date/), { target: { value: '2030-01-01' } })
+  fireEvent.change(screen.getByLabelText(/End date/), { target: { value: '2031-01-02' } })
+  fireEvent.change(screen.getByLabelText('Start hour'), { target: { value: '9' } })
+  fireEvent.change(screen.getByLabelText('End hour'), { target: { value: '10' } })
+  fireEvent.change(screen.getByLabelText('Time slot duration'), { target: { value: '60' } })
+
+  expect(screen.getByLabelText('Time slot duration')).toHaveAccessibleDescription(/367 time slots/)
+  expect(screen.getByRole('button', { name: 'Create poll' })).toBeDisabled()
+})
+
 describe('PollCreate - submission', () => {
   it('creates the poll and navigates to its results page on success', async () => {
     mockMcp({ slug: 'sprint-planning', id: 1 })
@@ -98,7 +129,7 @@ describe('PollCreate - submission', () => {
     expect(await screen.findByText('Results for poll')).toBeInTheDocument()
   })
 
-  it('sends the entered title to the upsert call', async () => {
+  it('sends the entered title and daily hours to the upsert call', async () => {
     const fetchMock = mockMcp({ slug: 'abc', id: 2 })
     const { user } = renderCreate()
     await user.type(screen.getByLabelText(/Poll title/), 'Quarterly Review')
@@ -108,7 +139,9 @@ describe('PollCreate - submission', () => {
         ([u, init]) => mcpToolFromRequest(u, init) === 'polling_upsert_poll',
       )
       expect(call).toBeTruthy()
-      expect(String(call?.[1]?.body)).toContain('Quarterly Review')
+      const body = String(call?.[1]?.body)
+      expect(body).toContain('Quarterly Review')
+      expect(body).toContain('"window_start_hour":9,"window_end_hour":17')
     })
   })
 

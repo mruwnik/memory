@@ -153,7 +153,7 @@ class ProxiedHTTPClient(HTTPClient):
     async def dial(self, url: str) -> aiohttp.ClientWebSocketResponse:
         """discord.py's ``ws_connect``, which reads frames of any size, with the
         size capped."""
-        session: aiohttp.ClientSession = self._HTTPClient__session  # type: ignore[attr-defined]
+        session: aiohttp.ClientSession = self._HTTPClient__session  # pyright: ignore[reportAttributeAccessIssue]
         return await session.ws_connect(
             url,
             proxy=self.proxy,

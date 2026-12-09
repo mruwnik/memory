@@ -22,7 +22,6 @@ interface FormData extends Record<ContactKey, ContactValue> {
   identifier: string
   display_name: string
   aliases: string
-  tags: string
   notes: string
   slackTeam: string
   slackUser: string
@@ -78,7 +77,6 @@ const PersonFormModal = ({
     identifier: initialData?.identifier || '',
     display_name: initialData?.display_name || '',
     aliases: initialData?.aliases?.join(', ') || '',
-    tags: initialData?.tags?.join(', ') || '',
     notes: '',
     ...Object.fromEntries(CONTACT_FIELDS.map(({ key }) => [key, contactValue(initialData?.contact_info?.[key])])) as Record<ContactKey, ContactValue>,
     slackTeam: '',
@@ -151,7 +149,6 @@ const PersonFormModal = ({
           ...aliases.map(alias => [alias, true] as const),
           ...(initialData?.aliases ?? []).filter(alias => !aliases.includes(alias)).map(alias => [alias, null] as const),
         ]),
-        tags: parseCommaSeparated(form.tags),
         content: form.notes || undefined,
         contact_info: Object.keys(slackChanges).length ? { ...contact_info, slack: slackChanges } : contact_info,
       }
@@ -164,7 +161,6 @@ const PersonFormModal = ({
         identifier: form.identifier,
         display_name: form.display_name,
         aliases: parseCommaSeparated(form.aliases),
-        tags: parseCommaSeparated(form.tags),
         content: form.notes || undefined,
         contact_info: Object.keys(contact_info).length > 0 ? contact_info : undefined,
       }
@@ -218,16 +214,6 @@ const PersonFormModal = ({
               value={form.aliases}
               onChange={(e) => setForm({ ...form, aliases: e.target.value })}
               placeholder="e.g., @alice_c, alice.chen@work.com"
-            />
-          </Field>
-
-          <Field label="Tags" hint="Comma-separated tags for categorization">
-            <Input
-              id="person-tags"
-              type="text"
-              value={form.tags}
-              onChange={(e) => setForm({ ...form, tags: e.target.value })}
-              placeholder="e.g., work, friend, engineering"
             />
           </Field>
 

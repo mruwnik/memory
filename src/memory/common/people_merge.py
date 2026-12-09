@@ -4,7 +4,7 @@ import logging
 from functools import reduce
 from typing import Any
 
-from sqlalchemy import select
+from sqlalchemy import select, update
 from sqlalchemy.orm import InstrumentedAttribute
 
 from memory.common.db.connection import DBSession
@@ -15,6 +15,7 @@ from memory.common.db.models import (
     Person,
     PersonTidbit,
     Project,
+    SourceItem,
     Team,
     team_members,
 )
@@ -155,7 +156,14 @@ def merge_team_memberships(session: DBSession, primary: Person, secondaries: lis
 
 
 def merge_source_items(session: DBSession, primary: Person, secondaries: list[Person]) -> int:
-    """Move source_item associations, deduplicating. Returns count moved."""
+    """Move source_item associations, deduplicating, and mark the moved items'
+    Qdrant payloads stale, as they still list the secondaries. Returns count moved."""
+    moved_items = select(source_item_people.c.source_item_id).where(
+        source_item_people.c.person_id.in_([sec.id for sec in secondaries])
+    )
+    session.execute(
+        update(SourceItem).where(SourceItem.id.in_(moved_items)).values(access_payload_stale=True)
+    )
     total = 0
     for sec in secondaries:
         sec_items = session.execute(

@@ -62,7 +62,7 @@ describe('TaskPeopleField', () => {
 
   it('searches people on the server and adds the one picked', async () => {
     listPeople.mockImplementation(async ({ search }: { search?: string }) =>
-      search === 'ann' ? [{ ...ann, identifier: 'ann', aliases: [], contact_info: {}, tags: [], created_at: null }] : [])
+      search === 'ann' ? [{ ...ann, identifier: 'ann', aliases: [], contact_info: {}, created_at: null }] : [])
     const { onChange, user } = renderField()
 
     await user.type(screen.getByLabelText('Only for these people'), 'ann')
@@ -83,5 +83,6 @@ describe('TaskPeopleField', () => {
     await user.click(screen.getByLabelText('Only for these people'))
     await waitFor(() => expect(listPeople).toHaveBeenCalled())
     expect(screen.getByRole('option', { name: /Test User/ })).toBeInTheDocument()
+    expect(screen.getByLabelText('Only for these people')).toHaveAccessibleDescription(/People search isn't available: missing scope/)
   })
 })

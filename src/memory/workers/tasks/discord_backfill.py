@@ -91,12 +91,15 @@ def resolve_channel_bot(channel_id: int) -> BotAccess | None:
 
 @app.task(name=BACKFILL_DISCORD_CHANNEL)
 @tracked_task
-def backfill_channel(channel_id: int, before_id: int | None = None) -> dict[str, Any]:
+def backfill_channel(
+    channel_id: int, before_id: int | None = None, catch_up: list[int] | None = None
+) -> dict[str, Any]:
     """Backfill historical messages for one channel (or thread).
 
     Idempotent and resumable. On the first run (``before_id`` is None) it starts
     from ``MIN(message_id)`` for the channel; if a run fills the per-run budget
-    it re-dispatches itself with ``before_id`` set to the oldest id it fetched.
+    it re-dispatches itself with ``before_id`` set to the oldest id it fetched,
+    or, when the catch-up of recent messages ran out, with ``catch_up``.
     Carrying the cursor in the task args (rather than re-reading MIN) decouples
     continuation progress from the async ``ADD_DISCORD_MESSAGE`` queue, which
     stores rows on a *separate* worker — re-deriving MIN before that queue
@@ -136,6 +139,7 @@ def backfill_channel(channel_id: int, before_id: int | None = None) -> dict[str,
                 settings.DISCORD_BACKFILL_MAX_MESSAGES_PER_RUN,
                 before_id=before_id,
                 catch_up_days=settings.DISCORD_CATCH_UP_DAYS,
+                catch_up=catch_up,
             )
         )
 
@@ -143,11 +147,12 @@ def backfill_channel(channel_id: int, before_id: int | None = None) -> dict[str,
         # Continue from the oldest id fetched this run; short countdown, lock
         # released. Carrying the cursor in task args (not re-reading MIN) keeps
         # progress independent of the async ADD queue.
-        backfill_channel.apply_async(
-            args=[channel_id],
-            kwargs={"before_id": result["oldest_message_id"]},
-            countdown=5,
+        cursor = (
+            {"catch_up": result["catch_up"]}
+            if "catch_up" in result
+            else {"before_id": result["oldest_message_id"]}
         )
+        backfill_channel.apply_async(args=[channel_id], kwargs=cursor, countdown=5)
 
     return {"status": "ok", "channel_id": channel_id, **result}
 

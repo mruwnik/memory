@@ -1,9 +1,7 @@
 """Exceptions raised by project orchestration.
 
-Each exception carries a default human-readable message that matches the
-strings the MCP layer used to embed in `{"error": ..., "project": None}`
-response dicts. The MCP layer now catches these and translates them back
-to that shape; non-MCP callers can let them propagate.
+Each carries a message meant for the caller: the MCP error middleware passes
+ProjectError through to the client as the tool error.
 """
 
 

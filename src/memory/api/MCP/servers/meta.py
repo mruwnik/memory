@@ -3,8 +3,9 @@
 import asyncio
 import logging
 from collections import defaultdict
-from datetime import datetime, timezone
+from datetime import timezone
 from typing import Annotated, Any, Literal, TypedDict, get_args, get_type_hints
+from zoneinfo import ZoneInfo
 
 import sqlalchemy as sa
 from fastmcp import FastMCP
@@ -12,16 +13,15 @@ from fastmcp.server.dependencies import get_access_token
 from memory.api.MCP.servers.core import (
     SEARCH_FILTERS,
     SEARCHABLE_COLLECTIONS,
-    get_current_user_access_filter,
 )
 from memory.agents.system import CHUNK_SCORE, HYDE, QUERY_ANALYSIS
 from memory.agents.clock import Notify, add_timer
-from memory.agents.mcp_client import calling_run
+from memory.agents.mcp_client import in_run
 from memory.api.auth import lookup_principal, token_api_key
-from memory.api.MCP.access import get_mcp_current_user
+from memory.api.MCP.access import get_current_user_access_filter, get_mcp_current_user
 from memory.api.MCP.visibility import READ_ONLY, require_scopes, visible_when
 from memory.api.search.search import searcher_keys
-from memory.api.search.filters import FILTER_REGISTRY, QdrantUnsupported
+from memory.api.search.filters import FILTER_REGISTRY
 from memory.api.search.types import MCPSearchFilters
 from memory.common.access_control import apply_access_filter_to_query
 from memory.common import embedding, qdrant
@@ -34,7 +34,7 @@ from memory.common.instance_settings import (
     value as setting,
 )
 from memory.common.collections import SESSION_COLLECTIONS
-from memory.common.dates import parse_wall_clock_utc
+from memory.common.dates import now_utc, parse_wall_clock_utc
 from memory.common.celery_app import SEND_NOTIFICATION
 from memory.common.celery_app import app as celery_app
 from memory.common.db.connection import DBSession, make_session
@@ -120,6 +120,7 @@ def get_schema(klass: type[SourceItem]) -> dict[str, SchemaArg]:
 
 
 SEARCH_FILTER_DESCRIPTIONS = {name: description for name, description, _ in SEARCH_FILTERS}
+RESOLVED_FILTER_KEYS = {"mail": ["account"], "message": ["network", "chat"]}
 
 
 def type_name(type_: Any) -> str:
@@ -127,23 +128,20 @@ def type_name(type_: Any) -> str:
 
 
 def search_filters(collection: str) -> dict[str, SchemaArg]:
-    """The `search` filters that can narrow results in ``collection``.
-
-    Filters without a vector-search translation are left out: `search` would
-    reject them.
-    """
+    """The `search` filters that can narrow results in ``collection``."""
     types = get_type_hints(MCPSearchFilters)
     registry_keys = [
         spec.key
         for spec in FILTER_REGISTRY.values()
-        if not isinstance(spec.qdrant_op, QdrantUnsupported)
-        and spec.applies_to(collection)
+        if spec.applies_to(collection)
     ]
-    # Outside the registry, but `search` applies them to every collection.
+    # Outside the registry, but `search` applies them: created_at everywhere, the
+    # rest resolved to the mail account's or Beeper chats' ids.
     created_at_keys = ["min_created_at", "max_created_at"]
+    resolved_keys = RESOLVED_FILTER_KEYS.get(collection, [])
     return {
         key: SchemaArg(type=type_name(types[key]), description=SEARCH_FILTER_DESCRIPTIONS[key])
-        for key in registry_keys + created_at_keys
+        for key in registry_keys + created_at_keys + resolved_keys
     }
 
 
@@ -152,7 +150,8 @@ def search_filters(collection: str) -> dict[str, SchemaArg]:
 async def get_metadata_schemas() -> dict[str, CollectionMetadata]:
     """Get the metadata schema for each collection used in the knowledge base.
 
-    These schemas can be used to filter the knowledge base.
+    `schema` describes the fields stored items carry; only the keys under `filters`
+    are accepted as `search` filters.
 
     Returns: A mapping of collection names to their metadata schema, the
     `search` filters that apply to them, and their size.
@@ -231,9 +230,16 @@ async def get_tags() -> list[str]:
 @meta_mcp.tool(annotations=READ_ONLY)
 @visible_when(require_scopes(SCOPE_READ))
 async def get_current_time() -> dict:
-    """Get the current time in UTC."""
-    logger.info("get_current_time tool called")
-    return {"current_time": datetime.now(timezone.utc).isoformat()}
+    """Get the current time: current_time in UTC, and local_time and timezone on
+    the user's clock, which is where their "today" and "tomorrow" fall."""
+    now = now_utc()
+    user = get_mcp_current_user()
+    tz = user.timezone if user else "UTC"
+    return {
+        "current_time": now.isoformat(),
+        "local_time": now.astimezone(ZoneInfo(tz)).isoformat(),
+        "timezone": tz,
+    }
 
 
 @meta_mcp.tool(annotations=READ_ONLY)
@@ -319,7 +325,7 @@ async def notify_user(
 
         if scheduled_time:
             # Content a run read must not be able to plant work that outlives it.
-            if calling_run(get_access_token()) is not None:
+            if in_run():
                 raise ValueError("an agent run can't set timers; notify now instead")
             scheduled_dt = parse_wall_clock_utc(scheduled_time, current_user["user"]["timezone"])
             if scheduled_dt is None:

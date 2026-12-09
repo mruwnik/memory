@@ -18,7 +18,13 @@ from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
-from memory.api.auth import assert_project_membership, get_interactive_user, resolve_user_filter
+from memory.api.auth import (
+    apply_set_fields,
+    get_interactive_user,
+    placement_checked,
+    resolve_user_filter,
+    tree_chains,
+)
 from memory.api.llm_keys import LLMKeyInput, LLMKeyView, apply_llm_key, llm_key_view
 from memory.beeper import ingest, state
 from memory.common import settings
@@ -39,6 +45,8 @@ from memory.common.beeper import (
 )
 from memory.common.db.connection import get_session
 from memory.common.db.models import BeeperAccount, BeeperChat, BeeperNetwork, User
+from memory.common.db.models.events import record_removed
+from memory.common.db.models.source_items import BeeperMessage
 
 logger = logging.getLogger(__name__)
 
@@ -456,12 +464,7 @@ def update_account(
     db: Session = Depends(get_session),
 ) -> AccountResponse:
     account = owned_account(db, account_id, user)
-    if updates.name is not None:
-        account.name = updates.name
-    if updates.collect_by_default is not None:
-        account.collect_by_default = updates.collect_by_default
-    if updates.is_active is not None:
-        account.is_active = updates.is_active
+    apply_set_fields(account, updates, ("name", "collect_by_default", "is_active"))
     db.commit()
     db.refresh(account)
     return account_view(account)
@@ -512,6 +515,13 @@ async def delete_account(
         await sign_out(account)
     except HTTPException:
         signed_out = False
+    messages = (
+        select(BeeperMessage.id)
+        .join(BeeperChat, BeeperChat.id == BeeperMessage.chat_id)
+        .join(BeeperNetwork, BeeperNetwork.id == BeeperChat.network_id)
+        .where(BeeperNetwork.account_id == account.id)
+    )
+    record_removed(db, db.scalars(messages).all())
     db.delete(account)
     db.commit()
     return {"status": "deleted", "signed_out": signed_out, "note": SIGNED_OUT_NOTE}
@@ -691,12 +701,11 @@ def update_network(
     starts_collecting = updates.collect_messages is True and not network.collect_messages
     if updates.collect_messages is not None:
         network.collect_messages = updates.collect_messages
-    if "project_id" in updates.model_fields_set:
-        if updates.project_id is not None:
-            assert_project_membership(db, user, updates.project_id)
-        network.project_id = updates.project_id
-    if updates.sensitivity is not None:
-        network.sensitivity = updates.sensitivity
+    with placement_checked(db, user, tree_chains(network, network.chats)):
+        if "project_id" in updates.model_fields_set:
+            network.project_id = updates.project_id
+        if updates.sensitivity is not None:
+            network.sensitivity = updates.sensitivity
     apply_llm_key(db, user, network, updates.llm_key)
     if starts_collecting:
         ingest.resume_backfills(network.chats)
@@ -737,12 +746,11 @@ def update_chat(
     collected = chat.should_collect
     if "collect_messages" in updates.model_fields_set:
         chat.collect_messages = updates.collect_messages
-    if "project_id" in updates.model_fields_set:
-        if updates.project_id is not None:
-            assert_project_membership(db, user, updates.project_id)
-        chat.project_id = updates.project_id
-    if "sensitivity" in updates.model_fields_set:
-        chat.sensitivity = updates.sensitivity
+    with placement_checked(db, user, [[chat, chat.network]]):
+        if "project_id" in updates.model_fields_set:
+            chat.project_id = updates.project_id
+        if "sensitivity" in updates.model_fields_set:
+            chat.sensitivity = updates.sensitivity
     starts_collecting = chat.should_collect and not collected
     if starts_collecting:
         ingest.resume_backfills([chat])

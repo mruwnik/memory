@@ -194,7 +194,8 @@ services:
           memory: 128M
 
   qdrant:
-    image: qdrant/qdrant:v1.14.1
+    # Qdrant 1.16.3, which first opens storage from 1.14 or older with 1.15.
+    build: docker/qdrant
     restart: unless-stopped
     # Docker's default soft limit of 1024 runs out once segments and payload
     # indexes pile up during ingestion, and qdrant stops accepting connections.
@@ -244,6 +245,13 @@ services:
       kbnet:
       beepernet:
     security_opt: ["no-new-privileges=true"]
+    # The internet-facing service: code execution in it must not rewrite its
+    # code or SPA bundle, nor spoof traffic on the internal networks (NET_RAW).
+    read_only: true
+    tmpfs:
+      - /tmp
+      - /var/tmp
+    cap_drop: [ALL]
     # Healthy, not just started: the api reads its module flags from Postgres as it boots,
     # and its rate limits count in Redis.
     depends_on:

@@ -20,7 +20,7 @@ import logging
 import secrets
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
-from typing import Any, cast
+from typing import Any, Coroutine, cast
 from urllib.parse import urlencode, urlparse
 
 import httpx
@@ -48,6 +48,7 @@ from sqlalchemy.exc import OperationalError
 from memory.common import settings
 from memory.common.db.connection import make_session
 from memory.common.db.models import ExternalMCPServer, ServerStatus
+from memory.common.one_line_logs import log_url
 from memory.common.redis_pool import get_redis
 from memory.common.safe_http import public_http_client
 
@@ -127,7 +128,7 @@ def describe(error: BaseException | str) -> str:
 
 
 def unreachable(what: str, url: str, error: BaseException | str) -> MCPServerError:
-    logger.warning("%s for %s failed: %s", what, url, describe(error))
+    logger.warning("%s for %s failed: %s", what, log_url(url), describe(error))
     return MCPServerError(UNREACHABLE)
 
 
@@ -248,7 +249,7 @@ async def register_client(
             f"app with redirect URI {redirect_uri()} and enter its client id and secret"
         )
     metadata = OAuthClientMetadata(
-        redirect_uris=[redirect_uri()],  # type: ignore[list-item]
+        redirect_uris=[redirect_uri()],  # pyright: ignore[reportArgumentType]
         token_endpoint_auth_method=registration_auth_method(auth.auth_methods),
         grant_types=["authorization_code", "refresh_token"],
         response_types=["code"],
@@ -368,8 +369,8 @@ async def token_request(server: ExternalMCPServer, data: dict[str, str]) -> OAut
     if response.status_code in (400, 401):
         logger.info(
             "token endpoint %s refused the grant: %s",
-            endpoint,
-            response.text[:MAX_LOGGED_BODY],
+            log_url(endpoint),
+            response.status_code,
         )
         raise TokenRejected()
     if response.status_code != 200:
@@ -430,12 +431,42 @@ def locked_row(db: Any, server_id: int) -> ExternalMCPServer | None:
         raise MCPServerError("couldn't refresh the MCP server's authorization; try again") from e
 
 
+# Refreshes whose caller gave up, kept referenced until they finish.
+_detached: set[asyncio.Future] = set()
+
+
+def run_to_end[T](coro: Coroutine[Any, Any, T]) -> T:
+    """``asyncio.run`` that lets refreshes whose callers gave up finish first:
+    ending the loop cancels them, and a refresh token the provider already
+    rotated would be lost."""
+
+    async def main() -> T:
+        try:
+            return await coro
+        finally:
+            if _detached:
+                await asyncio.wait(set(_detached), timeout=TOKEN_DEADLINE_SEC + 5)
+
+    return asyncio.run(main())
+
+
 async def refresh_locked(server_id: int, stale_token: str | None) -> str:
     """A fresh access token for the server, refreshing at most once across workers.
 
     The row lock is held across one bounded token request: rotating refresh
-    tokens mean a second, racing refresh would invalidate the first.
+    tokens mean a second, racing refresh would invalidate the first. A caller's
+    timeout doesn't cancel the refresh: once the provider has rotated the
+    refresh token, only storing the new one keeps the server authorized.
     """
+    refresh = asyncio.ensure_future(refresh_and_store(server_id, stale_token))
+    _detached.add(refresh)
+    refresh.add_done_callback(_detached.discard)
+    # Its caller, if still waiting, gets the outcome; otherwise it's dropped quietly.
+    refresh.add_done_callback(lambda done: done.cancelled() or done.exception())
+    return await asyncio.shield(refresh)
+
+
+async def refresh_and_store(server_id: int, stale_token: str | None) -> str:
     with make_session() as db:
         # In a thread: waiting on another worker's lock mustn't block the loop.
         server = await asyncio.to_thread(locked_row, db, server_id)
@@ -472,8 +503,9 @@ async def reject_token(server_id: int, token: str | None) -> ReauthRequired:
         return ReauthRequired(server, transitioned)
 
 
-async def revoke(server: ExternalMCPServer) -> None:
-    """Best-effort RFC 7009 revocation of the server's stored tokens."""
+async def revoke(server: ExternalMCPServer) -> bool:
+    """Best-effort RFC 7009 revocation of the server's stored tokens. Whether the
+    server accepted every token sent; True when there was nothing to send."""
     endpoint = server.revocation_endpoint
     tokens = [
         (t, hint)
@@ -481,7 +513,8 @@ async def revoke(server: ExternalMCPServer) -> None:
         if t
     ]
     if not endpoint or not tokens:
-        return
+        return True
+    accepted = True
     try:
         async with (
             asyncio.timeout(TOKEN_DEADLINE_SEC),
@@ -493,13 +526,15 @@ async def revoke(server: ExternalMCPServer) -> None:
                     endpoint, data=body, auth=auth or httpx.USE_CLIENT_DEFAULT
                 )
                 if not response.is_success:
+                    accepted = False
                     logger.info(
-                        "revoking a %s at %s failed: %s %s",
+                        "revoking a %s at %s failed: %s",
                         hint,
-                        endpoint,
+                        log_url(endpoint),
                         response.status_code,
-                        response.text[:MAX_LOGGED_BODY],
                     )
     except (httpx.HTTPError, TimeoutError) as e:
-        logger.info("revoking tokens at %s failed: %r", endpoint, e)
+        logger.info("revoking tokens at %s failed: %s", log_url(endpoint), type(e).__name__)
+        return False
+    return accepted
 

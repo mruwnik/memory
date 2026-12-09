@@ -1,11 +1,10 @@
 import { useState, useEffect, useCallback } from 'react'
 import { useSlack, SlackWorkspace, SlackWorkspaceApp, SlackChannel, SlackChannelUpdate, SlackWorkspaceUpdate } from '@/hooks/useSlack'
 import { useSlackWizard, SlackAppResponse } from '@/hooks/useSlackWizard'
-import { useModule } from '@/hooks/useModule'
-import { useProjects, Project } from '@/hooks/useProjects'
-import { AccessSelects, CollectSelect, PauseButton, PUSH_CAUSES, PushBadge, SyncButton, SyncFailure, formatRelativeTime, lazySubList, useBusy } from '../shared'
+import { Project } from '@/hooks/useProjects'
+import { AccessSelects, CollectSelect, PauseButton, PUSH_CAUSES, PushBadge, SyncButton, SyncFailure, formatRelativeTime, lazySubList, useBusy, useSourceProjects } from '../shared'
 import { LLMKeyField } from '../LLMKeyField'
-import { Field, Select, Hint, Badge, Button, ConfirmButton, EmptyState, ErrorState, ExpandToggle, List, LoadingState, Row, RowError, Section, SubList, Tone, cx, useActionNotice, useSubmit } from '@/components/shared/ui'
+import { Field, Select, Hint, Badge, Button, ConfirmButton, EmptyState, ErrorState, ExpandToggle, Input, List, LoadingState, Row, RowError, Section, SubList, ToggleGroup, Tone, cx, useActionNotice, useSubmit } from '@/components/shared/ui'
 import { useSourcesContext } from '../context'
 import { SlackAppWizard } from './SlackAppWizard'
 
@@ -19,8 +18,7 @@ export const SlackPanel = () => {
     listChannels,
     updateChannel,
   } = useSlack()
-  const { listProjects } = useProjects()
-  const teamsOn = useModule('teams')
+  const listProjects = useSourceProjects()
   const { getApp, listApps, deleteApp } = useSlackWizard()
 
   const [workspaces, setWorkspaces] = useState<SlackWorkspace[]>([])
@@ -33,7 +31,7 @@ export const SlackPanel = () => {
   const [error, setError] = useState<string | null>(null)
   const [wizardOpen, setWizardOpen] = useState(false)
   const [resume, setResume] = useState<{ app: SlackAppResponse; connected: boolean } | null>(null)
-  const { run, notice } = useActionNotice()
+  const { run, notice } = useActionNotice({ floating: true })
 
   const loadData = useCallback(async () => {
     setLoading(true)
@@ -41,7 +39,7 @@ export const SlackPanel = () => {
     try {
       const [workspacesData, projectsData, appsData] = await Promise.all([
         listWorkspaces(userId),
-        (teamsOn ? listProjects() : Promise.resolve<Project[]>([])),
+        listProjects(),
         listApps(),
       ])
       setWorkspaces(workspacesData)
@@ -54,7 +52,7 @@ export const SlackPanel = () => {
       setLoading(false)
       refreshCounts()
     }
-  }, [listWorkspaces, listProjects, teamsOn, listApps, userId, refreshCounts])
+  }, [listWorkspaces, listProjects, listApps, userId, refreshCounts])
 
   useEffect(() => {
     loadData()
@@ -242,6 +240,31 @@ const collectionStatus = (workspace: SlackWorkspace): CollectionStatus | null =>
   return 'Collecting'
 }
 
+const SWEEP_CHOICES: [number, string][] = [
+  [3600, 'Every hour'],
+  [21600, 'Every 6 hours'],
+  [43200, 'Every 12 hours'],
+  [86400, 'Daily (default)'],
+  [604800, 'Weekly'],
+]
+
+const sweepLabel = (seconds: number) => (seconds % 3600 === 0 ? `Every ${seconds / 3600} hours` : `Every ${Math.round(seconds / 60)} minutes`)
+
+type ChannelKind = 'all' | 'channels' | 'private' | 'dms'
+
+const CHANNEL_KINDS: { value: ChannelKind; label: string }[] = [
+  { value: 'all', label: 'All' },
+  { value: 'channels', label: 'Channels' },
+  { value: 'private', label: 'Private' },
+  { value: 'dms', label: 'DMs' },
+]
+
+const KIND_TYPES: Record<Exclude<ChannelKind, 'all'>, SlackChannel['channel_type'][]> = {
+  channels: ['channel'],
+  private: ['private_channel'],
+  dms: ['dm', 'mpim'],
+}
+
 interface WorkspaceCardProps {
   workspace: SlackWorkspace
   channels: SlackChannel[] | Error | undefined
@@ -273,6 +296,14 @@ const WorkspaceRow = ({
 }: WorkspaceCardProps) => {
   const [toggling, handleToggle] = useBusy(onToggleCollect)
   const update = useSubmit()
+  const [filter, setFilter] = useState('')
+  const [kind, setKind] = useState<ChannelKind>('all')
+  const sweep = workspace.event_reconcile_interval_seconds ?? 86400
+  const shownChannels = Array.isArray(channels)
+    ? channels.filter(c => (kind === 'all' || KIND_TYPES[kind].includes(c.channel_type))
+      && c.name.toLowerCase().includes(filter.trim().toLowerCase()))
+    : []
+  const filtering = filter.trim() !== '' || kind !== 'all'
 
   const status = collectionStatus(workspace)
   const readOnly = !workspace.can_manage
@@ -299,7 +330,7 @@ const WorkspaceRow = ({
         lastEventAt && `Last event: ${formatRelativeTime(lastEventAt)}`,
       ]}
       actions={<>
-        <AccessSelects projectId={workspace.project_id} sensitivity={workspace.sensitivity} projects={projects} disabled={readOnly || update.busy}
+        <AccessSelects projectId={workspace.project_id} sensitivity={workspace.sensitivity} projects={projects} disabled={readOnly} busy={update.busy}
           onChange={changes => update.submit(() => onUpdateWorkspace(changes))} />
         <LLMKeyField compact disabled={readOnly} value={workspace.llm_key} onChange={llm_key => update.submit(() => onUpdateWorkspace({ llm_key }))} />
         <PauseButton active={workspace.collect_messages} onClick={handleToggle} disabled={readOnly || toggling} />
@@ -308,11 +339,14 @@ const WorkspaceRow = ({
             Finish event setup
           </Button>
         ))}
-        <SyncButton onSync={onSync} label="Sync now" />
-        <ConfirmButton confirm={`Disconnect "${workspace.name}"? This will stop collecting messages from this workspace.`} onConfirm={onDisconnect}>Disconnect</ConfirmButton>
+        {workspace.user_connected && <>
+          <SyncButton onSync={onSync} label="Sync now" />
+          <ConfirmButton confirm={`Remove your connection to "${workspace.name}"? Messages are still collected through other members' connections, if any.`} onConfirm={onDisconnect}>Disconnect</ConfirmButton>
+        </>}
       </>}
     >
       {update.error && <RowError live>{update.error}</RowError>}
+      {!workspace.user_connected && <Hint>You are not connected to this workspace, so there is no connection of yours to sync or disconnect.</Hint>}
       {readOnly && <Hint>Only this workspace's owner (the first user to connect it) or an admin can change its settings. You see its public channels and your own DMs and private channels, whose collection you can switch off.</Hint>}
       {workspace.collect_messages && workspace.poll_blocker && <RowError>Not collecting: {workspace.poll_blocker}</RowError>}
       <SyncFailure status={workspace} />
@@ -320,13 +354,11 @@ const WorkspaceRow = ({
         <RowError key={app.id}>Polling stored messages {app.name}'s events never delivered, so they arrived late.</RowError>
       ))}
       <Field label="Background sweep frequency">
-        <Select value={workspace.event_reconcile_interval_seconds ?? 86400} disabled={readOnly || update.busy}
+        <Select value={sweep} disabled={readOnly || update.busy}
           onChange={e => update.submit(() => onUpdateWorkspace({ event_reconcile_interval_seconds: Number(e.target.value) }))}>
-          <option value={3600}>Every hour</option>
-          <option value={21600}>Every 6 hours</option>
-          <option value={43200}>Every 12 hours</option>
-          <option value={86400}>Daily (default)</option>
-          <option value={604800}>Weekly</option>
+          {/* A value set through the API still shows, rather than reading as the first choice */}
+          {!SWEEP_CHOICES.some(([seconds]) => seconds === sweep) && <option value={sweep}>{sweepLabel(sweep)}</option>}
+          {SWEEP_CHOICES.map(([seconds, label]) => <option key={seconds} value={seconds}>{label}</option>)}
         </Select>
       </Field>
       <Hint>
@@ -338,9 +370,15 @@ const WorkspaceRow = ({
       <SubList
         indent
         title={<ExpandToggle expanded={expanded} onClick={onToggleExpand}>Channels ({workspace.channel_count})</ExpandToggle>}
+        actions={expanded && Array.isArray(channels) && channels.length > 0 && <>
+          <Input type="search" aria-label="Filter channels" placeholder="Filter channels..." className="w-48 py-1 text-xs"
+            value={filter} onChange={e => setFilter(e.target.value)} />
+          <ToggleGroup label="Channel type" options={CHANNEL_KINDS} value={kind} onChange={setKind} />
+        </>}
         {...(expanded ? lazySubList(channels, 'channels', onRetryChannels) : {})}
+        {...(expanded && filtering && { empty: 'No channels match' })}
       >
-        {expanded && Array.isArray(channels) && channels.map(channel => (
+        {expanded && shownChannels.map(channel => (
           <ChannelRow
             key={channel.id}
             channel={channel}
@@ -366,28 +404,33 @@ interface ChannelRowProps {
 const ChannelRow = ({ channel, projects, workspaceCollecting, readOnly, onUpdate }: ChannelRowProps) => {
   const [updating, update] = useBusy(onUpdate)
 
-  // Channel type icons
   const typeIcon = {
     channel: '#',
     dm: '💬',
     private_channel: '🔒',
     mpim: '👥',
   }[channel.channel_type] || '#'
+  // The icon is decorative; screen readers get the type as text.
+  const typeName = { dm: 'Direct message', private_channel: 'Private channel', mpim: 'Group DM' }[channel.channel_type]
 
   return (
     <Row
       className="py-2"
       muted={channel.is_archived}
-      title={<span className={cx(channel.is_private && 'italic')}><span aria-hidden="true" className="text-slate-500 mr-1">{typeIcon}</span><span>{channel.name}</span></span>}
-      badges={channel.is_archived && <Badge>Archived</Badge>}
+      title={<span className={cx(channel.is_private && 'italic')}><span aria-hidden="true" className="text-slate-500 mr-1">{typeIcon}</span><span>{channel.name}</span>{typeName && <span className="sr-only"> ({typeName})</span>}</span>}
+      badges={<>
+        {channel.is_archived && <Badge>Archived</Badge>}
+        {readOnly && !channel.effective_collect && <Badge>Not collected</Badge>}
+      </>}
       actions={<>
-        <AccessSelects projectId={channel.project_id} sensitivity={channel.sensitivity} projects={projects} disabled={readOnly || updating || channel.is_archived}
+        <AccessSelects projectId={channel.project_id} sensitivity={channel.sensitivity} projects={projects} disabled={readOnly || channel.is_archived} busy={updating}
           onChange={update} />
         {readOnly && channel.can_switch_off
           ? channel.effective_collect && (
-            <Button size="sm" disabled={updating} onClick={() => update({ collect_messages: false })}>Stop collecting</Button>
+            <ConfirmButton size="sm" confirm={`Stop collecting ${channel.name}? Only the workspace owner can turn it back on.`}
+              confirmLabel="Stop collecting" onConfirm={() => update({ collect_messages: false })}>Stop collecting</ConfirmButton>
           )
-          : <CollectSelect value={channel.collect_messages} inherited={workspaceCollecting} disabled={readOnly || updating || channel.is_archived}
+          : <CollectSelect value={channel.collect_messages} inherited={workspaceCollecting} disabled={readOnly || channel.is_archived} busy={updating}
             onChange={collect_messages => update({ collect_messages })} />}
       </>}
     />

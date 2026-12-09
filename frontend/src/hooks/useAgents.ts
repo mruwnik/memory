@@ -122,6 +122,7 @@ export interface Catalog {
     max_timeout_sec: number
     max_runs_per_hour: number
     default_user_key_run_cost_usd: string
+    default_user_key_daily_cost_usd: string
   }
   default_model: string
   agents: { slug: string; title: string; description: string }[]
@@ -134,8 +135,6 @@ export type KeyProvider = 'anthropic' | 'openai'
 export const PROVIDER_NAMES: Record<KeyProvider, string> = { anthropic: 'Anthropic', openai: 'OpenAI' }
 export const KEY_PROVIDERS = Object.keys(PROVIDER_NAMES) as KeyProvider[]
 export const providerName = (provider: string) => PROVIDER_NAMES[provider as KeyProvider] ?? provider
-// settings.AGENT_DEFAULT_USER_KEY_DAILY_COST_USD, which the API doesn't expose.
-export const DEFAULT_KEY_DAILY_CAP_USD = '20.00'
 
 /** A stored provider API key; the key itself is never returned, only its last 4 characters. */
 export interface ProviderKey {
@@ -183,7 +182,11 @@ export interface ServerTool {
   changed_at?: string | null
 }
 
-export interface KeyList { providers: Record<KeyProvider, ProviderKey[]> }
+export interface KeyList {
+  providers: Record<KeyProvider, ProviderKey[]>
+  /** The daily cap of a key with none of its own, when the agent sets none either. */
+  default_daily_cost_usd: string
+}
 
 export interface ExternalServer {
   id: number
@@ -250,6 +253,7 @@ export interface IngestFilter {
   mentions_me: boolean
   threads_im_in: boolean
   dms_to_me: boolean
+  linked_to_me: boolean
 }
 
 export type Delivery = { mode: 'per_item' } | { mode: 'batch'; window_sec: number; max_items: number }
@@ -313,6 +317,12 @@ export type Subscription =
   | (SubscriptionBase & { kind: 'ingest'; config: IngestConfig })
   | (SubscriptionBase & { kind: 'cron'; config: CronConfig })
   | (SubscriptionBase & { kind: 'raw'; config: RawConfig })
+
+// Only subscription_list_all adds activity and api_key_name.
+type WithoutListFields<S> = S extends unknown ? Omit<S, 'activity' | 'api_key_name'> : never
+export type StoredSubscription = WithoutListFields<Subscription>
+
+export type RunSummary = Pick<AgentRun, 'id' | 'status' | 'created_at' | 'finished_at' | 'error'> & { trigger_ref: Record<string, unknown> }
 
 export interface Timer {
   id: number
@@ -388,6 +398,7 @@ export const emptyFilter = (): IngestFilter => ({
   source_types: [], tags_any: [], channel_ids: [], exclude_channel_ids: [], text_contains: [], regex: null,
   authors_any: [], exclude_authors: [], known_people_only: false, changed_by_any: [], exclude_changed_by: [],
   exclude_own: null, repos: [], mentions_me: false, threads_im_in: false, dms_to_me: false,
+  linked_to_me: false,
 })
 
 export const emptyIngestConfig = (): IngestConfig => ({
@@ -436,7 +447,7 @@ export const useAgents = () => {
   const getDefinition = useCallback((id: number) => call<AgentDefinition>('agent_fetch', { definition_id: id }), [call])
   const saveDefinition = useCallback(
     (body: { name: string; description: string; spec: AgentSpec; id?: number }) =>
-      call<AgentDefinition>('agent_upsert', {
+      call<AgentDefinition & { warnings?: string[] }>('agent_upsert', {
         name: body.name,
         description: body.description,
         spec: body.spec,
@@ -487,7 +498,7 @@ export const useAgents = () => {
   )
   const fetchSubscription = useCallback(
     (subscriptionId: number, options: { pending?: boolean; limit?: number } = {}) =>
-      call<{ subscription: Subscription; deliveries: (ItemDelivery | TickDelivery | RawDelivery)[]; runs: AgentRun[] }>('subscription_fetch', {
+      call<{ subscription: StoredSubscription; deliveries: (ItemDelivery | TickDelivery | RawDelivery)[]; runs: RunSummary[] }>('subscription_fetch', {
         subscription_id: subscriptionId,
         ...(options.pending !== undefined ? { pending: options.pending } : {}),
         ...(options.limit !== undefined ? { limit: options.limit } : {}),
@@ -495,7 +506,7 @@ export const useAgents = () => {
     [call],
   )
   const upsertSubscription = useCallback(
-    (args: SubscriptionUpsert) => call<(Subscription | Timer) & { warnings?: string[] }>('subscription_upsert', { ...args }),
+    (args: SubscriptionUpsert) => call<(StoredSubscription | Timer) & { warnings?: string[] }>('subscription_upsert', { ...args }),
     [call],
   )
   const deleteSubscription = useCallback(

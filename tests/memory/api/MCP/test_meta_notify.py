@@ -2,7 +2,7 @@
 from unittest.mock import patch
 
 import pytest
-from fastmcp.server.auth.auth import AccessToken  # type: ignore[reportPrivateImportUsage]
+from fastmcp.server.auth.auth import AccessToken
 from mcp.server.auth.middleware.auth_context import auth_context_var
 from mcp.server.auth.middleware.bearer_auth import AuthenticatedUser
 

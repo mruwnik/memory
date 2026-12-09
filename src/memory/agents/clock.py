@@ -28,6 +28,8 @@ from memory.agents.subscriptions import (
     SKIPPED_DISABLED,
     lock_subscription,
     tell_owner,
+    tell_tripped,
+    trip,
 )
 from memory.common import settings
 from memory.common.access_control import UserProxy, credential_scopes
@@ -64,18 +66,19 @@ LATE_AFTER = timedelta(minutes=5)
 MAX_LATENESS = timedelta(hours=6)
 # A handoff still undelivered this long after it was sent is sent again, each
 # resend waiting twice as long, so a backlogged queue doesn't fill with copies.
-# The cap keeps all MAX_DISPATCHES resends well inside MAX_LATENESS, so a lost
-# handoff fails, and its owner hears of it, before lateness would skip it.
+# An agent start waits behind runs that can take half an hour each, so it is
+# resent until MAX_LATENESS drops it; a notify handoff is failed after
+# MAX_DISPATCHES, as reminders are never late. Either way its owner hears of it.
 DISPATCH_GRACE_MINUTES = 2
 MAX_RESEND_WAIT = timedelta(minutes=30)
 MAX_DISPATCHES = 8
+# A schedule that keeps missing runs tells its owner once per this quiet spell.
+MISSED_EPISODE = timedelta(hours=2)
 CLOCK_BATCH = 50
 CLOCK_LOCK_KEY = 0x636C6F636B  # "clock"
 # Occurrences counted while catching up on one cron subscription, so a minutely
-# expression after a long outage can't spin; also bounds check_cron's scan.
+# expression after a long outage can't spin.
 MAX_MISSED = 10_000
-# check_cron's scan: a week holds every gap of a 5-field cron's weekly pattern.
-CRON_SCAN = timedelta(days=7)
 MAX_MESSAGE_CHARS = 20_000
 CHANNELS = ("discord", "slack", "email")
 
@@ -121,23 +124,29 @@ def check_cron_syntax(expression: str) -> str:
 
 def check_cron(expression: str) -> str:
     """`expression`, if it is a 5-field cron whose occurrences are never closer
-    than MIN_CRON_INTERVAL_MINUTES, over a full week of them."""
+    than MIN_CRON_INTERVAL_MINUTES."""
     check_cron_syntax(expression)
-    minimum = timedelta(minutes=settings.MIN_CRON_INTERVAL_MINUTES)
-    cron = croniter(expression, utcnow().replace(tzinfo=None))
-    previous = cron.get_next(datetime)
-    end = previous + CRON_SCAN
-    for _ in range(MAX_MISSED):
-        current = cron.get_next(datetime)
-        if current - previous < minimum:
-            raise ValueError(
-                f"cron interval too short ({(current - previous).total_seconds() / 60:.0f}m); "
-                f"the minimum is {settings.MIN_CRON_INTERVAL_MINUTES} minutes"
-            )
-        if current > end:
-            break
-        previous = current
+    gap = shortest_cron_gap(expression)
+    if gap < timedelta(minutes=settings.MIN_CRON_INTERVAL_MINUTES):
+        raise ValueError(
+            f"cron interval too short ({gap.total_seconds() / 60:.0f}m); "
+            f"the minimum is {settings.MIN_CRON_INTERVAL_MINUTES} minutes"
+        )
     return expression
+
+
+def shortest_cron_gap(expression: str) -> timedelta:
+    """The closest two occurrences can be, from the times of day alone. The day
+    fields only choose which days fire, and a pattern of them can run for years,
+    so this counts the gap from a day's last time to its first as if the next
+    day fired too."""
+    (minute_field, hour_field, *_), _ = croniter.expand(expression)
+    # Any field other than "*" expands to ints.
+    minutes = range(60) if minute_field == ["*"] else [int(m) for m in minute_field]
+    hours = range(24) if hour_field == ["*"] else [int(h) for h in hour_field]
+    times = sorted(h * 60 + m for h in hours for m in minutes)
+    gaps = [b - a for a, b in zip(times, times[1:])] + [times[0] + 24 * 60 - times[-1]]
+    return timedelta(minutes=min(gaps))
 
 
 class CronConfig(BaseModel):
@@ -279,18 +288,6 @@ def too_late(event: Event, target: Target, now: datetime) -> bool:
     return not reminder and lateness(event, now) > MAX_LATENESS
 
 
-def trip(db: DBSession, subscription_id: int, reason: str) -> Subscription | None:
-    """Disable, uncommitted, a cron subscription that can't fire any more; its
-    owner is told (Notices.tell) once that's committed."""
-    subscription = lock_subscription(db, subscription_id)
-    if subscription is None or not subscription.enabled:
-        return None
-    subscription.enabled, subscription.next_at = False, None
-    subscription.state = (subscription.state or {}) | {"tripped": {"reason": reason, "at": utcnow().isoformat()}}
-    logger.warning("cron subscription %s tripped", subscription.id)
-    return subscription
-
-
 @dataclass
 class Notices:
     """What to tell owners once the transaction that decided it commits."""
@@ -298,22 +295,53 @@ class Notices:
     tripped: list[tuple[Subscription, str]] = field(default_factory=list)
     # (owner id, timer id, reason)
     failed_timers: list[tuple[int, int, str]] = field(default_factory=list)
+    missed: list[tuple[Subscription, str]] = field(default_factory=list)
 
     def tell(self, db: DBSession) -> None:
         for subscription, reason in self.tripped:
+            tell_tripped(db, subscription, reason)
+        for owner_id, timer_id, reason in self.failed_timers:
+            owner = db.get(User, owner_id)
+            if owner is not None:
+                tell_owner(db, owner, subject="Timer failed", message=f"Timer {timer_id} failed: {reason}")
+        for subscription, reason in self.missed:
             owner = db.get(User, subscription.user_id)
             if owner is not None:
                 tell_owner(
                     db,
                     owner,
-                    subject=f"Schedule paused: {subscription.name}",
-                    message=f"Schedule {subscription.id} was disabled: {reason}\n"
-                    "Enable it again once that's resolved.",
+                    subject=f"Schedule missed a run: {subscription.name}",
+                    message=f"Schedule {subscription.id} missed a run: {reason}\n"
+                    "It keeps running; this is the only notice until it has gone two hours without missing one.",
                 )
-        for owner_id, timer_id, reason in self.failed_timers:
-            owner = db.get(User, owner_id)
-            if owner is not None:
-                tell_owner(db, owner, subject="Timer failed", message=f"Timer {timer_id} failed: {reason}")
+
+
+def missed(db: DBSession, subscription_id: int, reason: str, notices: Notices) -> None:
+    """Record, uncommitted, that a schedule missed a run; its owner is told once per episode."""
+    subscription = lock_subscription(db, subscription_id)
+    if subscription is None:
+        return
+    now, state = utcnow(), subscription.state or {}
+    last = state.get("missed_at")
+    subscription.state = state | {"missed_at": now.isoformat()}
+    # Before a later lock_subscription rereads it.
+    db.flush()
+    if last is None or datetime.fromisoformat(last) < now - MISSED_EPISODE:
+        notices.missed.append((subscription, reason))
+
+
+def drop_late(db: DBSession, event: Event, target: Target, now: datetime, notices: Notices) -> None:
+    """Skip, uncommitted, a tick or timer past MAX_LATENESS. One that was handed
+    off waited in a backlogged queue, which its owner hears of; one that wasn't
+    was held up by the clock itself, and the next tick runs as normal."""
+    finish(event, SKIPPED_LATE, **late_details(event, now))
+    if not event.attempts:
+        return
+    reason = f"it waited more than {MAX_LATENESS / timedelta(hours=1):g} hours for a free agent worker"
+    if event.kind == TIMER:
+        notices.failed_timers.append((target.owner.id, event.id, reason))
+    elif target.subscription is not None:
+        missed(db, target.subscription.id, reason, notices)
 
 
 def fail(
@@ -336,7 +364,7 @@ def deliver(db: DBSession, event: Event, now: datetime, notices: Notices) -> str
         finish(event, SKIPPED_DISABLED)
         return None
     if too_late(event, target, now):
-        finish(event, SKIPPED_LATE, **late_details(event, now))
+        drop_late(db, event, target, now, notices)
         return None
     if "notify" in target.handler:
         task = SEND_TIME_NOTIFY
@@ -345,9 +373,11 @@ def deliver(db: DBSession, event: Event, now: datetime, notices: Notices) -> str
     else:
         fail(db, event, target, "only notify and agent handlers take ticks and timers", notices)
         return None
-    if event.attempts >= MAX_DISPATCHES:
+    if task == SEND_TIME_NOTIFY and event.attempts >= MAX_DISPATCHES:
         # An infrastructure fault the owner can't fix, so it never trips.
         fail(db, event, target, "it was handed off but never delivered", notices, trip_it=False)
+        if target.subscription is not None:
+            missed(db, target.subscription.id, "it was handed off but never delivered", notices)
         return None
     event.dispatched_at, event.attempts = now, event.attempts + 1
     return task

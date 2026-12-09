@@ -4,17 +4,17 @@ Public endpoints for poll responses. Authenticated poll management is done
 via MCP tools in memory.api.MCP.servers.polling.
 """
 
-import html
-import secrets
 from collections import defaultdict
-from datetime import datetime, timezone
+from datetime import datetime, time, timedelta, timezone
 from typing import Any
+from zoneinfo import ZoneInfo
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Request
 from pydantic import BaseModel
 from sqlalchemy.orm import Session as DBSession
 
 from memory.api.auth import get_session_user
+from memory.common.crypto import same_secret
 from memory.common.db.connection import get_session
 from memory.common.db.models import (
     AvailabilityPoll,
@@ -34,6 +34,12 @@ router = APIRouter(prefix="/api/polls", tags=["polls"])
 # unless we cap them. Per-request availability count is bounded so a single
 # call can't insert thousands of rows; per-IP rate-limit bounds total writes.
 MAX_POLL_AVAILABILITIES_PER_REQUEST = 200
+# A respondent available throughout sends every slot, so no poll may offer more than one response holds.
+MAX_POLL_SLOTS = MAX_POLL_AVAILABILITIES_PER_REQUEST
+# Counting a poll's slots walks every slot of its range, so the range is bounded.
+MAX_POLL_DAYS = 366
+# Bounds a poll's rows, and so what its public pages read, whatever the senders' addresses.
+MAX_POLL_RESPONSES = 300
 POLL_RESPONSE_RATE_LIMIT = "10/minute"
 
 
@@ -119,6 +125,9 @@ def poll_to_payload(poll: AvailabilityPoll) -> AvailabilityPollPayload:
         datetime_start=poll.datetime_start,
         datetime_end=poll.datetime_end,
         slot_duration_minutes=poll.slot_duration_minutes,
+        window_timezone=poll.window_timezone,
+        window_start_hour=poll.window_start_hour,
+        window_end_hour=poll.window_end_hour,
         response_count=poll.response_count,
         created_at=poll.created_at,
         closes_at=poll.closes_at,
@@ -127,11 +136,40 @@ def poll_to_payload(poll: AvailabilityPoll) -> AvailabilityPollPayload:
     )
 
 
-def aggregate_availability(poll: AvailabilityPoll) -> list[SlotAggregation]:
+def in_daily_window(poll: AvailabilityPoll, slot_start: datetime, slot_end: datetime) -> bool:
+    """Whether the slot lies within the poll's daily hours, on one local day."""
+    if poll.window_timezone is None or poll.window_start_hour is None or poll.window_end_hour is None:
+        return True
+    zone = ZoneInfo(poll.window_timezone)
+    start = ensure_utc(slot_start).astimezone(zone)
+    end = ensure_utc(slot_end).astimezone(zone)
+    if start.hour < poll.window_start_hour:
+        return False
+    if end.date() == start.date():
+        return end.time() <= time(poll.window_end_hour % 24) or poll.window_end_hour == 24
+    return (
+        poll.window_end_hour == 24
+        and end.date() == start.date() + timedelta(days=1)
+        and end.time() == time(0)
+    )
+
+
+def offered_slot_count(poll: AvailabilityPoll, stop_after: int | None = None) -> int:
+    """How many slots the poll offers, counting no further than one past `stop_after`."""
+    step = timedelta(minutes=poll.slot_duration_minutes)
+    start, end = ensure_utc(poll.datetime_start), ensure_utc(poll.datetime_end)
+    count = 0
+    while start + step <= end and (stop_after is None or count <= stop_after):
+        count += in_daily_window(poll, start, start + step)
+        start += step
+    return count
+
+
+def aggregate_availability(db: DBSession, poll: AvailabilityPoll) -> list[SlotAggregation]:
     """Aggregate availability across all responses for each time slot.
 
-    Only aggregates slots that match the poll's configured duration to exclude
-    invalid historical data from before validation was added.
+    Only slots the poll still offers count: answers saved before its length,
+    range or daily hours changed are left out. Reads plain rows, not ORM objects.
     """
     slot_data: dict[tuple[datetime, datetime], dict[str, Any]] = defaultdict(
         lambda: {
@@ -142,26 +180,42 @@ def aggregate_availability(poll: AvailabilityPoll) -> list[SlotAggregation]:
     )
 
     expected_duration_seconds = poll.slot_duration_minutes * 60
+    poll_start = ensure_utc(poll.datetime_start)
+    poll_end = ensure_utc(poll.datetime_end)
 
-    for response in poll.responses:
-        name = response.respondent_name or "Anonymous"
-        for avail in response.availabilities:
-            # Skip slots that don't match the poll's configured duration
-            slot_duration = (avail.slot_end - avail.slot_start).total_seconds()
-            if slot_duration != expected_duration_seconds:
-                continue
+    answers = (
+        db.query(
+            PollResponse.respondent_name,
+            PollAvailability.slot_start,
+            PollAvailability.slot_end,
+            PollAvailability.availability_level,
+        )
+        .join(PollAvailability, PollAvailability.response_id == PollResponse.id)
+        .filter(PollResponse.poll_id == poll.id)
+        .order_by(PollResponse.id)
+    )
+    for respondent_name, slot_start, slot_end, level in answers:
+        # Skip slots that don't match the poll's configured duration
+        slot_duration = (slot_end - slot_start).total_seconds()
+        if slot_duration != expected_duration_seconds:
+            continue
 
-            # Skip misaligned slots (must start on valid boundary from poll start)
-            offset_seconds = (ensure_utc(avail.slot_start) - ensure_utc(poll.datetime_start)).total_seconds()
-            if offset_seconds % expected_duration_seconds != 0:
-                continue
+        # Skip misaligned slots (must start on valid boundary from poll start)
+        offset_seconds = (ensure_utc(slot_start) - ensure_utc(poll.datetime_start)).total_seconds()
+        if offset_seconds % expected_duration_seconds != 0:
+            continue
+        if not in_daily_window(poll, slot_start, slot_end):
+            continue
+        # The poll's range may have been narrowed since this answer
+        if ensure_utc(slot_start) < poll_start or ensure_utc(slot_end) > poll_end:
+            continue
 
-            key = (avail.slot_start, avail.slot_end)
-            if avail.availability_level == AvailabilityLevel.AVAILABLE.value:
-                slot_data[key]["available"] += 1
-                slot_data[key]["respondents"].append(name)
-            else:
-                slot_data[key]["if_needed"] += 1
+        key = (slot_start, slot_end)
+        if level == AvailabilityLevel.AVAILABLE.value:
+            slot_data[key]["available"] += 1
+            slot_data[key]["respondents"].append(respondent_name or "Anonymous")
+        else:
+            slot_data[key]["if_needed"] += 1
 
     result = []
     for (start, end), data in sorted(slot_data.items()):
@@ -207,6 +261,12 @@ def validate_slot(slot: AvailabilitySlot, poll: AvailabilityPoll) -> None:
             detail=f"Slot {slot_start.isoformat()} is outside poll time range",
         )
 
+    if not in_daily_window(poll, slot_start, slot_end):
+        raise HTTPException(
+            status_code=400,
+            detail=f"Slot {slot_start.isoformat()} is outside the poll's daily hours",
+        )
+
     # Validate slot duration matches poll configuration
     slot_duration = (slot_end - slot_start).total_seconds() / 60
     if slot_duration != poll.slot_duration_minutes:
@@ -239,7 +299,9 @@ MAX_EMAIL_LENGTH = 254
 
 
 def sanitize_name(name: str | None) -> str | None:
-    """Sanitize respondent name: trim, limit length, escape HTML."""
+    """Trim and length-check a respondent name. It is stored as typed: the UI
+    and MCP encode it where they show it, and an escaped copy would be escaped
+    again on each edit."""
     if name is None:
         return None
     name = name.strip()
@@ -250,19 +312,15 @@ def sanitize_name(name: str | None) -> str | None:
             status_code=400,
             detail=f"Name must be {MAX_NAME_LENGTH} characters or less",
         )
-    # Escape HTML entities to prevent XSS
-    return html.escape(name)
+    return name
 
 
 def sanitize_email(email: str | None) -> str | None:
-    """Sanitize respondent email: trim, length-cap, escape.
+    """Sanitize respondent email: trim, length-cap, reject smuggling characters.
 
     The poll respond endpoints are public (no auth), so this field is a
-    canonical PII / DoS / stored-XSS sink (CWE-20, CWE-79). Mirror the
-    discipline applied to ``respondent_name``: enforce a length ceiling
-    well below the column limit, reject smuggling characters, and
-    HTML-escape on the way in so any future renderer that drops the value
-    into HTML inherits a safe-by-default behavior.
+    PII / DoS / injection sink (CWE-20, CWE-79): enforce a length ceiling
+    well below the column limit and reject characters no address needs.
 
     No structural email parsing happens here: RFC-5321/5322 addresses
     are notoriously hard to parse (quoted local-parts, IP-literal hosts,
@@ -270,9 +328,8 @@ def sanitize_email(email: str | None) -> str | None:
     rejects valid input or accepts invalid input. The threats we
     actually defend against — DoS via huge bodies, header-injection via
     CR/LF, stored-XSS via HTML metacharacters — are covered by the
-    length cap, the control-character reject, and ``html.escape``
-    below; the structural validity of the address is the operator's
-    problem, not this endpoint's.
+    length cap and the character rejects below; the structural validity
+    of the address is the operator's problem, not this endpoint's.
     """
     if email is None:
         return None
@@ -291,25 +348,13 @@ def sanitize_email(email: str | None) -> str | None:
             status_code=400,
             detail="Email contains invalid whitespace or control characters",
         )
-    # Reject HTML metacharacters at the shape-check layer rather than relying
-    # on html.escape to massage them. The defense-in-depth html.escape below
-    # inflates each ``<`` / ``>`` / ``&`` / ``"`` / ``'`` to 4–6 chars, so a
-    # 252-char string of ``<`` would balloon to ~1k chars after escaping and
-    # overflow the ``respondent_email`` String(255) column on insert (500
-    # error rather than a clean 400). None of these chars are valid in an
-    # RFC-5321 addr-spec, so dropping them at the front door is also more
-    # honest than escaping them and pretending the address is well-formed.
+    # None of these are valid in an RFC-5321 addr-spec.
     if any(c in "<>&\"'" for c in email):
         raise HTTPException(
             status_code=400,
             detail="Email contains invalid HTML metacharacters",
         )
-    # Defense-in-depth: HTML-escape for any future UI/email pipeline that
-    # forgets to escape on render. With the metacharacter check above this is
-    # currently a no-op for accepted inputs, but the call is kept so a future
-    # relaxation of the metacharacter check (e.g. quoted local-parts) doesn't
-    # silently re-open the renderer-side risk.
-    return html.escape(email)
+    return email
 
 
 def deduplicate_slots(slots: list[AvailabilitySlot]) -> list[AvailabilitySlot]:
@@ -352,6 +397,10 @@ def submit_response(
 
     if not poll.is_open:
         raise HTTPException(status_code=400, detail="Poll is closed")
+    if poll.response_count >= MAX_POLL_RESPONSES:
+        raise HTTPException(
+            status_code=409, detail=f"This poll has reached its limit of {MAX_POLL_RESPONSES} responses"
+        )
 
     # Sanitize name and email (public endpoint — must validate strictly)
     sanitized_name = sanitize_name(data.respondent_name)
@@ -435,7 +484,7 @@ def update_response(
     if not response or response.poll_id != poll.id:
         raise HTTPException(status_code=404, detail="Response not found")
 
-    if not secrets.compare_digest(response.edit_token_hash, hash_token(x_edit_token)):
+    if not same_secret(response.edit_token_hash, hash_token(x_edit_token)):
         raise HTTPException(status_code=403, detail="Invalid edit token")
 
     if not poll.is_open:
@@ -471,7 +520,7 @@ def get_poll_results(
     """Get aggregated poll results (public); is_owner tells the frontend whether to show management."""
     poll = get_poll_by_slug_or_404(slug, db)
     viewer = get_session_user(request, db)
-    aggregated = aggregate_availability(poll)
+    aggregated = aggregate_availability(db, poll)
 
     # Find best slots (most available respondents)
     if aggregated:

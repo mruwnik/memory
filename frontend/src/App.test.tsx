@@ -1,5 +1,6 @@
+import { act, useEffect, useState } from 'react'
 import { describe, it, expect, vi, beforeEach } from 'vitest'
-import { ALL_MODULES, render, screen, waitFor, userEvent } from '@/test/utils'
+import { ALL_MODULES, render, screen, waitFor, userEvent, within } from '@/test/utils'
 
 // --- Hook mocks (drive auth/oauth state) ---
 const authState = {
@@ -17,7 +18,20 @@ const oauthState = {
   clearError: vi.fn(),
 }
 
-vi.mock('@/hooks/useAuth', () => ({ useAuth: () => authState }))
+// Lets a test change authState and re-render with an ordinary state update, as useAuth's own do.
+const authListeners = new Set<() => void>()
+const notifyAuth = () => authListeners.forEach(listener => listener())
+vi.mock('@/hooks/useAuth', () => ({
+  useAuth: () => {
+    const [, setVersion] = useState(0)
+    useEffect(() => {
+      const listener = () => setVersion(v => v + 1)
+      authListeners.add(listener)
+      return () => { authListeners.delete(listener) }
+    }, [])
+    return authState
+  },
+}))
 vi.mock('@/hooks/useOAuth', () => ({ useOAuth: () => oauthState }))
 const getNeedsAccount = vi.fn(async () => false)
 vi.mock('@/hooks/useSetup', () => ({ getNeedsAccount: () => getNeedsAccount() }))
@@ -80,6 +94,7 @@ beforeEach(() => {
   oauthState.handleCallback = vi.fn(async () => true)
   oauthState.clearError = vi.fn()
   getNeedsAccount.mockResolvedValue(false)
+  sessionStorage.clear()
   setPath('/login')
 })
 
@@ -108,7 +123,7 @@ describe('App routing & auth', () => {
   it('renders the login prompt when unauthenticated on /login', () => {
     setPath('/login')
     render(<App />)
-    expect(screen.getByText('LOGIN_PROMPT')).toBeInTheDocument()
+    expect(within(screen.getByRole('main')).getByText('LOGIN_PROMPT')).toBeInTheDocument()
   })
 
   it('sends visitors of a server with no account yet to setup', async () => {
@@ -149,7 +164,7 @@ describe('App routing & auth', () => {
   it('allows the public poll respond route without auth', () => {
     setPath('/polls/respond/my-slug')
     render(<App />)
-    expect(screen.getByText('POLL_RESPOND')).toBeInTheDocument()
+    expect(within(screen.getByRole('main')).getByText('POLL_RESPOND')).toBeInTheDocument()
   })
 
   it.each([
@@ -158,7 +173,7 @@ describe('App routing & auth', () => {
   ])('allows %s without auth', (path, marker) => {
     setPath(path)
     render(<App />)
-    expect(screen.getByText(marker)).toBeInTheDocument()
+    expect(within(screen.getByRole('main')).getByText(marker)).toBeInTheDocument()
   })
 
   it.each([
@@ -168,17 +183,44 @@ describe('App routing & auth', () => {
     authState.isAuthenticated = signedIn
     setPath('/polls/results/my-slug')
     render(<App />)
-    expect(screen.getByText('POLL_RESULTS')).toBeInTheDocument()
+    expect(within(screen.getByRole('main')).getByText('POLL_RESULTS')).toBeInTheDocument()
     expect(screen.queryAllByRole('navigation', { name: 'Sections' })).toHaveLength(shells)
   })
 
-  it('gates the celery route behind the admin scope (redirects non-admin)', async () => {
+  it.each([
+    ['/celery', 'admin', 'CELERY'],
+    ['/users', 'admin:users', 'USER_MGMT'],
+    ['/people', 'people', 'PEOPLE'],
+  ])('tells a user without its scope that %s needs %s, instead of redirecting', (path, scope, marker) => {
     authState.isAuthenticated = true
-    authState.hasScope = vi.fn((s) => s !== 'admin')
-    setPath('/celery')
+    authState.hasScope = vi.fn((s) => s !== scope && s !== 'admin')
+    setPath(path)
     render(<App />)
-    await waitFor(() => expect(screen.getByText('DASHBOARD')).toBeInTheDocument())
-    expect(screen.queryByText('CELERY')).not.toBeInTheDocument()
+    expect(screen.getByText(/You don't have access to this page/)).toHaveTextContent(`needs the ${scope} scope`)
+    expect(screen.queryByText(marker)).not.toBeInTheDocument()
+    expect(window.location.pathname).toBe(path)
+  })
+
+  it('says an unknown page was not found, inside the app', () => {
+    authState.isAuthenticated = true
+    setPath('/agent')
+    render(<App />)
+    expect(screen.getByRole('heading', { level: 1, name: 'Page not found' })).toBeInTheDocument()
+    expect(screen.getByRole('link', { name: 'Go to the dashboard' })).toHaveAttribute('href', '/dashboard')
+    expect(screen.getByRole('navigation', { name: 'Sections' })).toBeInTheDocument()
+  })
+
+  it.each([['/'], ['/agent']])('sends a signed-out visitor of %s to login', async (path) => {
+    setPath(path)
+    render(<App />)
+    expect(await screen.findByText('LOGIN_PROMPT')).toBeInTheDocument()
+  })
+
+  it('sends a signed-in visitor of / to the dashboard', async () => {
+    authState.isAuthenticated = true
+    setPath('/')
+    render(<App />)
+    expect(await screen.findByText('DASHBOARD')).toBeInTheDocument()
   })
 
   it('renders celery for an admin', () => {
@@ -222,6 +264,51 @@ describe('App routing & auth', () => {
     render(<App />)
     expect(screen.getByText(marker)).toBeInTheDocument()
   })
+
+  // The OAuth redirect lands on /?code=...: useAuth's own check finds no session and
+  // sends the visitor to /login before the code exchange signs them in.
+  const signInViaCallback = async () => {
+    let finishExchange = () => {}
+    oauthState.handleCallback = vi.fn(() => new Promise<boolean>(resolve => { finishExchange = () => resolve(true) }))
+    authState.checkAuth = vi.fn(async () => {
+      authState.isAuthenticated = true
+      notifyAuth()
+      return true
+    })
+    authState.isLoading = true
+    setPath('/?code=abc123')
+    render(<App />)
+    act(() => {
+      authState.isLoading = false
+      notifyAuth()
+    })
+    await screen.findByText('LOGIN_PROMPT')
+    finishExchange()
+  }
+
+  it('returns to the page a signed-out visitor asked for once they sign in', async () => {
+    setPath('/tasks?filter=open')
+    const signedOut = render(<App />)
+    await waitFor(() => expect(screen.getByText('LOGIN_PROMPT')).toBeInTheDocument())
+    signedOut.unmount()
+
+    await signInViaCallback()
+
+    await waitFor(() => expect(screen.getByText('TASKS')).toBeInTheDocument())
+    expect(window.location.pathname + window.location.search).toBe('/tasks?filter=open')
+  })
+
+  it.each(['//evil.example/x', '/\\evil.example/x', 'https://evil.example/x', '/login?next=x', '/logout'])(
+    'ignores a stored destination it must not follow (%s)',
+    async destination => {
+      sessionStorage.setItem('memory:return-to', destination)
+
+      await signInViaCallback()
+
+      await waitFor(() => expect(screen.getByText('DASHBOARD')).toBeInTheDocument())
+      expect(window.location.pathname).toBe('/dashboard')
+    },
+  )
 
   it('completes OAuth callback and redirects to dashboard when ?code present', async () => {
     setPath('/login?code=abc123')

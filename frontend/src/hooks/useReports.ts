@@ -22,23 +22,30 @@ export interface Report {
   } | null
 }
 
+// core_list_items' largest page.
+const LIST_PAGE = 200
+
 export const useReports = () => {
   const { mcpCall } = useMCP()
   const { apiCall } = useAuth()
 
+  // Every report: the page lists them all and selects one by id.
   const listReports = useCallback(async (): Promise<Report[]> => {
-    const result = await mcpCall('core_list_items', {
-      modalities: ['doc'],
-      limit: 200,
-      sort_by: 'inserted_at',
-      sort_order: 'desc',
-      include_metadata: true,
-    })
-    const data = result?.[0] || { items: [] }
-    // Filter to only reports (have report_format in metadata)
-    return (data.items || []).filter(
-      (item: Report) => item.metadata?.report_format
-    )
+    const reports: Report[] = []
+    for (let offset = 0; ; offset += LIST_PAGE) {
+      const result = await mcpCall('core_list_items', {
+        item_types: ['report'],
+        limit: LIST_PAGE,
+        offset,
+        sort_by: 'inserted_at',
+        sort_order: 'desc',
+        include_metadata: true,
+        include_total: false,
+      })
+      const page = result?.[0]
+      reports.push(...(page?.items ?? []))
+      if (!page?.has_more) return reports
+    }
   }, [mcpCall])
 
   const createReport = useCallback(async (
@@ -85,9 +92,7 @@ export const useReports = () => {
 
   const deleteReport = useCallback(async (reportId: number) => {
     const result = await mcpCall('reports_delete', { report_id: reportId })
-    const data = result?.[0]
-    if (data?.error) throw new Error(data.error)
-    return data
+    return result?.[0]
   }, [mcpCall])
 
   return { listReports, createReport, uploadReport, deleteReport }

@@ -10,9 +10,9 @@ import {
 import { useAuth } from '../../hooks/useAuth'
 import { ApiError } from '@/hooks/apiError'
 import { useModule } from '@/hooks/useModule'
-import { Badge, Button, Checkbox, ConfirmButton, EmptyState, Field, Fieldset, FormActions, Hint, Input, List, Modal, Notice, Page, Row, Select } from '@/components/shared/ui'
+import { Badge, Button, Checkbox, ConfirmButton, EmptyState, Field, Fieldset, FormActions, Hint, Input, List, Modal, Notice, Page, Row, Select, requiredLabel } from '@/components/shared/ui'
 import { NewApiKey } from './NewApiKey'
-import { NewPasswordFields, passwordIsValid } from './NewPasswordFields'
+import { MIN_PASSWORD_LENGTH, NewPasswordFields, passwordIsValid, passwordProblems } from './NewPasswordFields'
 import { TimezoneCombobox } from '@/components/shared/TimezoneCombobox'
 
 const toggleScope = (scopes: string[], scope: string): string[] =>
@@ -62,6 +62,7 @@ const UserManagement = () => {
   const [availableScopes, setAvailableScopes] = useState<ScopeInfo[]>([])
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState<string | null>(null)
+  const [loadError, setLoadError] = useState<string | null>(null)
   const [success, setSuccess] = useState<string | null>(null)
   const [resettingUser, setResettingUser] = useState<User | null>(null)
 
@@ -77,6 +78,7 @@ const UserManagement = () => {
   const [createLoading, setCreateLoading] = useState(false)
   const [createError, setCreateError] = useState<string | null>(null)
   const [emailError, setEmailError] = useState<string | null>(null)
+  const [createSubmitted, setCreateSubmitted] = useState(false)
   const emailRef = useRef<HTMLInputElement>(null)
   useEffect(() => { if (emailError) emailRef.current?.focus() }, [emailError])
 
@@ -94,13 +96,13 @@ const UserManagement = () => {
 
   const loadData = useCallback(async () => {
     setLoading(true)
+    setLoadError(null)
     try {
       const [usersData, scopesData] = await Promise.all([listUsers(), listScopes()])
       setUsers(usersData)
       setAvailableScopes(scopesData)
-      setError(null)
     } catch (e) {
-      setError(e instanceof Error ? e.message : 'Failed to load data')
+      setLoadError(e instanceof Error ? e.message : 'Failed to load users')
     } finally {
       setLoading(false)
     }
@@ -122,9 +124,16 @@ const UserManagement = () => {
   // The server refuses a second human without multi_user; say so before the form is filled in.
   const humanLocked = !multiUser && users.some(u => u.user_type === 'human')
   const userType = humanLocked ? 'bot' : createForm.user_type
+  const createProblems = {
+    name: createForm.name.trim() ? null : 'Name is required',
+    email: createForm.email.trim() ? null : 'Email is required',
+    password: userType === 'human' ? passwordProblems(createForm.password, createForm.password).password : null,
+  }
 
   const handleCreate = async (e: React.FormEvent) => {
     e.preventDefault()
+    setCreateSubmitted(true)
+    if (Object.values(createProblems).some(Boolean)) return
     setCreateLoading(true)
     setCreateError(null)
     setEmailError(null)
@@ -137,14 +146,7 @@ const UserManagement = () => {
         scopes: createForm.scopes,
       }
 
-      if (userType === 'human') {
-        if (!createForm.password) {
-          setCreateError('Password is required for human users')
-          setCreateLoading(false)
-          return
-        }
-        data.password = createForm.password
-      }
+      if (userType === 'human') data.password = createForm.password
 
       await createUser(data)
       closeCreateModal()
@@ -207,6 +209,7 @@ const UserManagement = () => {
     setCreateForm({ name: '', email: '', password: '', user_type: 'human', scopes: ['read'] })
     setCreateError(null)
     setEmailError(null)
+    setCreateSubmitted(false)
   }
 
   const closeEditModal = () => {
@@ -220,8 +223,8 @@ const UserManagement = () => {
     setNewApiKey(null)
   }
 
-  if (loading) {
-    return <Page title="User management" width="default" loading />
+  if (loading || loadError) {
+    return <Page title="User management" width="default" loading={loading} error={loadError} onRetry={loadData} />
   }
 
   return (
@@ -280,7 +283,7 @@ const UserManagement = () => {
 
       {showCreateModal && (
         <Modal title="New user" onClose={closeCreateModal} size="md">
-          <form onSubmit={handleCreate} className="space-y-4">
+          <form onSubmit={handleCreate} noValidate className="space-y-4">
             {createError && <Notice tone="error">{createError}</Notice>}
 
             <Field label="User type" hint={humanLocked && <>
@@ -297,30 +300,34 @@ const UserManagement = () => {
               </Select>
             </Field>
 
-            <Field label="Name">
+            <Field label={requiredLabel('Name')} error={createSubmitted ? createProblems.name : null}>
               <Input
                 type="text"
                 autoComplete="off"
+                required
                 value={createForm.name}
                 onChange={(e) => setCreateForm({ ...createForm, name: e.target.value })}
               />
             </Field>
 
-            <Field label="Email" error={emailError}>
+            <Field label={requiredLabel('Email')} error={emailError ?? (createSubmitted ? createProblems.email : null)}>
               <Input
                 ref={emailRef}
                 type="email"
                 autoComplete="off"
+                required
                 value={createForm.email}
                 onChange={(e) => { setCreateForm({ ...createForm, email: e.target.value }); setEmailError(null) }}
               />
             </Field>
 
             {userType === 'human' && (
-              <Field label="Password" hint="At least 8 characters">
+              <Field label={requiredLabel('Password')} hint={`At least ${MIN_PASSWORD_LENGTH} characters`}
+                error={createSubmitted ? createProblems.password : null}>
                 <Input
                   type="password"
                   autoComplete="new-password"
+                  required
                   value={createForm.password}
                   onChange={(e) => setCreateForm({ ...createForm, password: e.target.value })}
                 />
@@ -358,6 +365,7 @@ const UserManagement = () => {
               <Input
                 type="email"
                 autoComplete="off"
+                required
                 value={editForm.email || ''}
                 onChange={(e) => setEditForm({ ...editForm, email: e.target.value })}
               />
@@ -398,7 +406,7 @@ const UserManagement = () => {
             <div className="space-y-4">
               <p className="text-sm text-slate-600">
                 {apiKeyUser.api_key_count > 0
-                  ? `Are you sure you want to regenerate the API key for ${apiKeyUser.name}? The current key will be invalidated.`
+                  ? `Replace ${apiKeyUser.name}'s Default API Key? It stops working; their other keys keep working.`
                   : `Generate an API key for ${apiKeyUser.name}.`}
               </p>
               <FormActions>

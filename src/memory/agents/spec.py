@@ -2,7 +2,10 @@
 ad-hoc runs and frozen run snapshots."""
 
 import json
+import pathlib
 import re
+import subprocess
+import sys
 from collections import Counter
 from decimal import Decimal
 from fnmatch import fnmatchcase
@@ -36,9 +39,25 @@ MAX_NAME_CHARS = 100
 # A run must not manage agents, runs or subscriptions, which would escape its
 # caps and let content it read plant lasting work.
 DENIED_TOOL_PREFIXES = ("agent_", "subscription_")
+# Nor change team or project membership, or merge or delete people (taking
+# one Person's teams and items into another, or dropping them), which would
+# let that content grant or revoke someone's lasting access.
+# Each also refuses itself in a run (mcp_client.refuse_in_run), and
+# people_upsert refuses identity changes in runs.
+DENIED_TOOLS = frozenset({
+    "teams_upsert",
+    "teams_team_add_member",
+    "teams_team_remove_member",
+    "projects_upsert",
+    "projects_delete",
+    "people_merge",
+    "people_delete",
+})
 # 64: the strictest provider limit on tool names (OpenAI function names).
 TOOL_NAME = re.compile(r"^[a-zA-Z0-9_-]{1,64}$")
 MAX_RESULT_SCHEMA_BYTES = 64 * 1024
+RESULT_CHECK_TIMEOUT_SEC = 2.0
+SCHEMA_CHECK_CHILD = pathlib.Path(__file__).with_name("schema_check_child.py")
 Money = Annotated[Decimal, Field(gt=0, max_digits=12, decimal_places=6)]
 
 
@@ -163,7 +182,7 @@ def uses_server(spec: AgentSpec) -> bool:
 
 def is_denied(tool: str) -> bool:
     """Tools a run may never call, whichever server exposes them."""
-    return tool.startswith(DENIED_TOOL_PREFIXES)
+    return tool.startswith(DENIED_TOOL_PREFIXES) or tool in DENIED_TOOLS
 
 
 # Memory's own child-run tools, which a spec may opt in to: they act only on the
@@ -226,16 +245,23 @@ def generation_params(spec: AgentSpec) -> GenerationParams:
 def result_errors(schema: dict[str, Any], data: Any) -> list[str]:
     """Why `data` doesn't match a result_schema; the only way to validate one.
 
-    The empty registry means a $ref can never be fetched over the network.
+    Checked in a child process killed at a deadline, as a schema's patterns and $refs
+    can make the check take forever and a thread can't be stopped.
     """
-    validator = jsonschema.Draft202012Validator(schema, registry=referencing.Registry())
+    request = json.dumps({"schema": schema, "data": data}).encode()
     try:
-        return [
-            f"{'/'.join(map(str, e.absolute_path)) or '(root)'}: {e.message}"
-            for e in validator.iter_errors(data)
-        ]
-    except referencing.exceptions.Unresolvable as e:
-        return [f"result_schema reference cannot be resolved: {e}"]
+        done = subprocess.run(
+            [sys.executable, "-I", str(SCHEMA_CHECK_CHILD)],
+            input=request,
+            capture_output=True,
+            env={},
+            timeout=RESULT_CHECK_TIMEOUT_SEC,
+        )
+    except subprocess.TimeoutExpired:
+        return [f"result could not be checked against result_schema within {RESULT_CHECK_TIMEOUT_SEC} s"]
+    if done.returncode != 0:
+        return [f"result could not be checked against result_schema (exit status {done.returncode})"]
+    return json.loads(done.stdout)
 
 
 def tool_errors(spec: AgentSpec) -> list[str]:
@@ -255,7 +281,7 @@ def tool_errors(spec: AgentSpec) -> list[str]:
         f"tool '{t}' is listed twice" for t, n in Counter(exposed).items() if n > 1
     ]
     errors += [
-        f"tool name '{t}' is invalid (letters, digits, _ and - only, at most 128)"
+        f"tool name '{t}' is invalid (letters, digits, _ and - only, at most 64)"
         for t in exposed
         if not TOOL_NAME.match(t)
     ]

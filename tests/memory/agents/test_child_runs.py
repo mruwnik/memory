@@ -10,7 +10,6 @@ import pytest
 from memory.agents.caps import children_cost, daily_pools
 from memory.agents import cancel
 from memory.agents.enqueue import TriggerInfo, enqueue_run
-from memory.agents.mcp_client import memory_tools
 from memory.agents.runner import execute_run, finish, mint_session
 from memory.agents.spec import AgentSpec
 from memory.common import settings
@@ -19,6 +18,7 @@ from memory.api.MCP.servers import agent
 from memory.common.db.models import AgentDefinition, AgentRun, APIKey
 from memory.common.db.models.agents import RunStatus
 from tests.conftest import mcp_auth_context
+from tests.data.agent_runs import call_as_run
 from tests.memory.agents.fakes import DEFAULT_USAGE, PRICING, FakeHub, calls, reply
 
 D = Decimal
@@ -55,11 +55,6 @@ def add_run(db, user, *, tools=PARENT_TOOLS, status="running", **fields):
     db.add(run)
     db.commit()
     return run
-
-
-async def call_as_run(token: str, run_id: str, tool: str, arguments: dict) -> tuple[str, bool]:
-    async with memory_tools(token, ["*"], run_id=run_id) as tools:
-        return await tools.call(tool, arguments)
 
 
 async def submit(token: str, parent_id: str, agent=CHILD) -> AgentRun:
@@ -302,6 +297,24 @@ def test_a_definitions_daily_pool_counts_its_runs_descendants(db_session, regula
     )
 
     assert {p.label: p.spent for p in pools}["definition pool"] == D("6")
+
+
+def test_a_live_roots_reservation_covers_what_its_children_spent(db_session, regular_user, fake_providers):
+    key = fake_providers.keys["anthropic"]
+    root = add_run(
+        db_session, regular_user, provider_key_id=key.id, cost_usd=D("0.1"), max_cost_usd=D("2")
+    )
+    add_run(
+        db_session, regular_user, provider_key_id=key.id, parent_run_id=root.id, depth=1,
+        status="done", cost_usd=D("1.5"),
+    )
+    add_run(db_session, regular_user, provider_key_id=key.id, status="done", cost_usd=D("0.5"))
+
+    pools = daily_pools(
+        db_session, spec_daily_cap=None, definition=None, api_key=None, provider_key=key
+    )
+
+    assert {p.label: p.spent for p in pools}["provider key pool"] == D("2.5")
 
 
 @pytest.mark.asyncio

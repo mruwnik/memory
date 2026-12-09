@@ -84,6 +84,7 @@ export const describeFilter = (config: IngestConfig): string => {
     f.threads_im_in && "threads I'm in",
     f.dms_to_me && 'DMs to me',
     f.known_people_only && 'known people only',
+    f.linked_to_me && "others' items naming me",
   ].filter(Boolean)
   const delivery = config.delivery.mode === 'batch'
     ? `batched (${config.delivery.max_items} items or ${config.delivery.window_sec}s)`

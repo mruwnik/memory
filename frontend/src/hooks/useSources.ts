@@ -1,7 +1,6 @@
-import { useCallback } from 'react'
+import { useMemo } from 'react'
 import { useAuth, PersonRef } from './useAuth'
-import { apiError } from './apiError'
-import { getCookie } from '@/utils/cookies'
+import { apiError, apiJson, apiSend, JsonRequest } from './apiError'
 
 export type { PersonRef }
 
@@ -592,582 +591,153 @@ export type SourceTabCounts = Partial<Record<string, { count: number; failing: n
 
 export const useSources = () => {
   const { apiCall } = useAuth()
+  return useMemo(() => {
+    const json = <T,>(path: string, fallback: string, request?: JsonRequest) => apiJson<T>(apiCall, path, fallback, request)
+    const send = (path: string, fallback: string, request?: JsonRequest) => apiSend(apiCall, path, fallback, request)
+    return {
+      getSourceTabCounts: (userId?: number) => json<SourceTabCounts>('/source-tabs', 'Failed to fetch source counts', { userId }),
 
-  const getSourceTabCounts = useCallback(async (userId?: number): Promise<SourceTabCounts> => {
-    const params = userId !== undefined ? `?user_id=${userId}` : ''
-    const response = await apiCall(`/source-tabs${params}`)
-    if (!response.ok) throw await apiError(response, 'Failed to fetch source counts')
-    return response.json()
-  }, [apiCall])
+      // Forums
+      getForumSummary: () => json<ForumSummary>('/forums/summary', 'Failed to fetch forum summary'),
+      updateForumSettings: (settings: ForumSettings) => json<ForumSettings>('/forums/settings', 'Failed to save forum settings', { method: 'PUT', body: settings }),
 
-  // === Forums ===
+      // Email Accounts
+      listEmailAccounts: (userId?: number) => json<EmailAccount[]>('/email-accounts', 'Failed to fetch email accounts', { userId }),
+      createEmailAccount: (data: EmailAccountCreate) => json<EmailAccount>('/email-accounts', 'Failed to create email account', { method: 'POST', body: data }),
+      updateEmailAccount: (id: number, data: EmailAccountUpdate) => json<EmailAccount>(`/email-accounts/${id}`, 'Failed to update email account', { method: 'PATCH', body: data }),
+      deleteEmailAccount: (id: number) => send(`/email-accounts/${id}`, 'Failed to delete email account', { method: 'DELETE' }),
+      syncEmailAccount: (id: number) => json<CeleryTaskResponse>(`/email-accounts/${id}/sync`, 'Failed to sync email account', { method: 'POST' }),
+      testEmailAccount: (body: EmailAccountTestRequest) => json<EmailAccountTestResult>('/email-accounts/test', 'Failed to test email account', { method: 'POST', body }),
+      listGmailFolders: (googleAccountId: number) => json<ImapFolder[]>(`/email-accounts/gmail/${googleAccountId}/folders`, 'Failed to load Gmail folders'),
 
-  const getForumSummary = useCallback(async (): Promise<ForumSummary> => {
-    const response = await apiCall('/forums/summary')
-    if (!response.ok) throw await apiError(response, 'Failed to fetch forum summary')
-    return response.json()
-  }, [apiCall])
+      // Article Feeds
+      listArticleFeeds: (userId?: number) => json<ArticleFeed[]>('/article-feeds', 'Failed to fetch article feeds', { userId }),
+      createArticleFeed: (data: ArticleFeedCreate) => json<ArticleFeed>('/article-feeds', 'Failed to create article feed', { method: 'POST', body: data }),
+      updateArticleFeed: (id: number, data: ArticleFeedUpdate) => json<ArticleFeed>(`/article-feeds/${id}`, 'Failed to update article feed', { method: 'PATCH', body: data }),
+      deleteArticleFeed: (id: number) => send(`/article-feeds/${id}`, 'Failed to delete article feed', { method: 'DELETE' }),
+      syncArticleFeed: (id: number) => json<CeleryTaskResponse>(`/article-feeds/${id}/sync`, 'Failed to sync article feed', { method: 'POST' }),
 
-  const updateForumSettings = useCallback(async (settings: ForumSettings): Promise<ForumSettings> => {
-    const response = await apiCall('/forums/settings', {
-      method: 'PUT',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(settings),
-    })
-    if (!response.ok) throw await apiError(response, 'Failed to save forum settings')
-    return response.json()
-  }, [apiCall])
+      // GitHub Accounts
+      listGithubAccounts: (userId?: number) => json<GithubAccount[]>('/github/accounts', 'Failed to fetch GitHub accounts', { userId }),
+      createGithubAccount: (data: GithubAccountCreate) => json<GithubAccount>('/github/accounts', 'Failed to create GitHub account', { method: 'POST', body: data }),
+      updateGithubAccount: (id: number, data: GithubAccountUpdate) => json<GithubAccount>(`/github/accounts/${id}`, 'Failed to update GitHub account', { method: 'PATCH', body: data }),
+      deleteGithubAccount: (id: number) => send(`/github/accounts/${id}`, 'Failed to delete GitHub account', { method: 'DELETE' }),
+      validateGithubAccount: (id: number) => json<{ status: string; message: string }>(`/github/accounts/${id}/validate`, 'Failed to validate GitHub account', { method: 'POST' }),
+      generateGithubWebhookSecret: (id: number) => json<GithubWebhookSecret>(`/github/accounts/${id}/webhook-secret`, 'Failed to generate webhook secret', { method: 'POST' }),
+      deleteGithubWebhookSecret: (id: number) => json<GithubAccount>(`/github/accounts/${id}/webhook-secret`, 'Failed to remove webhook secret', { method: 'DELETE' }),
+      installGithubWebhooks: (id: number) => send(`/github/accounts/${id}/webhooks/install`, 'Failed to install webhooks', { method: 'POST' }),
+      listAvailableRepos: (accountId: number, refresh = false) => json<AvailableRepo[]>(`/github/accounts/${accountId}/available-repos${refresh ? '?refresh=true' : ''}`, 'Failed to fetch available repos'),
 
-  // === Email Accounts ===
+      // GitHub Repos
+      addGithubRepo: (accountId: number, data: GithubRepoCreate) => json<GithubRepo>(`/github/accounts/${accountId}/repos`, 'Failed to add GitHub repo', { method: 'POST', body: data }),
+      updateGithubRepo: (accountId: number, repoId: number, data: GithubRepoUpdate) => json<GithubRepo>(`/github/accounts/${accountId}/repos/${repoId}`, 'Failed to update GitHub repo', { method: 'PATCH', body: data }),
+      deleteGithubRepo: (accountId: number, repoId: number) => send(`/github/accounts/${accountId}/repos/${repoId}`, 'Failed to delete GitHub repo', { method: 'DELETE' }),
+      syncGithubRepo: (accountId: number, repoId: number, forceFull = false) => json<CeleryTaskResponse>(`/github/accounts/${accountId}/repos/${repoId}/sync?force_full=${forceFull}`, 'Failed to sync GitHub repo', { method: 'POST' }),
 
-  const listEmailAccounts = useCallback(async (userId?: number): Promise<EmailAccount[]> => {
-    const params = userId !== undefined ? `?user_id=${userId}` : ''
-    const response = await apiCall(`/email-accounts${params}`)
-    if (!response.ok) throw await apiError(response, 'Failed to fetch email accounts')
-    return response.json()
-  }, [apiCall])
-
-  const createEmailAccount = useCallback(async (data: EmailAccountCreate): Promise<EmailAccount> => {
-    const response = await apiCall('/email-accounts', {
-      method: 'POST',
-      body: JSON.stringify(data),
-    })
-    if (!response.ok) throw await apiError(response, 'Failed to create email account')
-    return response.json()
-  }, [apiCall])
-
-  const updateEmailAccount = useCallback(async (id: number, data: EmailAccountUpdate): Promise<EmailAccount> => {
-    const response = await apiCall(`/email-accounts/${id}`, {
-      method: 'PATCH',
-      body: JSON.stringify(data),
-    })
-    if (!response.ok) throw await apiError(response, 'Failed to update email account')
-    return response.json()
-  }, [apiCall])
-
-  const deleteEmailAccount = useCallback(async (id: number): Promise<void> => {
-    const response = await apiCall(`/email-accounts/${id}`, { method: 'DELETE' })
-    if (!response.ok) throw await apiError(response, 'Failed to delete email account')
-  }, [apiCall])
-
-  const syncEmailAccount = useCallback(async (id: number): Promise<CeleryTaskResponse> => {
-    const response = await apiCall(`/email-accounts/${id}/sync`, { method: 'POST' })
-    if (!response.ok) throw await apiError(response, 'Failed to sync email account')
-    return response.json()
-  }, [apiCall])
-
-  const testEmailAccount = useCallback(async (body: EmailAccountTestRequest): Promise<EmailAccountTestResult> => {
-    const response = await apiCall('/email-accounts/test', {
-      method: 'POST',
-      body: JSON.stringify(body),
-    })
-    if (!response.ok) throw await apiError(response, 'Failed to test email account')
-    return response.json()
-  }, [apiCall])
-
-  const listGmailFolders = useCallback(async (googleAccountId: number): Promise<ImapFolder[]> => {
-    const response = await apiCall(`/email-accounts/gmail/${googleAccountId}/folders`)
-    if (!response.ok) throw await apiError(response, 'Failed to load Gmail folders')
-    return response.json()
-  }, [apiCall])
-
-  // === Article Feeds ===
-
-  const listArticleFeeds = useCallback(async (userId?: number): Promise<ArticleFeed[]> => {
-    const params = userId !== undefined ? `?user_id=${userId}` : ''
-    const response = await apiCall(`/article-feeds${params}`)
-    if (!response.ok) throw await apiError(response, 'Failed to fetch article feeds')
-    return response.json()
-  }, [apiCall])
-
-  const createArticleFeed = useCallback(async (data: ArticleFeedCreate): Promise<ArticleFeed> => {
-    const response = await apiCall('/article-feeds', {
-      method: 'POST',
-      body: JSON.stringify(data),
-    })
-    if (!response.ok) throw await apiError(response, 'Failed to create article feed')
-    return response.json()
-  }, [apiCall])
-
-  const updateArticleFeed = useCallback(async (id: number, data: ArticleFeedUpdate): Promise<ArticleFeed> => {
-    const response = await apiCall(`/article-feeds/${id}`, {
-      method: 'PATCH',
-      body: JSON.stringify(data),
-    })
-    if (!response.ok) throw await apiError(response, 'Failed to update article feed')
-    return response.json()
-  }, [apiCall])
-
-  const deleteArticleFeed = useCallback(async (id: number): Promise<void> => {
-    const response = await apiCall(`/article-feeds/${id}`, { method: 'DELETE' })
-    if (!response.ok) throw await apiError(response, 'Failed to delete article feed')
-  }, [apiCall])
-
-  const syncArticleFeed = useCallback(async (id: number): Promise<CeleryTaskResponse> => {
-    const response = await apiCall(`/article-feeds/${id}/sync`, { method: 'POST' })
-    if (!response.ok) throw await apiError(response, 'Failed to sync article feed')
-    return response.json()
-  }, [apiCall])
-
-  const discoverFeed = useCallback(async (url: string): Promise<{ url: string; title: string | null; description: string | null }> => {
-    const response = await apiCall(`/article-feeds/discover?url=${encodeURIComponent(url)}`, {
-      method: 'POST',
-    })
-    if (!response.ok) throw await apiError(response, 'Failed to discover feed')
-    return response.json()
-  }, [apiCall])
-
-  // === GitHub Accounts ===
-
-  const listGithubAccounts = useCallback(async (userId?: number): Promise<GithubAccount[]> => {
-    const params = userId !== undefined ? `?user_id=${userId}` : ''
-    const response = await apiCall(`/github/accounts${params}`)
-    if (!response.ok) throw await apiError(response, 'Failed to fetch GitHub accounts')
-    return response.json()
-  }, [apiCall])
-
-  const createGithubAccount = useCallback(async (data: GithubAccountCreate): Promise<GithubAccount> => {
-    const response = await apiCall('/github/accounts', {
-      method: 'POST',
-      body: JSON.stringify(data),
-    })
-    if (!response.ok) throw await apiError(response, 'Failed to create GitHub account')
-    return response.json()
-  }, [apiCall])
-
-  const updateGithubAccount = useCallback(async (id: number, data: GithubAccountUpdate): Promise<GithubAccount> => {
-    const response = await apiCall(`/github/accounts/${id}`, {
-      method: 'PATCH',
-      body: JSON.stringify(data),
-    })
-    if (!response.ok) throw await apiError(response, 'Failed to update GitHub account')
-    return response.json()
-  }, [apiCall])
-
-  const deleteGithubAccount = useCallback(async (id: number): Promise<void> => {
-    const response = await apiCall(`/github/accounts/${id}`, { method: 'DELETE' })
-    if (!response.ok) throw await apiError(response, 'Failed to delete GitHub account')
-  }, [apiCall])
-
-  const validateGithubAccount = useCallback(async (id: number): Promise<{ status: string; message: string }> => {
-    const response = await apiCall(`/github/accounts/${id}/validate`, { method: 'POST' })
-    if (!response.ok) throw await apiError(response, 'Failed to validate GitHub account')
-    return response.json()
-  }, [apiCall])
-
-  const generateGithubWebhookSecret = useCallback(async (id: number): Promise<GithubWebhookSecret> => {
-    const response = await apiCall(`/github/accounts/${id}/webhook-secret`, { method: 'POST' })
-    if (!response.ok) throw await apiError(response, 'Failed to generate webhook secret')
-    return response.json()
-  }, [apiCall])
-
-  const deleteGithubWebhookSecret = useCallback(async (id: number): Promise<GithubAccount> => {
-    const response = await apiCall(`/github/accounts/${id}/webhook-secret`, { method: 'DELETE' })
-    if (!response.ok) throw await apiError(response, 'Failed to remove webhook secret')
-    return response.json()
-  }, [apiCall])
-
-  const installGithubWebhooks = useCallback(async (id: number): Promise<void> => {
-    const response = await apiCall(`/github/accounts/${id}/webhooks/install`, { method: 'POST' })
-    if (!response.ok) throw await apiError(response, 'Failed to install webhooks')
-  }, [apiCall])
-
-  const listAvailableRepos = useCallback(async (accountId: number, refresh = false): Promise<AvailableRepo[]> => {
-    const response = await apiCall(`/github/accounts/${accountId}/available-repos${refresh ? '?refresh=true' : ''}`)
-    if (!response.ok) throw await apiError(response, 'Failed to fetch available repos')
-    return response.json()
-  }, [apiCall])
-
-  // === GitHub Repos ===
-
-  const addGithubRepo = useCallback(async (accountId: number, data: GithubRepoCreate): Promise<GithubRepo> => {
-    const response = await apiCall(`/github/accounts/${accountId}/repos`, {
-      method: 'POST',
-      body: JSON.stringify(data),
-    })
-    if (!response.ok) throw await apiError(response, 'Failed to add GitHub repo')
-    return response.json()
-  }, [apiCall])
-
-  const updateGithubRepo = useCallback(async (accountId: number, repoId: number, data: GithubRepoUpdate): Promise<GithubRepo> => {
-    const response = await apiCall(`/github/accounts/${accountId}/repos/${repoId}`, {
-      method: 'PATCH',
-      body: JSON.stringify(data),
-    })
-    if (!response.ok) throw await apiError(response, 'Failed to update GitHub repo')
-    return response.json()
-  }, [apiCall])
-
-  const deleteGithubRepo = useCallback(async (accountId: number, repoId: number): Promise<void> => {
-    const response = await apiCall(`/github/accounts/${accountId}/repos/${repoId}`, { method: 'DELETE' })
-    if (!response.ok) throw await apiError(response, 'Failed to delete GitHub repo')
-  }, [apiCall])
-
-  const syncGithubRepo = useCallback(async (accountId: number, repoId: number, forceFull = false): Promise<CeleryTaskResponse> => {
-    const response = await apiCall(`/github/accounts/${accountId}/repos/${repoId}/sync?force_full=${forceFull}`, { method: 'POST' })
-    if (!response.ok) throw await apiError(response, 'Failed to sync GitHub repo')
-    return response.json()
-  }, [apiCall])
-
-  // === GitHub Projects ===
-
-  const listGithubProjects = useCallback(async (owner?: string, includeClosed = false): Promise<GithubProject[]> => {
-    const params = new URLSearchParams()
-    if (owner) params.append('owner', owner)
-    if (includeClosed) params.append('include_closed', 'true')
-    const url = params.toString() ? `/github/projects?${params}` : '/github/projects'
-    const response = await apiCall(url)
-    if (!response.ok) throw await apiError(response, 'Failed to fetch GitHub projects')
-    return response.json()
-  }, [apiCall])
-
-  const listAccountProjects = useCallback(async (accountId: number, includeClosed = false): Promise<GithubProject[]> => {
-    const params = new URLSearchParams()
-    if (includeClosed) params.append('include_closed', 'true')
-    const url = params.toString()
-      ? `/github/accounts/${accountId}/projects?${params}`
-      : `/github/accounts/${accountId}/projects`
-    const response = await apiCall(url)
-    if (!response.ok) throw await apiError(response, 'Failed to fetch account projects')
-    return response.json()
-  }, [apiCall])
-
-  const listAvailableProjects = useCallback(async (
-    accountId: number,
-    owner: string,
-    isOrg = true,
-    includeClosed = false
-  ): Promise<AvailableProject[]> => {
-    const params = new URLSearchParams({
-      owner,
-      is_org: isOrg.toString(),
-      include_closed: includeClosed.toString(),
-    })
-    const response = await apiCall(`/github/accounts/${accountId}/available-projects?${params}`)
-    if (!response.ok) throw await apiError(response, 'Failed to fetch available projects')
-    return response.json()
-  }, [apiCall])
-
-  const addGithubProject = useCallback(async (accountId: number, data: GithubProjectCreate): Promise<GithubProject> => {
-    const response = await apiCall(`/github/accounts/${accountId}/projects`, {
-      method: 'POST',
-      body: JSON.stringify(data),
-    })
-    if (!response.ok) throw await apiError(response, 'Failed to add GitHub project')
-    return response.json()
-  }, [apiCall])
-
-  const syncGithubProjects = useCallback(async (owner: string, isOrg = true, includeClosed = false): Promise<CeleryTaskResponse> => {
-    const params = new URLSearchParams({
-      owner,
-      is_org: isOrg.toString(),
-      include_closed: includeClosed.toString(),
-    })
-    const response = await apiCall(`/github/projects/sync?${params}`, { method: 'POST' })
-    if (!response.ok) throw await apiError(response, 'Failed to sync GitHub projects')
-    return response.json()
-  }, [apiCall])
-
-  const deleteGithubProject = useCallback(async (projectId: number): Promise<void> => {
-    const response = await apiCall(`/github/projects/${projectId}`, { method: 'DELETE' })
-    if (!response.ok) throw await apiError(response, 'Failed to delete GitHub project')
-  }, [apiCall])
-
-  // === Google Drive ===
-
-  const listGoogleAccounts = useCallback(async (userId?: number): Promise<GoogleAccount[]> => {
-    const params = userId !== undefined ? `?user_id=${userId}` : ''
-    const response = await apiCall(`/google-drive/accounts${params}`)
-    if (!response.ok) throw await apiError(response, 'Failed to fetch Google accounts')
-    return response.json()
-  }, [apiCall])
-
-  const getGoogleAvailableScopes = useCallback(async (): Promise<GoogleAvailableScopes> => {
-    const response = await apiCall('/google-drive/available-scopes')
-    if (!response.ok) throw await apiError(response, 'Failed to fetch available scopes')
-    const data = await response.json()
-    return data.scopes
-  }, [apiCall])
-
-  const getGoogleAuthUrl = useCallback(async (scopes?: string[]): Promise<{ authorization_url: string }> => {
-    const params = scopes && scopes.length > 0
-      ? '?' + scopes.map(s => `scopes=${encodeURIComponent(s)}`).join('&')
-      : ''
-    const response = await apiCall(`/google-drive/authorize${params}`)
-    if (!response.ok) throw await apiError(response, 'Failed to get Google auth URL')
-    return response.json()
-  }, [apiCall])
-
-  const deleteGoogleAccount = useCallback(async (id: number): Promise<void> => {
-    const response = await apiCall(`/google-drive/accounts/${id}`, { method: 'DELETE' })
-    if (!response.ok) throw await apiError(response, 'Failed to delete Google account')
-  }, [apiCall])
-
-  const reauthorizeGoogleAccount = useCallback(async (id: number, scopes?: string[]): Promise<{ authorization_url: string }> => {
-    const response = await apiCall(`/google-drive/accounts/${id}/reauthorize`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ scopes }),
-    })
-    if (!response.ok) throw await apiError(response, 'Failed to get reauthorization URL')
-    return response.json()
-  }, [apiCall])
-
-  const browseGoogleDrive = useCallback(async (
-    accountId: number,
-    folderId: string = 'root',
-    pageToken?: string
-  ): Promise<BrowseResponse> => {
-    const params = new URLSearchParams({ folder_id: folderId })
-    if (pageToken) params.append('page_token', pageToken)
-    const response = await apiCall(`/google-drive/accounts/${accountId}/browse?${params}`)
-    if (!response.ok) throw await apiError(response, 'Failed to browse Google Drive')
-    return response.json()
-  }, [apiCall])
-
-  const addGoogleFolder = useCallback(async (accountId: number, data: GoogleFolderCreate): Promise<GoogleFolder> => {
-    const response = await apiCall(`/google-drive/accounts/${accountId}/folders`, {
-      method: 'POST',
-      body: JSON.stringify(data),
-    })
-    if (!response.ok) throw await apiError(response, 'Failed to add Google folder')
-    return response.json()
-  }, [apiCall])
-
-  const updateGoogleFolder = useCallback(async (accountId: number, folderId: number, data: GoogleFolderUpdate): Promise<GoogleFolder> => {
-    const response = await apiCall(`/google-drive/accounts/${accountId}/folders/${folderId}`, {
-      method: 'PATCH',
-      body: JSON.stringify(data),
-    })
-    if (!response.ok) throw await apiError(response, 'Failed to update Google folder')
-    return response.json()
-  }, [apiCall])
-
-  const deleteGoogleFolder = useCallback(async (accountId: number, folderId: number): Promise<void> => {
-    const response = await apiCall(`/google-drive/accounts/${accountId}/folders/${folderId}`, { method: 'DELETE' })
-    if (!response.ok) throw await apiError(response, 'Failed to delete Google folder')
-  }, [apiCall])
-
-  const syncGoogleFolder = useCallback(async (accountId: number, folderId: number, forceFull = false): Promise<CeleryTaskResponse> => {
-    const response = await apiCall(`/google-drive/accounts/${accountId}/folders/${folderId}/sync?force_full=${forceFull}`, { method: 'POST' })
-    if (!response.ok) throw await apiError(response, 'Failed to sync Google folder')
-    return response.json()
-  }, [apiCall])
-
-  // === Google OAuth Config ===
-
-  const getGoogleOAuthConfig = useCallback(async (): Promise<GoogleOAuthConfig | null> => {
-    const response = await apiCall('/google-drive/config')
-    if (!response.ok) {
-      if (response.status === 404) return null
-      throw await apiError(response, 'Failed to fetch Google OAuth config')
-    }
-    return response.json()
-  }, [apiCall])
-
-  const uploadGoogleOAuthConfig = useCallback(async (file: File): Promise<GoogleOAuthConfig> => {
-    const formData = new FormData()
-    formData.append('file', file)
-
-    const accessToken = getCookie('access_token')
-
-    const response = await fetch('/google-drive/config', {
-      method: 'POST',
-      headers: {
-        'Authorization': `Bearer ${accessToken}`,
+      // GitHub Projects
+      listGithubProjects: (owner?: string, includeClosed = false) => {
+        const params = new URLSearchParams()
+        if (owner) params.append('owner', owner)
+        if (includeClosed) params.append('include_closed', 'true')
+        const url = params.toString() ? `/github/projects?${params}` : '/github/projects'
+        return json<GithubProject[]>(url, 'Failed to fetch GitHub projects')
       },
-      body: formData,
-    })
+      listAccountProjects: (accountId: number, includeClosed = false) => {
+        const params = new URLSearchParams()
+        if (includeClosed) params.append('include_closed', 'true')
+        const url = params.toString()
+          ? `/github/accounts/${accountId}/projects?${params}`
+          : `/github/accounts/${accountId}/projects`
+        return json<GithubProject[]>(url, 'Failed to fetch account projects')
+      },
+      listAvailableProjects: (
+        accountId: number,
+        owner: string,
+        isOrg = true,
+        includeClosed = false
+      ) => {
+        const params = new URLSearchParams({
+          owner,
+          is_org: isOrg.toString(),
+          include_closed: includeClosed.toString(),
+        })
+        return json<AvailableProject[]>(`/github/accounts/${accountId}/available-projects?${params}`, 'Failed to fetch available projects')
+      },
+      addGithubProject: (accountId: number, data: GithubProjectCreate) => json<GithubProject>(`/github/accounts/${accountId}/projects`, 'Failed to add GitHub project', { method: 'POST', body: data }),
+      syncGithubProjects: (owner: string, isOrg = true, includeClosed = false) => {
+        const params = new URLSearchParams({
+          owner,
+          is_org: isOrg.toString(),
+          include_closed: includeClosed.toString(),
+        })
+        return json<CeleryTaskResponse>(`/github/projects/sync?${params}`, 'Failed to sync GitHub projects', { method: 'POST' })
+      },
+      deleteGithubProject: (projectId: number) => send(`/github/projects/${projectId}`, 'Failed to delete GitHub project', { method: 'DELETE' }),
 
-    if (!response.ok) throw await apiError(response, 'Failed to upload OAuth config')
-    return response.json()
-  }, [])
+      // Google Drive
+      listGoogleAccounts: (userId?: number) => json<GoogleAccount[]>('/google-drive/accounts', 'Failed to fetch Google accounts', { userId }),
+      getGoogleAvailableScopes: async () =>
+        (await json<{ scopes: GoogleAvailableScopes }>('/google-drive/available-scopes', 'Failed to fetch available scopes')).scopes,
+      getGoogleAuthUrl: (scopes?: string[]) => {
+        const params = scopes && scopes.length > 0
+          ? '?' + scopes.map(s => `scopes=${encodeURIComponent(s)}`).join('&')
+          : ''
+        return json<{ authorization_url: string }>(`/google-drive/authorize${params}`, 'Failed to get Google auth URL')
+      },
+      deleteGoogleAccount: (id: number) => send(`/google-drive/accounts/${id}`, 'Failed to delete Google account', { method: 'DELETE' }),
+      reauthorizeGoogleAccount: (id: number, scopes?: string[]) => json<{ authorization_url: string }>(`/google-drive/accounts/${id}/reauthorize`, 'Failed to get reauthorization URL', { method: 'POST', body: { scopes } }),
+      browseGoogleDrive: (
+        accountId: number,
+        folderId: string = 'root',
+        pageToken?: string
+      ) => {
+        const params = new URLSearchParams({ folder_id: folderId })
+        if (pageToken) params.append('page_token', pageToken)
+        return json<BrowseResponse>(`/google-drive/accounts/${accountId}/browse?${params}`, 'Failed to browse Google Drive')
+      },
+      addGoogleFolder: (accountId: number, data: GoogleFolderCreate) => json<GoogleFolder>(`/google-drive/accounts/${accountId}/folders`, 'Failed to add Google folder', { method: 'POST', body: data }),
+      updateGoogleFolder: (accountId: number, folderId: number, data: GoogleFolderUpdate) => json<GoogleFolder>(`/google-drive/accounts/${accountId}/folders/${folderId}`, 'Failed to update Google folder', { method: 'PATCH', body: data }),
+      deleteGoogleFolder: (accountId: number, folderId: number) => send(`/google-drive/accounts/${accountId}/folders/${folderId}`, 'Failed to delete Google folder', { method: 'DELETE' }),
+      syncGoogleFolder: (accountId: number, folderId: number, forceFull = false) => json<CeleryTaskResponse>(`/google-drive/accounts/${accountId}/folders/${folderId}/sync?force_full=${forceFull}`, 'Failed to sync Google folder', { method: 'POST' }),
 
-  const deleteGoogleOAuthConfig = useCallback(async (): Promise<void> => {
-    const response = await apiCall('/google-drive/config', { method: 'DELETE' })
-    if (!response.ok) throw await apiError(response, 'Failed to delete Google OAuth config')
+      // Google OAuth Config
+      getGoogleOAuthConfig: async (): Promise<GoogleOAuthConfig | null> => {
+        const response = await apiCall('/google-drive/config')
+        if (!response.ok) {
+          if (response.status === 404) return null
+          throw await apiError(response, 'Failed to fetch Google OAuth config')
+        }
+        return response.json()
+      },
+      uploadGoogleOAuthConfig: async (file: File): Promise<GoogleOAuthConfig> => {
+        const formData = new FormData()
+        formData.append('file', file)
+        const response = await apiCall('/google-drive/config', { method: 'POST', body: formData })
+        if (!response.ok) throw await apiError(response, 'Failed to upload OAuth config')
+        return response.json()
+      },
+      deleteGoogleOAuthConfig: () => send('/google-drive/config', 'Failed to delete Google OAuth config', { method: 'DELETE' }),
+
+      // Calendar Accounts
+      listCalendarAccounts: (userId?: number) => json<CalendarAccount[]>('/calendar-accounts', 'Failed to fetch calendar accounts', { userId }),
+      createCalendarAccount: (data: CalendarAccountCreate) => json<CalendarAccount>('/calendar-accounts', 'Failed to create calendar account', { method: 'POST', body: data }),
+      updateCalendarAccount: (id: number, data: CalendarAccountUpdate) => json<CalendarAccount>(`/calendar-accounts/${id}`, 'Failed to update calendar account', { method: 'PATCH', body: data }),
+      deleteCalendarAccount: (id: number) => send(`/calendar-accounts/${id}`, 'Failed to delete calendar account', { method: 'DELETE' }),
+      syncCalendarAccount: (id: number, forceFull = false) => json<CeleryTaskResponse>(`/calendar-accounts/${id}/sync?force_full=${forceFull}`, 'Failed to sync calendar account', { method: 'POST' }),
+
+      // Transcript Accounts
+      listTranscriptProviders: () => json<{ providers: string[]; push_only: string[] }>('/transcript-accounts/providers', 'Failed to fetch transcript providers'),
+      listTranscriptAccounts: (userId?: number) => json<TranscriptAccount[]>('/transcript-accounts', 'Failed to fetch transcript accounts', { userId }),
+      createTranscriptAccount: (data: TranscriptAccountCreate) => json<TranscriptAccount>('/transcript-accounts', 'Failed to create transcript account', { method: 'POST', body: data }),
+      updateTranscriptAccount: (id: number, data: TranscriptAccountUpdate) => json<TranscriptAccount>(`/transcript-accounts/${id}`, 'Failed to update transcript account', { method: 'PATCH', body: data }),
+      deleteTranscriptAccount: (id: number) => send(`/transcript-accounts/${id}`, 'Failed to delete transcript account', { method: 'DELETE' }),
+      syncTranscriptAccount: (id: number) => json<CeleryTaskResponse>(`/transcript-accounts/${id}/sync`, 'Failed to sync transcript account', { method: 'POST' }),
+      rescanTranscriptAccount: (id: number) => json<CeleryTaskResponse>(`/transcript-accounts/${id}/rescan`, 'Failed to rescan transcript account', { method: 'POST' }),
+      generateTranscriptWebhookSecret: (id: number) => json<TranscriptWebhookSecret>(`/transcript-accounts/${id}/webhook-secret`, 'Failed to generate webhook secret', { method: 'POST' }),
+      deleteTranscriptWebhookSecret: (id: number) => json<TranscriptAccount>(`/transcript-accounts/${id}/webhook-secret`, 'Failed to remove webhook secret', { method: 'DELETE' }),
+
+      // Photos
+      deletePhoto: (id: number) => send(`/photos/${id}`, 'Failed to delete photo', { method: 'DELETE' }),
+    }
   }, [apiCall])
-
-  // === Calendar Accounts ===
-
-  const listCalendarAccounts = useCallback(async (userId?: number): Promise<CalendarAccount[]> => {
-    const params = userId !== undefined ? `?user_id=${userId}` : ''
-    const response = await apiCall(`/calendar-accounts${params}`)
-    if (!response.ok) throw await apiError(response, 'Failed to fetch calendar accounts')
-    return response.json()
-  }, [apiCall])
-
-  const createCalendarAccount = useCallback(async (data: CalendarAccountCreate): Promise<CalendarAccount> => {
-    const response = await apiCall('/calendar-accounts', {
-      method: 'POST',
-      body: JSON.stringify(data),
-    })
-    if (!response.ok) throw await apiError(response, 'Failed to create calendar account')
-    return response.json()
-  }, [apiCall])
-
-  const updateCalendarAccount = useCallback(async (id: number, data: CalendarAccountUpdate): Promise<CalendarAccount> => {
-    const response = await apiCall(`/calendar-accounts/${id}`, {
-      method: 'PATCH',
-      body: JSON.stringify(data),
-    })
-    if (!response.ok) throw await apiError(response, 'Failed to update calendar account')
-    return response.json()
-  }, [apiCall])
-
-  const deleteCalendarAccount = useCallback(async (id: number): Promise<void> => {
-    const response = await apiCall(`/calendar-accounts/${id}`, { method: 'DELETE' })
-    if (!response.ok) throw await apiError(response, 'Failed to delete calendar account')
-  }, [apiCall])
-
-  const syncCalendarAccount = useCallback(async (id: number, forceFull = false): Promise<CeleryTaskResponse> => {
-    const response = await apiCall(`/calendar-accounts/${id}/sync?force_full=${forceFull}`, { method: 'POST' })
-    if (!response.ok) throw await apiError(response, 'Failed to sync calendar account')
-    return response.json()
-  }, [apiCall])
-
-  // === Transcript Accounts ===
-
-  const listTranscriptProviders = useCallback(async (): Promise<{ providers: string[]; push_only: string[] }> => {
-    const response = await apiCall('/transcript-accounts/providers')
-    if (!response.ok) throw await apiError(response, 'Failed to fetch transcript providers')
-    return response.json()
-  }, [apiCall])
-
-  const listTranscriptAccounts = useCallback(async (userId?: number): Promise<TranscriptAccount[]> => {
-    const params = userId !== undefined ? `?user_id=${userId}` : ''
-    const response = await apiCall(`/transcript-accounts${params}`)
-    if (!response.ok) throw await apiError(response, 'Failed to fetch transcript accounts')
-    return response.json()
-  }, [apiCall])
-
-  const createTranscriptAccount = useCallback(async (data: TranscriptAccountCreate): Promise<TranscriptAccount> => {
-    const response = await apiCall('/transcript-accounts', {
-      method: 'POST',
-      body: JSON.stringify(data),
-    })
-    if (!response.ok) throw await apiError(response, 'Failed to create transcript account')
-    return response.json()
-  }, [apiCall])
-
-  const updateTranscriptAccount = useCallback(async (id: number, data: TranscriptAccountUpdate): Promise<TranscriptAccount> => {
-    const response = await apiCall(`/transcript-accounts/${id}`, {
-      method: 'PATCH',
-      body: JSON.stringify(data),
-    })
-    if (!response.ok) throw await apiError(response, 'Failed to update transcript account')
-    return response.json()
-  }, [apiCall])
-
-  const deleteTranscriptAccount = useCallback(async (id: number): Promise<void> => {
-    const response = await apiCall(`/transcript-accounts/${id}`, { method: 'DELETE' })
-    if (!response.ok) throw await apiError(response, 'Failed to delete transcript account')
-  }, [apiCall])
-
-  const syncTranscriptAccount = useCallback(async (id: number): Promise<CeleryTaskResponse> => {
-    const response = await apiCall(`/transcript-accounts/${id}/sync`, { method: 'POST' })
-    if (!response.ok) throw await apiError(response, 'Failed to sync transcript account')
-    return response.json()
-  }, [apiCall])
-
-  const rescanTranscriptAccount = useCallback(async (id: number): Promise<CeleryTaskResponse> => {
-    const response = await apiCall(`/transcript-accounts/${id}/rescan`, { method: 'POST' })
-    if (!response.ok) throw await apiError(response, 'Failed to rescan transcript account')
-    return response.json()
-  }, [apiCall])
-
-  const generateTranscriptWebhookSecret = useCallback(async (id: number): Promise<TranscriptWebhookSecret> => {
-    const response = await apiCall(`/transcript-accounts/${id}/webhook-secret`, { method: 'POST' })
-    if (!response.ok) throw await apiError(response, 'Failed to generate webhook secret')
-    return response.json()
-  }, [apiCall])
-
-  const deleteTranscriptWebhookSecret = useCallback(async (id: number): Promise<TranscriptAccount> => {
-    const response = await apiCall(`/transcript-accounts/${id}/webhook-secret`, { method: 'DELETE' })
-    if (!response.ok) throw await apiError(response, 'Failed to remove webhook secret')
-    return response.json()
-  }, [apiCall])
-
-  // === Photos ===
-
-  const deletePhoto = useCallback(async (id: number): Promise<void> => {
-    const response = await apiCall(`/photos/${id}`, { method: 'DELETE' })
-    if (!response.ok) throw await apiError(response, 'Failed to delete photo')
-  }, [apiCall])
-
-  return {
-    getSourceTabCounts,
-    getForumSummary,
-    updateForumSettings,
-    // Email
-    listEmailAccounts,
-    createEmailAccount,
-    updateEmailAccount,
-    deleteEmailAccount,
-    syncEmailAccount,
-    testEmailAccount,
-    listGmailFolders,
-    // Article Feeds
-    listArticleFeeds,
-    createArticleFeed,
-    updateArticleFeed,
-    deleteArticleFeed,
-    syncArticleFeed,
-    discoverFeed,
-    // GitHub Accounts
-    listGithubAccounts,
-    createGithubAccount,
-    updateGithubAccount,
-    deleteGithubAccount,
-    validateGithubAccount,
-    generateGithubWebhookSecret,
-    deleteGithubWebhookSecret,
-    installGithubWebhooks,
-    listAvailableRepos,
-    // GitHub Repos
-    addGithubRepo,
-    updateGithubRepo,
-    deleteGithubRepo,
-    syncGithubRepo,
-    // GitHub Projects
-    listGithubProjects,
-    listAccountProjects,
-    listAvailableProjects,
-    addGithubProject,
-    syncGithubProjects,
-    deleteGithubProject,
-    // Google Drive
-    listGoogleAccounts,
-    getGoogleAvailableScopes,
-    getGoogleAuthUrl,
-    deleteGoogleAccount,
-    reauthorizeGoogleAccount,
-    browseGoogleDrive,
-    addGoogleFolder,
-    updateGoogleFolder,
-    deleteGoogleFolder,
-    syncGoogleFolder,
-    // Google OAuth Config
-    getGoogleOAuthConfig,
-    uploadGoogleOAuthConfig,
-    deleteGoogleOAuthConfig,
-    // Calendar Accounts
-    listCalendarAccounts,
-    createCalendarAccount,
-    updateCalendarAccount,
-    deleteCalendarAccount,
-    syncCalendarAccount,
-    // Transcript Accounts
-    listTranscriptProviders,
-    listTranscriptAccounts,
-    createTranscriptAccount,
-    updateTranscriptAccount,
-    deleteTranscriptAccount,
-    syncTranscriptAccount,
-    rescanTranscriptAccount,
-    generateTranscriptWebhookSecret,
-    deleteTranscriptWebhookSecret,
-    // Photos
-    deletePhoto,
-  }
 }

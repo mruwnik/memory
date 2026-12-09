@@ -178,10 +178,10 @@ def cli():
     pass
 
 
-cli.add_command(generate_bot_invite_url, name="generate-invite")  # type: ignore[attr-defined]
-cli.add_command(add_bot, name="add-bot")  # type: ignore[attr-defined]
-cli.add_command(set_owner, name="set-owner")  # type: ignore[attr-defined]
-cli.add_command(list_bots, name="list-bots")  # type: ignore[attr-defined]
+cli.add_command(generate_bot_invite_url, name="generate-invite")
+cli.add_command(add_bot, name="add-bot")
+cli.add_command(set_owner, name="set-owner")
+cli.add_command(list_bots, name="list-bots")
 
 
 if __name__ == "__main__":

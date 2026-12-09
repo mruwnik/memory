@@ -1,6 +1,12 @@
-"""Tests for Organizer MCP tools (tasks/todos and calendar events)."""
+"""Tests for Organizer MCP tools (tasks/todos and calendar events).
+
+Each test imports memory.api.MCP.servers.organizer itself: the autouse fixture
+below swaps the MCP modules in sys.modules, and the organizer module has to be
+imported after that swap, so a module-level import would get the real one.
+"""
 
 import asyncio
+import contextlib
 import hashlib
 import sys
 import time
@@ -11,6 +17,12 @@ import pytest
 
 from memory.api.MCP import visibility
 from memory.common import calendar
+from memory.common.celery_app import REINGEST_ITEM
+from memory.common.db.models import CalendarEvent, HumanUser, JournalEntry, Note, Task
+from memory.common.db.models.events import Event
+from memory.common.db.models.sources import CalendarAccount
+from memory.workers.tasks.maintenance import reingest_item
+from tests.conftest import in_block, unwrapped
 
 
 # Mock FastMCP - this creates a decorator factory that passes through the function unchanged
@@ -109,25 +121,10 @@ def _mock_mcp_modules(monkeypatch):
             else:
                 sys.modules[name] = original
 
-from memory.common.db import connection as db_connection  # noqa: E402
-from memory.common.db.models import CalendarEvent, Task  # noqa: E402
-from memory.common.db.models.events import Event  # noqa: E402
-from tests.conftest import in_block, unwrapped  # noqa: E402
-
 
 def get_fn(tool):
     """Extract underlying function from FunctionTool if wrapped, else return as-is."""
     return getattr(tool, 'fn', tool)
-
-
-@pytest.fixture(autouse=True)
-def reset_db_cache():
-    """Reset the cached database engine between tests."""
-    db_connection._engine = None
-    db_connection._session_factory = None
-    yield
-    db_connection._engine = None
-    db_connection._session_factory = None
 
 
 class _AdminUserStub:
@@ -141,6 +138,7 @@ class _AdminUserStub:
     def __init__(self, user_id: int = 1) -> None:
         self.id = user_id
         self.scopes = ["*"]
+        self.timezone = "UTC"
 
 
 @pytest.fixture(autouse=True)
@@ -163,7 +161,6 @@ def _mock_admin_user(_mock_mcp_modules, db_session):
     A real ``HumanUser`` row is created so that ``creator_id`` writes
     (e.g. in ``create_task``) don't violate the FK to ``users``.
     """
-    from memory.common.db.models import HumanUser
 
     user = HumanUser(
         name="Organizer Admin",
@@ -479,10 +476,8 @@ async def test_fetch_not_found(db_session, sample_tasks):
         "memory.api.MCP.servers.organizer.make_session",
         return_value=db_session.__enter__(),
     ):
-        result = await fetch_fn(task_id=99999)
-
-    assert "error" in result
-    assert "not found" in result["error"]
+        with pytest.raises(LookupError, match="not found"):
+            await fetch_fn(task_id=99999)
 
 
 @pytest.mark.asyncio
@@ -499,7 +494,6 @@ async def test_fetch_with_journal_entries(db_session, sample_tasks):
     target_id=<task_id>.
     """
     from memory.api.MCP.servers.organizer import fetch
-    from memory.common.db.models import HumanUser, JournalEntry
 
     task = sample_tasks[0]
 
@@ -806,6 +800,97 @@ async def test_update_task_writes_a_state_event_when_its_status_changes(
     assert [(e.action, e.changes) for e in written] == events
 
 
+def reingests(send_task) -> list[list]:
+    return [c.kwargs["args"] for c in send_task.call_args_list if c.args[0] == REINGEST_ITEM]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "updates, reembedded",
+    [
+        ({"title": "Renamed"}, True),
+        ({"tags": ["board"]}, True),
+        ({"status": "done"}, True),
+        ({"priority": "low"}, True),
+        ({"due_date": None}, True),
+        ({"title": "Urgent task due today", "tags": ["work"], "priority": "urgent"}, False),
+    ],
+)
+async def test_update_task_reembeds_a_task_whose_indexed_fields_changed(
+    db_session, sample_tasks, no_celery_dispatch, updates, reembedded
+):
+    # The title and due date are in the chunk text, and these fields in its
+    # Qdrant payload, which search filters on.
+    from memory.api.MCP.servers.organizer import update_task
+
+    task = sample_tasks[0]
+    with patch("memory.api.MCP.servers.organizer.make_session", return_value=db_session.__enter__()):
+        await get_fn(update_task)(task_id=task.id, **updates)
+
+    assert reingests(no_celery_dispatch) == [[task.id, task.type]] * reembedded
+
+
+@pytest.mark.asyncio
+async def test_a_reembedded_task_is_found_by_its_new_title_and_tags(db_session, sample_tasks, no_celery_dispatch, qdrant):
+    from memory.api.MCP.servers.organizer import update_task
+
+    task = sample_tasks[0]
+    with patch("memory.api.MCP.servers.organizer.make_session", lambda: contextlib.nullcontext(db_session)):
+        await get_fn(update_task)(task_id=task.id, title="Draft Q4 board deck", tags=["board"])
+
+    with (
+        patch("memory.workers.tasks.maintenance.make_session", lambda: contextlib.nullcontext(db_session)),
+        patch("memory.common.jobs._start_or_create_job", return_value=(None, True)),
+    ):
+        reingest_item(*reingests(no_celery_dispatch)[0])
+
+    db_session.expire_all()
+    chunks = db_session.get(Task, task.id).chunks
+    payloads = [p.payload for c in chunks for p in qdrant.retrieve(c.collection_name, [str(c.id)])]
+    assert chunks and all("Draft Q4 board deck" in c.content for c in chunks)
+    assert payloads and all(p["tags"] == ["board"] for p in payloads)
+
+
+@pytest.mark.asyncio
+async def test_a_renamed_task_answers_to_its_new_title_only(db_session):
+    from memory.api.MCP.servers.organizer import create_task, update_task
+
+    with patch("memory.api.MCP.servers.organizer.make_session", return_value=db_session.__enter__()):
+        bob = await get_fn(create_task)(title="Call Bob")
+        await get_fn(update_task)(task_id=bob["id"], title="Call Alice")
+        alice_again = await get_fn(create_task)(title="Call Alice")
+        bob_again = await get_fn(create_task)(title="Call Bob")
+
+    assert alice_again["id"] == bob["id"]
+    assert (bob_again["id"] != bob["id"], bob_again["task_title"]) == (True, "Call Bob")
+
+
+@pytest.mark.asyncio
+async def test_a_task_cannot_be_renamed_to_another_of_the_users_tasks(db_session):
+    from memory.api.MCP.servers.organizer import create_task, update_task
+
+    with patch("memory.api.MCP.servers.organizer.make_session", return_value=db_session.__enter__()):
+        first = await get_fn(create_task)(title="Write report")
+        second = await get_fn(create_task)(title="Write summary")
+        with pytest.raises(ValueError, match=f"task {first['id']} is already titled"):
+            await get_fn(update_task)(task_id=second["id"], title="Write report")
+
+
+@pytest.mark.asyncio
+async def test_a_rename_that_loses_a_race_for_its_title_says_so(db_session):
+    from memory.api.MCP.servers.organizer import create_task, task_hash, update_task
+
+    with patch("memory.api.MCP.servers.organizer.make_session", lambda: contextlib.nullcontext(db_session)):
+        task = await get_fn(create_task)(title="Write summary")
+        creator = db_session.get(Task, task["id"]).creator_id
+        # Stands in for a task a concurrent rename committed after this one's
+        # clash check: sha256 is unique across all items.
+        db_session.add(Note(modality="note", sha256=task_hash(creator, "Write report"), content="x", creator_id=creator))
+        db_session.commit()
+        with pytest.raises(ValueError, match="already titled"):
+            await get_fn(update_task)(task_id=task["id"], title="Write report")
+
+
 # =============================================================================
 # Tests for get_upcoming
 # =============================================================================
@@ -979,6 +1064,7 @@ class _NonAdminUserStub:
     def __init__(self, user_id: int) -> None:
         self.id = user_id
         self.scopes = ["organizer", "organizer:write"]
+        self.timezone = "UTC"
 
 
 @pytest.fixture
@@ -991,7 +1077,6 @@ def access_users(db_session):
     must exist as real rows because ``source_item.creator_id`` has an FK
     to ``users``.
     """
-    from memory.common.db.models import HumanUser
 
     owner = HumanUser(
         name="Task Owner",
@@ -1041,12 +1126,9 @@ async def test_fetch_blocks_non_owner_without_project_access(db_session, sample_
             return_value={},  # no project membership
         ),
     ):
-        result = await fetch_fn(task_id=task.id)
-
-    # Same "not found" wording as a missing row, so we don't leak existence.
-    assert "error" in result
-    assert "not found" in result["error"]
-    assert "task" not in result
+        # Same "not found" as a missing row, so we don't leak existence.
+        with pytest.raises(LookupError, match="not found"):
+            await fetch_fn(task_id=task.id)
 
 
 @pytest.mark.asyncio
@@ -1248,7 +1330,6 @@ def owned_events(db_session, access_users):
     Returns ``(owner_event, caller_event)``. Each event inherits its creator
     from the owning calendar account, as synced events do.
     """
-    from memory.common.db.models.sources import CalendarAccount
 
     owner, caller = access_users
     start = datetime.now(timezone.utc) + timedelta(hours=1)

@@ -21,7 +21,6 @@ export interface Person {
   aliases: string[]
   /** Mostly strings; a person merged from several records can hold a list for one field, and `slack` maps team id to SlackContact. */
   contact_info: Record<string, unknown>
-  tags: string[]
   created_at: string | null
   tidbits?: Tidbit[]
 }
@@ -67,6 +66,7 @@ export interface TidbitInput {
 }
 
 export interface PersonFilters {
+  /** Matches people with a tidbit carrying any of these tags. */
   tags?: string[]
   search?: string
   limit?: number

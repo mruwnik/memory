@@ -1,5 +1,5 @@
 import { describe, it, expect, vi } from 'vitest'
-import { render, screen } from '@/test/utils'
+import { render, screen, within } from '@/test/utils'
 
 vi.mock('recharts', () => {
   const Passthrough = ({ children }: { children?: React.ReactNode }) => <div>{children}</div>
@@ -28,9 +28,10 @@ const readData = () =>
 
 const makeResponse = (
   data: Partial<TelemetryMetricsResponse['data'][number]>[],
+  granularity_minutes = 60,
 ): TelemetryMetricsResponse => ({
   metric: 'session.count',
-  granularity_minutes: 60,
+  granularity_minutes,
   from: '2026-05-29T00:00:00Z',
   to: '2026-05-29T01:00:00Z',
   group_by: [],
@@ -45,6 +46,19 @@ const makeResponse = (
 })
 
 describe('SessionActivityChart', () => {
+  it.each([[1440], [360]])('labels %s-minute buckets with their day', (granularity) => {
+    const data = makeResponse(
+      [{ timestamp: '2026-05-29T12:00:00Z', count: 1 }, { timestamp: '2026-05-30T12:00:00Z', count: 2 }],
+      granularity,
+    )
+    render(<SessionActivityChart data={data} />)
+
+    expect(readData().map((d: { time: string }) => d.time)).toEqual([
+      expect.stringMatching(/29/),
+      expect.stringMatching(/30/),
+    ])
+  })
+
   it.each([[null], [makeResponse([])]])('shows empty state for %s', (data) => {
     render(<SessionActivityChart data={data} />)
     expect(screen.getByText('No session data available')).toBeInTheDocument()
@@ -73,5 +87,13 @@ describe('SessionActivityChart', () => {
     const bars = screen.getAllByTestId('bar')
     expect(bars).toHaveLength(1)
     expect(bars[0].getAttribute('data-key')).toBe('sessions')
+  })
+})
+
+describe('SessionActivityChart for screen readers', () => {
+  it('names the chart and lists its values in a table', () => {
+    render(<SessionActivityChart data={makeResponse([{ count: 7 }])} />)
+    expect(screen.getByRole('img', { name: /Sessions over time/ })).toBeInTheDocument()
+    expect(within(screen.getByRole('table')).getByText('7')).toBeInTheDocument()
   })
 })

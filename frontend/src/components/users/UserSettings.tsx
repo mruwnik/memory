@@ -139,7 +139,7 @@ const UserSettings = () => {
               <Input type="text" autoComplete="name" value={name} onChange={(e) => setName(e.target.value)} />
             </Field>
             <Field label="Email">
-              <Input type="email" autoComplete="email" value={email} onChange={(e) => setEmail(e.target.value)} />
+              <Input type="email" autoComplete="email" required value={email} onChange={(e) => setEmail(e.target.value)} />
             </Field>
             {emailChanged && (
               <Field label="Current password" hint="Needed to change your email.">

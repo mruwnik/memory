@@ -6,7 +6,7 @@ from memory.common.db.connection import make_session
 from memory.common.db.models import AuditEvent, User
 
 AuditAction = Literal["mcp.call", "settings.update", "settings.restart"]
-# The snapshot action is no longer written, but its old rows are in audit_events.
+# Nothing writes the snapshot action; it stays so its rows in audit_events still read back.
 AUDIT_ACTIONS: frozenset[str] = frozenset(get_args(AuditAction)) | {
     "team.external_membership_snapshot"
 }

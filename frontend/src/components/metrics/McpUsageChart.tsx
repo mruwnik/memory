@@ -10,6 +10,7 @@ import {
   ResponsiveContainer,
 } from 'recharts'
 import type { MetricSummaryItem } from '@/hooks/useMetrics'
+import { AXIS_STYLE, ChartFigure } from '@/components/shared/ChartFigure'
 
 interface McpUsageChartProps {
   data: MetricSummaryItem[]
@@ -44,6 +45,9 @@ export const McpUsageChart: React.FC<McpUsageChartProps> = ({ data }) => {
   }
 
   return (
+    <ChartFigure label="MCP tool calls by tool for the most used tools, successes and failures stacked as bars."
+      columns={['Tool', 'Calls', 'Successes', 'Failures', 'Avg duration']}
+      rows={chartData.map(t => [t.name, t.total, t.successCount, t.failureCount, t.avgDuration === null ? '—' : `${Math.round(t.avgDuration)}ms`])}>
     <ResponsiveContainer width="100%" height={300}>
       <BarChart
         data={chartData}
@@ -53,15 +57,12 @@ export const McpUsageChart: React.FC<McpUsageChartProps> = ({ data }) => {
         <XAxis
           dataKey="shortName"
           angle={-45}
-          tick={{ fontSize: 10, textAnchor: 'end' }}
-          stroke="#718096"
+          tick={{ ...AXIS_STYLE.tick, fontSize: 10, textAnchor: 'end' }}
+          stroke={AXIS_STYLE.stroke}
           height={60}
           interval={0}
         />
-        <YAxis
-          tick={{ fontSize: 12 }}
-          stroke="#718096"
-        />
+        <YAxis {...AXIS_STYLE} />
         <Tooltip
           contentStyle={{
             backgroundColor: 'white',
@@ -95,6 +96,7 @@ export const McpUsageChart: React.FC<McpUsageChartProps> = ({ data }) => {
         />
       </BarChart>
     </ResponsiveContainer>
+    </ChartFigure>
   )
 }
 

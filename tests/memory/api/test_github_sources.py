@@ -5,8 +5,10 @@ from typing import get_args
 from unittest.mock import Mock, patch
 
 import pytest
+import requests
 
 from memory.api.github_sources import ContentMode
+from memory.common import settings
 from memory.common.db.models import HumanUser, Person
 from memory.common.db.models.sources import CONTENT_MODES, GithubAccount, GithubRepo, GithubUser
 from memory.common.github import GithubQueryError
@@ -403,6 +405,100 @@ def test_delete_account_success(client, db_session, user):
     # Verify deleted from database
     deleted_account = db_session.query(GithubAccount).filter_by(id=account_id).first()
     assert deleted_account is None
+
+
+def account_with_hooks(db_session, user, secret: str | None = "s3cret"):
+    account = GithubAccount(user_id=user.id, name="Hooked", auth_type="pat", access_token="token123")
+    account.webhook_secret = secret
+    db_session.add(account)
+    db_session.flush()
+    repos = {
+        name: GithubRepo(account_id=account.id, owner=owner, name=name, webhook_status=status)
+        for owner, name, status in [
+            ("Acme", "r1", "org_hook"),
+            ("Acme", "r2", "org_hook"),
+            ("me", "r3", "installed"),
+            ("me", "r4", None),
+            ("Solo", "r5", "org_hook"),
+        ]
+    }
+    db_session.add_all(repos.values())
+    db_session.commit()
+    return account, repos
+
+
+def hook_calls(github):
+    return [(c.args[0].removeprefix("https://api.github.com"), c.args[1]) for c in github.delete_our_hook.call_args_list]
+
+
+@pytest.mark.parametrize(
+    "failure, removed",
+    [(None, True), (requests.ConnectionError("down"), False)],
+)
+def test_deleting_an_account_removes_its_hooks_with_its_credentials(client, db_session, user, failure, removed):
+    account, _ = account_with_hooks(db_session, user)
+    account_id = account.id
+    github = Mock()
+    github.delete_our_hook.side_effect = failure
+    # Building an app client calls GitHub, so it waits until the delete is committed.
+    rows_at_build = []
+
+    def build(credentials):
+        rows_at_build.append(db_session.query(GithubAccount).filter_by(id=account_id).count())
+        return github
+
+    with patch("memory.api.github_sources.GithubClient", side_effect=build) as made:
+        response = client.delete(f"/github/accounts/{account_id}")
+
+    url = f"{settings.SERVER_URL}/github/webhook/{account_id}"
+    assert response.json() == {"status": "deleted", "hooks_removed": removed}
+    assert (made.call_args.args[0].access_token, rows_at_build) == ("token123", [0])
+    assert hook_calls(github) == [("/orgs/Acme/hooks", url), ("/orgs/Solo/hooks", url), ("/repos/me/r3/hooks", url)]
+    assert db_session.query(GithubAccount).filter_by(id=account_id).first() is None
+
+
+def test_deleting_an_account_without_a_secret_calls_github_for_nothing(client, db_session, user):
+    account, _ = account_with_hooks(db_session, user, secret=None)
+
+    with patch("memory.api.github_sources.GithubClient") as made:
+        response = client.delete(f"/github/accounts/{account.id}")
+
+    assert (response.json(), made.called) == ({"status": "deleted", "hooks_removed": True}, False)
+
+
+@pytest.mark.parametrize(
+    "repo, dropped",
+    [
+        ("r3", ["/repos/me/r3/hooks"]),
+        # Acme's org hook still serves r2.
+        ("r1", []),
+        ("r5", ["/orgs/Solo/hooks"]),
+        ("r4", []),
+    ],
+)
+def test_removing_a_repo_drops_the_hook_only_it_used(client, db_session, user, repo, dropped):
+    account, repos = account_with_hooks(db_session, user)
+    github = Mock()
+
+    with patch("memory.api.github_sources.GithubClient", return_value=github):
+        response = client.delete(f"/github/accounts/{account.id}/repos/{repos[repo].id}")
+
+    assert (response.json(), [hooks for hooks, _ in hook_calls(github)]) == (
+        {"status": "deleted", "hooks_removed": True},
+        dropped,
+    )
+
+
+# Deleting is how a user cleans up an account whose credentials broke.
+@pytest.mark.parametrize("target", ["", "/repos/{repo}"])
+def test_an_app_account_with_broken_credentials_can_still_be_deleted(client, db_session, user, target):
+    account, repos = account_with_hooks(db_session, user)
+    account.auth_type, account.access_token = "app", None
+    db_session.commit()
+
+    response = client.delete(f"/github/accounts/{account.id}" + target.format(repo=repos["r3"].id))
+
+    assert response.json() == {"status": "deleted", "hooks_removed": False}
 
 
 def test_delete_account_not_found(client, db_session, user):

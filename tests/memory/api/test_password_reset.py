@@ -1,3 +1,4 @@
+import asyncio
 from datetime import datetime, timedelta
 from unittest.mock import patch
 
@@ -203,7 +204,7 @@ def test_confirm_rejects_a_weak_password(client, mail_configured, reset_user):
 
 def login_page_html() -> str:
     request = Request({"type": "http", "method": "GET", "path": "/oauth/login", "headers": [], "query_string": b""})
-    return bytes(login_form(request, {}, None).body).decode()
+    return bytes(asyncio.run(login_form(request, {}, None)).body).decode()
 
 
 def test_login_page_links_to_reset_only_when_available(db_session, mail_configured, monkeypatch):

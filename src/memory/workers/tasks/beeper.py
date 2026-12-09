@@ -31,9 +31,16 @@ CHAT_LOCK_TTL_SECONDS = 60 * 60
 # Spreads an account's chat reads, so a reconcile doesn't hit Server all at once.
 CHAT_JITTER_SECONDS = 60
 CONTINUE_SECONDS = 5
+# A read that finds the chat locked may have been asked for after the running
+# one read the chat, so it tries again rather than being dropped.
+LOCKED_RETRY_SECONDS = 60
 # A run that stalled on empty pages waits for Server to fetch older history,
 # twice as long after each stall in a row, up to this.
 STALLED_SECONDS = 5 * 60
+# An event Server can't serve just now (restarting, busy) is tried again: a lost
+# edit or delete otherwise waits for the next reconcile's newest page.
+EVENT_RETRIES = 3
+EVENT_RETRY_SECONDS = 30
 
 
 def failed(error: BeeperError, **ids: Any) -> dict[str, Any]:
@@ -98,6 +105,7 @@ def sync_beeper_chat(chat_id: int, retry_stopped: bool = False) -> dict[str, Any
     state.chat_sync_started(chat_id)
     with distributed_lock(f"memory:lock:beeper-chat:{chat_id}", CHAT_LOCK_TTL_SECONDS) as lock:
         if lock is None:
+            state.queue_chat_sync(chat_id, LOCKED_RETRY_SECONDS, retry_stopped)
             return {"status": "locked", "chat_id": chat_id}
         try:
             result = asyncio.run(sync.sync_chat(chat_id, settings.BEEPER_SYNC_MAX_MESSAGES_PER_RUN, retry_stopped))
@@ -108,14 +116,20 @@ def sync_beeper_chat(chat_id: int, retry_stopped: bool = False) -> dict[str, Any
     return result
 
 
-@app.task(name=HANDLE_BEEPER_EVENT)
+def transient(error: BeeperError) -> bool:
+    return error.status in (0, 429) or error.status >= 500
+
+
+@app.task(name=HANDLE_BEEPER_EVENT, bind=True, max_retries=EVENT_RETRIES)
 @tracked_task
-def handle_beeper_event(account_id: int, event: dict[str, Any]) -> dict[str, Any]:
+def handle_beeper_event(self, account_id: int, event: dict[str, Any]) -> dict[str, Any]:
     """Apply one event from an account's WebSocket. Idempotent: the reconcile
     and repeated events store the same result."""
     try:
         result = asyncio.run(sync.handle_event(account_id, event))
     except BeeperError as e:
+        if transient(e) and self.request.retries < EVENT_RETRIES:
+            raise self.retry(exc=e, countdown=EVENT_RETRY_SECONDS * (self.request.retries + 1))
         return failed(e, account_id=account_id)
     if chat_pk := result.get("start_sync"):
         state.queue_chat_sync(chat_pk)

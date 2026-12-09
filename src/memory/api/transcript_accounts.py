@@ -11,10 +11,13 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from memory.api.auth import (
-    assert_project_membership,
+    assert_can_place,
     get_interactive_user,
+    apply_set_fields,
+    delete_user_account,
     get_user_account,
-    resolve_user_filter,
+    list_user_accounts,
+    placement_checked,
 )
 from memory.api.llm_keys import LLMKeyInput, LLMKeyView, apply_llm_key, llm_key_view
 from memory.api.sync_status import SyncStatusResponse, sync_status_fields
@@ -178,11 +181,7 @@ def list_accounts(
     db: Session = Depends(get_session),
 ) -> list[TranscriptAccountResponse]:
     """List transcript accounts. Admins can view any user's accounts or all accounts."""
-    resolved_user_id = resolve_user_filter(user_id, user, db)
-    query = db.query(TranscriptAccount)
-    if resolved_user_id is not None:
-        query = query.filter(TranscriptAccount.user_id == resolved_user_id)
-    accounts = query.all()
+    accounts = list_user_accounts(db, TranscriptAccount, user_id, user)
     return [account_to_response(account, db, user) for account in accounts]
 
 
@@ -221,8 +220,7 @@ def create_account(
             detail="A transcript account with this name and provider already exists",
         )
 
-    # Block non-admins from tagging accounts into projects they aren't in.
-    assert_project_membership(db, user, data.project_id)
+    assert_can_place(db, user, data.project_id, data.sensitivity)
 
     account = TranscriptAccount(
         user_id=user.id,
@@ -280,28 +278,15 @@ def update_account(
     """Update a transcript account."""
     account = get_user_account(db, TranscriptAccount, account_id, user)
 
-    if updates.name is not None:
-        account.name = updates.name
-    if updates.api_key is not None:
-        # Polling providers can't sync without a key.
-        if not updates.api_key:
-            raise HTTPException(status_code=400, detail="api_key cannot be empty")
-        account.api_key = updates.api_key
-    if updates.tags is not None:
-        account.tags = updates.tags
-    if updates.active is not None:
-        account.active = updates.active
-    # Known limitation (matches email_accounts/calendar_accounts pattern):
-    # project_id cannot be unset once set — None means "keep existing", and
-    # the request body has no separate sentinel for "clear it". Fix belongs
-    # in a project-wide PR introducing an explicit sentinel.
-    if updates.project_id is not None:
-        assert_project_membership(db, user, updates.project_id)
-        account.project_id = updates.project_id
-    if updates.sensitivity is not None:
-        account.sensitivity = updates.sensitivity
-    if updates.create_tasks is not None:
-        account.create_tasks = updates.create_tasks
+    # Polling providers can't sync without a key.
+    if updates.api_key == "":
+        raise HTTPException(status_code=400, detail="api_key cannot be empty")
+    apply_set_fields(account, updates, ("name", "api_key", "tags", "active", "create_tasks"))
+    with placement_checked(db, user, [[account]]):
+        if "project_id" in updates.model_fields_set:
+            account.project_id = updates.project_id
+        if updates.sensitivity is not None:
+            account.sensitivity = updates.sensitivity
     if updates.task_person_ids is not None:
         account.task_people = resolve_task_people(
             db, user, account.user_id, updates.task_person_ids, account.task_people
@@ -321,10 +306,7 @@ def delete_account(
     db: Session = Depends(get_session),
 ):
     """Delete a transcript account."""
-    account = get_user_account(db, TranscriptAccount, account_id, user)
-    db.delete(account)
-    db.commit()
-    return {"status": "deleted"}
+    return delete_user_account(db, TranscriptAccount, account_id, user)
 
 
 @router.post("/{account_id}/webhook-secret")

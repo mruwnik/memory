@@ -4,8 +4,8 @@ Every tool acts as the caller. A run always executes as the definition's owner
 (only owners may run a definition), with the caller's API-key scopes when one
 was used. A run that calls agent_run, agent_wait or agent_cancel (opted in
 through its spec's tools) acts on its own children only. Runs placed on workers
-are claimed and answered (agent_work_*) by anyone with the agents:work scope, as
-themselves; the run stays its owner's.
+are claimed and answered (agent_work_*) by their owner's own credentials with the
+agents:work scope; nobody else's worker sees them.
 """
 
 import asyncio
@@ -21,7 +21,7 @@ from typing import Annotated, Any
 from fastmcp import FastMCP
 from fastmcp.server.dependencies import get_access_token
 from pydantic import BaseModel, ConfigDict, Field, NonNegativeInt, ValidationError, WithJsonSchema
-from sqlalchemy import and_, func, or_, tuple_
+from sqlalchemy import and_, func, or_, select, tuple_
 from sqlalchemy.exc import IntegrityError
 
 from memory.agents.cancel import cancel_tree
@@ -44,8 +44,9 @@ from memory.agents.external import (
     refresh_tool_cache,
     save,
 )
-from memory.agents.mcp_client import calling_run, memory_tools
+from memory.agents.mcp_client import calling_run, in_run, memory_tools
 from memory.agents.prebuilt import PREBUILT_AGENTS, code_agent
+from memory.agents.principal import dead_key
 from memory.agents.queues import backlog, claimable_queues, is_delivery, ready_to_claim, take_from_queue
 from memory.agents.provider_keys import (
     KeyUnavailable,
@@ -78,16 +79,18 @@ from memory.agents.subscriptions import (
     source_types,
 )
 from memory.agents.work import HELD_OUT
-from memory.api.auth import token_api_key
+from memory.api.auth import lookup_principal, token_api_key
 from memory.api.MCP.access import get_mcp_current_user
 from memory.api.MCP.visibility import READ_ONLY, require_scopes, visible_when
 from memory.common import settings
-from memory.common.access_control import has_admin_scope
-from memory.common.db.connection import DBSession, make_session
+from memory.common.access_control import credential_scopes, has_admin_scope, narrow_scopes
+from memory.common.crypto import same_secret
+from memory.common.db.connection import DBSession, busy_after_lock_timeout, make_session
 from memory.common.db.models import (
     AgentDefinition,
     AgentRun,
     AgentRunStep,
+    APIKey,
     Subscription,
     ExternalMCPServer,
     LLMProviderKey,
@@ -109,7 +112,7 @@ from memory.common.llms.registry import PROVIDERS, all_models, split_model
 from memory.common.mcp_oauth import MCPServerError, describe, revoke
 from memory.common.notify import channel_problems, get_notification_channel, user_info_for
 from memory.common.rate_limit import check_rate_limit
-from memory.common.scopes import SCOPE_AGENTS, SCOPE_AGENTS_WORK, SCOPE_WRITE
+from memory.common.scopes import SCOPE_AGENTS, SCOPE_AGENTS_WORK, SCOPE_WRITE, has_scope
 
 logger = logging.getLogger(__name__)
 
@@ -139,6 +142,23 @@ def owned_definition(
     if definition is None or definition.user_id != user_id:
         raise ValueError(f"unknown agent definition {definition_id}")
     return definition
+
+
+def check_definition_binding(db: DBSession, definition_id: int, user_id: int, key: APIKey | None) -> None:
+    """An API key may rewrite or delete an agent only if all the subscriptions and timers
+    running it were set up through that key: each runs it with its own credential's scopes."""
+    if key is None:
+        return
+    subscriptions = select(Subscription.api_key_id).where(Subscription.definition_id == definition_id)
+    timers = select(Event.data).where(
+        Event.kind == TIMER,
+        Event.owner_id == user_id,
+        Event.routed_at.is_(None),
+        Event.handler.contains({"agent": definition_id}),
+    )
+    bound = [*db.scalars(subscriptions), *((data or {}).get("api_key_id") for data in db.scalars(timers))]
+    if any(key_id != key.id for key_id in bound):
+        raise ValueError("this agent runs for subscriptions or timers set up through another credential")
 
 
 def changed_tools(db: DBSession, definition: AgentDefinition) -> list[str]:
@@ -203,6 +223,25 @@ def readable_run(
     ):
         raise ValueError(f"unknown run {run_id}")
     return run
+
+
+# What a run read with its own scopes (rendered items, tool results, its answer).
+RUN_READ_FIELDS = ("input", "result", "error", "trigger_ref")
+
+
+def may_see_what_run_read(run: AgentRun) -> bool:
+    """Whether the caller's credential holds every scope the run acted with, so
+    showing what the run read shows nothing the credential couldn't read itself."""
+    granted = narrow_scopes(caller_token()[1], run.scopes)
+    return set(granted) >= set(run.scopes)
+
+
+def shown_run(run: AgentRun, include_spec: bool = False) -> dict:
+    """The run as the caller may see it: RUN_READ_FIELDS only to a credential that may see what it read."""
+    data = run.serialize(include_spec=include_spec)
+    if may_see_what_run_read(run):
+        return data
+    return data | dict.fromkeys(RUN_READ_FIELDS) | {"withheld": [*RUN_READ_FIELDS, "steps"]}
 
 
 def unknown_field_hint(error: ValidationError) -> str:
@@ -297,6 +336,39 @@ def provider_key_errors(spec: AgentSpec) -> list[str]:
         return []
 
 
+def narrowed_credential() -> bool:
+    """Whether the caller acts through a key with fewer scopes than its account."""
+    token, scopes = caller_token()
+    with make_session() as db:
+        principal = lookup_principal(token, db, record_use=False)
+        if principal is None:
+            raise ValueError("Not authenticated")
+        account = credential_scopes(principal.user, None)
+    return not all(has_scope(scopes, s) for s in account)
+
+
+def check_full_credential() -> None:
+    """Provider keys are a stored credential and carry the spend caps, so a key
+    handed out with only some of the account's scopes can't swap, uncap or
+    delete them."""
+    if narrowed_credential():
+        raise ValueError("only a credential holding all your account's scopes can change provider keys")
+
+
+def check_worker_placement(spec: AgentSpec) -> None:
+    """Workers run a spec with their own tools and credentials (a shell on the
+    worker's host, say), unchecked against the caller's, so a caller who chooses
+    what they run can reach execution there. Narrowed keys are refused so they
+    can't widen themselves that way. Unlike REST's get_interactive_user, any
+    credential holding all the account's scopes is accepted, connectors and API
+    keys included: such a token already acts for the whole account, and the web
+    UI can't set placement yet, so it is the only way to create worker agents."""
+    if spec.placement != "server_only" and narrowed_credential():
+        raise ValueError(
+            "only a credential holding all your account's scopes can put an agent on workers"
+        )
+
+
 async def check_spec(spec: AgentSpec) -> None:
     """Workers act with their own credentials, so a spec only they run isn't held to
     the caller's keys, tools or servers."""
@@ -320,16 +392,20 @@ async def check_spec(spec: AgentSpec) -> None:
 @agent_mcp.tool()
 @visible_when(require_scopes(SCOPE_AGENTS))
 async def upsert(
-    name: str, spec: SpecInput, description: str = "", definition_id: int | None = None
+    name: str, spec: SpecInput, description: str | None = None, definition_id: int | None = None
 ) -> dict:
-    """Create or update an agent definition.
+    """Create an agent definition, or update the one with `definition_id`.
+
+    An update replaces the whole spec: fields left out go back to their defaults
+    (no tools, the server's caps), so agent_fetch it first and send every field to
+    keep. An omitted description is kept.
 
     `spec` fields: system_prompt, model ("anthropic/claude-sonnet-5-5"), max_output_tokens
     (omit for the most each run can afford, up to 16000), reasoning (off|low|medium|high),
     temperature, provider_extras, tools (memory tool names and builtins web_search/web_fetch),
     mcp_servers ([{server_id, tools}]), finish ({"mode": "answer"} or
     {"mode": "tool", "tools": [...]}), result_schema, max_turns, max_cost_usd,
-    max_cost_usd_per_day, timeout_sec, provider_key (one of your agent_key_list keys, by id
+    max_cost_usd_per_day, max_runs_per_hour, timeout_sec, provider_key (one of your agent_key_list keys, by id
     or name; stored as its id; omit for your default key for the model's provider),
     retention_days (how long its finished runs are kept; omit for AGENT_RUN_RETENTION_DAYS),
     placement (who executes its runs: server_only (default); runner_only, for your own
@@ -337,10 +413,14 @@ async def upsert(
     server_first / runner_first, which move a run nobody has claimed fallback_after
     minutes (1..720) after it was placed to the other side; omit fallback_after for never), requires (what a worker
     needs to take its runs: {"models": [globs], "tools": ["server:tool" globs],
-    "flags": [...]}). A spec only workers run isn't checked against your keys or tools.
-    Errors name every problem at once.
+    "flags": [...]}). A spec only workers run isn't checked against your keys or tools;
+    any placement but server_only takes a credential holding all your account's
+    scopes. Errors name every problem at once. `warnings` says when an ingest
+    subscription feeds the agent outside content while its tools can write or reach
+    outside memory.
     """
     user_id, _ = caller()
+    token, _ = caller_token()
     name = name.strip()
     if not name:
         raise ValueError("name is required")
@@ -348,22 +428,34 @@ async def upsert(
         raise ValueError(f"name must be at most {MAX_NAME_CHARS} characters")
     with make_session() as db:
         parsed = keyed_spec(db, user_id, spec)
+    check_worker_placement(parsed)
     await check_spec(parsed)
     with make_session() as db:
         if definition_id is None:
             definition = AgentDefinition(
-                user_id=user_id, name=name, description=description, spec={}
+                user_id=user_id, name=name, description=description or "", spec={}
             )
             db.add(definition)
         else:
             definition = owned_definition(db, definition_id, user_id)
-            definition.name, definition.description = name, description
+            check_definition_binding(db, definition_id, user_id, token_api_key(token, db))
+            definition.name = name
+            if description is not None:
+                definition.description = description
+            # An unchanged save writes nothing on its own, and it is how changed tools are accepted.
+            definition.updated_at = datetime.now(timezone.utc)
         definition.spec = parsed.model_dump(mode="json")
         try:
             db.flush()
         except IntegrityError as e:
             raise ValueError(f"you already have an agent named {name!r}") from e
-        return definition.serialize()
+        saved = definition.serialize()
+        fed = definition_id is not None and db.query(
+            db.query(Subscription)
+            .filter(Subscription.definition_id == definition_id, Subscription.kind == INGEST)
+            .exists()
+        ).scalar()
+    return saved | {"warnings": await exposure_warnings(parsed) if fed else []}
 
 
 @agent_mcp.tool()
@@ -372,8 +464,14 @@ async def delete(definition_id: int) -> dict:
     """Delete an agent definition with its subscriptions, cancelling its
     timers. Its past runs keep their frozen spec."""
     user_id, _ = caller()
-    with make_session() as db:
+    token, _ = caller_token()
+    return await asyncio.to_thread(delete_definition, definition_id, user_id, token)
+
+
+def delete_definition(definition_id: int, user_id: int, token: str) -> dict:
+    with make_session() as db, busy_after_lock_timeout(db, f"agent {definition_id}"):
         definition = owned_definition(db, definition_id, user_id)
+        check_definition_binding(db, definition_id, user_id, token_api_key(token, db))
         # Subscriptions go first, explicitly: fire_subscription locks a subscription before its
         # definition, and deleting in the same order can't deadlock against it.
         subscription_ids = [
@@ -419,7 +517,7 @@ async def list_all() -> dict:
             result.append(
                 d.serialize()
                 | {
-                    "last_run": last.serialize() if last else None,
+                    "last_run": shown_run(last) if last else None,
                     "subscriptions": summaries[d.id],
                     "changed_tools": changed_tools(db, d),
                     "problems": stored_spec_problems(db, user_id, d.spec),
@@ -539,7 +637,8 @@ async def run(
 
     `agent` is one of your definitions (its id or name), a prebuilt agent's slug
     (agent_catalog) or a system agent's (agent_system_list, "system:..."), or an
-    inline spec, which runs without being saved. An inline spec takes the fields of
+    inline spec, which runs without being saved. A name that is both your definition's
+    and a prebuilt slug runs your definition. An inline spec takes the fields of
     agent_upsert's `spec` (listed in this parameter's schema); only system_prompt is
     required. A definition's name and description are not spec fields.
 
@@ -551,9 +650,11 @@ async def run(
 
     `placement`, `fallback_after` and `requires` override the agent's own for this run
     (see agent_upsert); with `placement` given, an omitted fallback_after means never.
-    Runs placed on workers wait for anyone with the agents:work scope to claim them, need
-    no key of yours unless the server may take them, and cost you nothing. System agents
-    always run on the server.
+    Runs placed on workers wait for one of your own credentials with the agents:work scope
+    to claim them (no one else's worker sees them), need no key of yours unless the
+    server may take them, and cost you nothing. One nobody claims fails once its
+    retention_days have passed, so that is also its deadline. System agents always run
+    on the server.
 
     Called by a run, this starts its child, with the agent's own placement and no
     overrides. The child may use only the run's tools and nests at most
@@ -562,7 +663,9 @@ async def run(
     capped at what the run has left, and taking all of it ends the run budget_exceeded.
     A runner_only child, which must be one of your saved definitions, waits for one of
     your workers to claim it as any worker run does, costs the run nothing, and keeps
-    going when the run ends; cancelling the run cancels it. Other placements are refused.
+    going when the run ends; cancelling the run cancels it. A server_only child still
+    running when the run ends is cancelled, so wait for the ones whose results you need.
+    Other placements are refused.
     agent_wait returns after at most AGENT_MAX_WAIT_SEC and the run's timeout_sec still
     applies, so start a worker child and move on rather than waiting for it.
     """
@@ -582,6 +685,8 @@ async def run(
             require_notify_channel(db, user_id)
         if overrides:
             parsed = parse_spec(parsed.model_dump(mode="json") | overrides)
+        if overrides or (definition is None and slug is None):
+            check_worker_placement(parsed)
         await check_spec(parsed)
         parent = None
         if parent_id is not None:
@@ -612,7 +717,7 @@ async def run(
         return {"run_id": started.id, "status": started.status}
 
 
-@agent_mcp.tool(annotations=READ_ONLY)
+@agent_mcp.tool()
 @visible_when(require_scopes(SCOPE_AGENTS))
 async def wait(
     run_id: str,
@@ -621,17 +726,20 @@ async def wait(
     limit: int = 100,
     result_only: bool = False,
 ) -> dict:
-    """A run plus up to `limit` of its transcript steps with seq > after_seq.
+    """A run plus up to `limit` (at most 500) of its transcript steps with seq > after_seq.
 
     With wait > 0, blocks (up to AGENT_MAX_WAIT_SEC) until new steps appear or the
     run finishes; call again with the last seq you saw to follow a live run. With
     `result_only`, returns the run (its status, result and error) without its spec or
-    transcript, and with wait > 0 blocks until it finishes. Handing you an ended run of
+    transcript, and with wait > 0 blocks until it finishes or AGENT_MAX_WAIT_SEC pass,
+    whichever is first: a timeout returns the run as it is, so check its `status`. Handing you an ended run of
     yours marks it seen (agent_list_runs unseen), which is the only thing it writes.
-    Called by a run, it reaches only that run's children.
+    Admins can read any user's run. Called by a run, it reaches only that run's children. A credential lacking a scope
+    the run acted with gets the run's status and cost but not what it read: input,
+    result, error, trigger_ref and steps are withheld (listed under `withheld`).
     """
     user_id, is_admin = caller()
-    by_run = calling_run(get_access_token()) is not None
+    by_run = in_run()
     deadline = time.monotonic() + min(max(wait, 0), settings.AGENT_MAX_WAIT_SEC)
     while True:
         with make_session() as db:
@@ -640,7 +748,10 @@ async def wait(
             if finished and found.user_id == user_id and not by_run:
                 mark_seen(found)
             if result_only:
-                payload = {"run": found.serialize()}
+                payload = {"run": shown_run(found)}
+                steps = []
+            elif not may_see_what_run_read(found):
+                payload = {"run": shown_run(found, include_spec=True), "steps": []}
                 steps = []
             else:
                 steps = (
@@ -664,7 +775,7 @@ def mark_seen(run: AgentRun) -> None:
         run.seen_at = datetime.now(timezone.utc)
 
 
-@agent_mcp.tool(annotations=READ_ONLY)
+@agent_mcp.tool()
 @visible_when(require_scopes(SCOPE_AGENTS))
 async def list_runs(
     definition_id: int | None = None,
@@ -675,7 +786,7 @@ async def list_runs(
     before_id: str | None = None,
     unseen: bool = False,
 ) -> dict:
-    """Your runs, newest first, optionally only a definition's or a prebuilt or system agent's (by slug). To page, pass the last run's `created_at` as `before` and its `id` as `before_id`.
+    """Your runs, newest first, optionally only a definition's or a prebuilt or system agent's (by slug). To page, pass the last run's `created_at` as `before` and its `id` as `before_id`; `limit` is at most 200.
 
     With `unseen`, only the runs you started with agent_run that have ended and that
     neither agent_wait nor an unseen listing has handed you yet. It marks the runs it
@@ -684,7 +795,7 @@ async def list_runs(
     run, it marks nothing seen.
     """
     user_id, _ = caller()
-    by_run = calling_run(get_access_token()) is not None
+    by_run = in_run()
     with make_session() as db:
         query = db.query(AgentRun).filter(AgentRun.user_id == user_id)
         if unseen:
@@ -717,7 +828,7 @@ async def list_runs(
         if unseen and not by_run:
             for r in runs:
                 mark_seen(r)
-        return {"runs": [r.serialize() for r in runs]}
+        return {"runs": [shown_run(r) for r in runs]}
 
 
 @agent_mcp.tool()
@@ -725,25 +836,30 @@ async def list_runs(
 async def cancel(run_id: str) -> dict:
     """Cancel a run and the runs it started. Pending runs stop at once; running ones
     stop before their next model or tool call. Runs a worker holds end at once; the
-    worker learns of it on renewal."""
+    worker learns of it on renewal. Admins can cancel any user's run."""
     user_id, is_admin = caller()
-    with make_session() as db:
+    return await asyncio.to_thread(cancel_run, run_id, user_id, is_admin)
+
+
+def cancel_run(run_id: str, user_id: int, is_admin: bool) -> dict:
+    with make_session() as db, busy_after_lock_timeout(db, f"run {run_id}"):
         found = readable_run(db, run_id, user_id, is_admin, lock=True)
         cancel_tree(db, found, datetime.now(timezone.utc))
         db.flush()
-        return found.serialize()
+        return shown_run(found)
 
 
 @agent_mcp.tool()
 @visible_when(require_scopes(SCOPE_AGENTS))
 async def star(run_id: str, starred: bool) -> dict:
-    """Star a run to keep it past its retention (its agent's retention_days, else AGENT_RUN_RETENTION_DAYS)."""
+    """Star a run to keep it past its retention (its agent's retention_days, else AGENT_RUN_RETENTION_DAYS).
+    Admins can star any user's run."""
     user_id, is_admin = caller()
     with make_session() as db:
         found = readable_run(db, run_id, user_id, is_admin)
         found.starred = starred
         db.flush()
-        return found.serialize()
+        return shown_run(found)
 
 
 class WorkerUsage(BaseModel):
@@ -779,7 +895,7 @@ WORKER_SPEC_FIELDS = (
 
 def worker_caller() -> int:
     """The calling worker's user id; runs may never take work, which would escape their caps."""
-    if calling_run(get_access_token()) is not None:
+    if in_run():
         raise ValueError("runs can't claim or submit work")
     user_id, _ = caller()
     return user_id
@@ -814,8 +930,10 @@ def hold_ends(run: AgentRun) -> datetime:
     return run.started_at + timedelta(seconds=settings.AGENT_WORK_HOLD_MAX_SEC)
 
 
-def leased_run(db: DBSession, run_id: str, lease_token: str, user_id: int) -> AgentRun:
-    run = db.get(AgentRun, run_id, with_for_update=True)
+def leased_run(
+    db: DBSession, run_id: str, lease_token: str, user_id: int, lock: bool = True
+) -> AgentRun:
+    run = db.get(AgentRun, run_id, with_for_update=lock)
     if (
         run is None
         or run.user_id != user_id
@@ -823,7 +941,7 @@ def leased_run(db: DBSession, run_id: str, lease_token: str, user_id: int) -> Ag
         or run.lease_token is None
     ):
         raise ValueError(f"unknown run {run_id}")
-    if run.worker_user_id != user_id or not secrets.compare_digest(run.lease_token, lease_token):
+    if run.worker_user_id != user_id or not same_secret(run.lease_token, lease_token):
         raise ValueError("lease token does not match this run's current claim")
     return run
 
@@ -911,6 +1029,10 @@ def take_next(
                     .one_or_none()
                 )
                 if run is None:
+                    continue
+                if reason := dead_key(db, run.api_key_id):
+                    run.status, run.finished_at, run.error = RunStatus.FAILED.value, now, reason
+                    db.commit()
                     continue
                 ready = not is_delivery(run) or ready_to_claim(db, run, user, key)
                 if ready is None:
@@ -1063,11 +1185,11 @@ def worker_result(spec: dict[str, Any], result: Any) -> dict[str, Any]:
     return {"data": result}
 
 
-def same_outcome(run: AgentRun, result: Any, error: str | None) -> bool:
+def same_outcome(run: AgentRun, stored: dict[str, Any] | None, error: str | None) -> bool:
     """Whether an ended run's outcome is the one being submitted: a retried submit."""
     if error is not None:
         return run.status == RunStatus.FAILED.value and run.error == error
-    return run.status == RunStatus.DONE.value and run.result == worker_result(run.spec, result)
+    return run.status == RunStatus.DONE.value and run.result == stored
 
 
 def record_outcome(
@@ -1077,15 +1199,19 @@ def record_outcome(
     result: Any,
     error: str | None,
     usage: dict,
-    posted: list[dict[str, str]],
+    posted: list[dict[str, Any]],
 ) -> dict:
+    with make_session() as db:
+        spec = leased_run(db, run_id, lease_token, user_id, lock=False).spec
+    # Checked before the row is locked: a check can take seconds, and agent_cancel
+    # waits for that lock.
+    stored = None if result is None else worker_result(spec, result)
     with make_session() as db:
         run = leased_run(db, run_id, lease_token, user_id)
         if run.status in TERMINAL_STATUSES:
-            if same_outcome(run, result, error):
+            if same_outcome(run, stored, error):
                 return run.serialize()
             raise ValueError(f"the run already ended ({run.status}): {run.error}")
-        stored = None if result is None else worker_result(run.spec, result)
         run.status = (RunStatus.DONE if error is None else RunStatus.FAILED).value
         run.result, run.error = stored, error
         run.worker_usage = usage or None
@@ -1117,8 +1243,10 @@ async def work_submit(
     output_tokens, model, cost_usd): it is shown on the run and never counted against
     your budgets. `posted` lists what you posted while working on it (at most 50 of
     {"source", "external_id"}: slack "channel:ts", discord message id, email
-    Message-ID header (as email_send returns it), beeper message id); once Memory
-    ingests them, they never match the subscription that started this run.
+    Message-ID header (as email_send returns it), beeper message id; or
+    {"item_id"} for a note, task or other item you wrote in Memory, by the id its
+    tool returned); once Memory ingests them, they never match the subscription
+    that started this run.
     """
     user_id = worker_caller()
     if (result is None) == (error is None):
@@ -1191,6 +1319,7 @@ async def catalog() -> dict:
             "max_timeout_sec": settings.AGENT_MAX_TIMEOUT_SEC,
             "max_runs_per_hour": settings.AGENT_MAX_RUNS_PER_HOUR,
             "default_user_key_run_cost_usd": str(settings.AGENT_DEFAULT_USER_KEY_RUN_COST_USD),
+            "default_user_key_daily_cost_usd": str(settings.AGENT_DEFAULT_USER_KEY_DAILY_COST_USD),
             "max_spawn_depth": settings.AGENT_MAX_SPAWN_DEPTH,
         },
         "default_model": DEFAULT_AGENT_MODEL,
@@ -1201,7 +1330,7 @@ async def catalog() -> dict:
 
 
 async def exposure_warnings(spec: AgentSpec) -> list[str]:
-    """Tools a subscription would hand to content nobody vetted: writes and egress."""
+    """Tools an ingest subscription would hand to content nobody vetted: writes and egress."""
     egress = sorted(set(spec.tools) & BUILTIN_TOOLS)
     names = [n for n in spec.tools if n not in BUILTIN_TOOLS]
     writes = []
@@ -1214,7 +1343,7 @@ async def exposure_warnings(spec: AgentSpec) -> list[str]:
     if not (egress or writes):
         return []
     return [
-        "this subscription feeds external content to an agent that can "
+        "an ingest subscription feeds external content to an agent that can "
         f"write or reach outside memory ({', '.join(writes + egress)}); "
         "content could steer those tools, so keep the caps tight"
     ]
@@ -1242,6 +1371,20 @@ def owned_server(db: DBSession, server_id: int, user_id: int) -> ExternalMCPServ
     return server
 
 
+def changeable_server(server_id: int) -> int:
+    """The caller's user id, once their credential may change this server: an agent
+    run reaches the server as it is now, so an API key may change it only if it may
+    rewrite every agent that uses it."""
+    token, _ = caller_token()
+    user_id, _ = caller()
+    with make_session() as db:
+        owned_server(db, server_id, user_id)
+        key = token_api_key(token, db)
+        for definition in server_definitions(db, user_id, server_id):
+            check_definition_binding(db, definition.id, user_id, key)
+    return user_id
+
+
 def server_changes_allowed(user_id: int) -> int:
     """Each change dials out to a user-chosen host, so they're rate-limited."""
     if not check_rate_limit(
@@ -1259,13 +1402,11 @@ def serialized(server_id: int) -> dict:
         return server.serialize() if server else {}
 
 
-def server_definitions(db: DBSession, user_id: int, server_id: int) -> list[str]:
+def server_definitions(db: DBSession, user_id: int, server_id: int) -> list[AgentDefinition]:
     definitions = db.query(AgentDefinition).filter(AgentDefinition.user_id == user_id)
-    return sorted(
-        d.name
-        for d in definitions
-        if any(s.get("server_id") == server_id for s in d.spec.get("mcp_servers", []))
-    )
+    return [
+        d for d in definitions if any(s.get("server_id") == server_id for s in d.spec.get("mcp_servers", []))
+    ]
 
 
 @agent_mcp.tool(annotations=READ_ONLY)
@@ -1325,6 +1466,7 @@ async def server_upsert(
             )
             db.add(server)
         else:
+            changeable_server(server_id)
             server = owned_server(db, server_id, user_id)
             same_server = (server.url, server.transport) == (url, transport)
             keep_credentials = auth is None and same_server
@@ -1362,7 +1504,7 @@ async def server_upsert(
 @visible_when(require_scopes(SCOPE_AGENTS))
 async def server_authorize(server_id: int) -> dict:
     """A fresh URL to (re-)authorize one of your OAuth MCP servers in a browser."""
-    user_id = server_changes_allowed(caller()[0])
+    user_id = server_changes_allowed(changeable_server(server_id))
     try:
         return {"authorize_url": await authorize(user_id, server_id)}
     except MCPServerError as e:
@@ -1373,7 +1515,7 @@ async def server_authorize(server_id: int) -> dict:
 @visible_when(require_scopes(SCOPE_AGENTS))
 async def server_refresh_tools(server_id: int) -> dict:
     """Re-list a server's tools: what was added, removed, changed or dropped (and why)."""
-    user_id = server_changes_allowed(caller()[0])
+    user_id = server_changes_allowed(changeable_server(server_id))
     try:
         server = load_detached(server_id, user_id)
         diff = await refresh_tool_cache(server)
@@ -1387,7 +1529,7 @@ async def server_refresh_tools(server_id: int) -> dict:
 @visible_when(require_scopes(SCOPE_AGENTS))
 async def server_disconnect(server_id: int) -> dict:
     """Revoke (best effort) and forget a server's tokens; it stays registered."""
-    user_id, _ = caller()
+    user_id = changeable_server(server_id)
     try:
         server = load_detached(server_id, user_id)
     except MCPServerError as e:
@@ -1404,11 +1546,10 @@ async def server_disconnect(server_id: int) -> dict:
 @visible_when(require_scopes(SCOPE_AGENTS))
 async def server_delete(server_id: int) -> dict:
     """Delete one of your MCP servers. Refused while any of your agents use it."""
-    user_id, _ = caller()
+    user_id = changeable_server(server_id)
     with make_session() as db:
-        owned_server(db, server_id, user_id)
         if users := server_definitions(db, user_id, server_id):
-            raise ValueError(f"MCP server {server_id} is used by {', '.join(users)}")
+            raise ValueError(f"MCP server {server_id} is used by {', '.join(sorted(d.name for d in users))}")
     server = load_detached(server_id, user_id)
     await revoke(server)
     with make_session() as db:
@@ -1523,8 +1664,12 @@ def promote_default(
 async def key_list() -> dict:
     """Your LLM provider API keys by provider (never the keys themselves, only their
     last 4 characters). They pay for your agent runs, LLM work on items you own, and
-    the LLM steps of your searches."""
-    return {"providers": user_keys()}
+    the LLM steps of your searches. default_daily_cost_usd is the daily cap of a key
+    with none of its own, when the agent sets none either."""
+    return {
+        "providers": user_keys(),
+        "default_daily_cost_usd": str(settings.AGENT_DEFAULT_USER_KEY_DAILY_COST_USD),
+    }
 
 
 @agent_mcp.tool()
@@ -1542,7 +1687,8 @@ async def key_upsert(
 
     Creating needs provider (anthropic or openai), label and key. A key is stored
     only once its provider accepts it, and is never shown again. With key_ref (a key's id or
-    name), omitted fields are kept and a new key is checked again. Your first key for a
+    name), omitted fields are kept, a new key is checked again, and `provider` is
+    ignored: a key's provider can't change. Your first key for a
     provider becomes its default; un-defaulting it makes your most recently used
     other key the default. max_cost_usd_per_day caps daily spend on this key (""
     removes the cap; with no cap here or on the agent, AGENT_DEFAULT_USER_KEY_DAILY_COST_USD
@@ -1556,6 +1702,7 @@ async def key_upsert(
     user_id, is_admin = caller()
     if is_system_default is not None and not is_admin:
         raise ValueError("only admins can set or clear system default keys")
+    check_full_credential()
     with make_session() as db:
         existing = resolve_key_ref(db, user_id, key_ref) if key_ref is not None else None
         key_id = existing.id if existing else None
@@ -1615,9 +1762,12 @@ async def key_upsert(
 @visible_when(require_scopes(SCOPE_WRITE))
 async def key_delete(key_ref: int | str) -> dict:
     """Delete one of your provider keys. Agents that pin it (`pinned_by`) fail
-    until you pick another key for them. Deleting the default makes your most
-    recently used other key for the provider the default (`new_default`)."""
+    until you pick another key for them. Sources that pin it fall back to the
+    default key of whoever brought each item in, and summaries still waiting to be
+    paid by it are dropped. Deleting the default makes your most recently used
+    other key for the provider the default (`new_default`)."""
     user_id, _ = caller()
+    check_full_credential()
     with make_session() as db:
         found = resolve_key_ref(db, user_id, key_ref)
         key_id, provider = found.id, found.provider

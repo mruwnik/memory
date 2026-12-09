@@ -20,10 +20,18 @@ interface PageProps {
   loading?: boolean | string
   error?: string | null
   onRetry?: () => void
+  /** The browser tab title, for a page whose `title` is not plain text. */
+  documentTitle?: string
   children?: ReactNode
 }
 
-export const Page = ({ title, back, description, actions, width = 'default', fill, loading, error, onRetry, children }: PageProps) => (
+export const useDocumentTitle = (title?: string) => useEffect(() => {
+  document.title = title ? `${title} · Memory` : 'Memory'
+}, [title])
+
+export const Page = ({ title, back, description, actions, width = 'default', fill, loading, error, onRetry, documentTitle, children }: PageProps) => {
+  useDocumentTitle(documentTitle ?? (typeof title === 'string' ? title : undefined))
+  return (
   <div className={cx('mx-auto w-full px-4 py-6 md:px-6', WIDTHS[width], fill && 'flex flex-col h-[calc(100dvh-3.5rem)]')}>
     {/* Actions sit on their own row under the title so long titles and many buttons never crowd each other. */}
     <header className="space-y-3 pb-4 mb-6 border-b border-slate-200">
@@ -44,7 +52,8 @@ export const Page = ({ title, back, description, actions, width = 'default', fil
         : children}
     </div>
   </div>
-)
+  )
+}
 
 interface SectionProps {
   title?: ReactNode
@@ -581,6 +590,10 @@ export const MultiSelect = ({ options, value, onChange, id, placeholder, creatab
   const choices = canCreate ? [...matches, { value: typed, label: `Add "${typed}"` }] : matches
   const current = Math.min(active, choices.length - 1)
 
+  useEffect(() => {
+    if (open) document.getElementById(`${listId}-${current}`)?.scrollIntoView?.({ block: 'nearest' })
+  }, [open, current, listId])
+
   const add = (v: string) => {
     onChange([...value, v])
     setQuery('')
@@ -617,13 +630,14 @@ export const MultiSelect = ({ options, value, onChange, id, placeholder, creatab
               className="px-1.5 py-0.5 max-sm:px-2.5 max-sm:py-2 rounded hover:bg-primary/20 text-sm leading-none">&times;</button>
           </span>
         ))}
-        <input ref={inputRef} id={id} role="combobox" aria-label={props['aria-label']} aria-expanded={open} aria-controls={listId}
+        <input ref={inputRef} id={id} role="combobox" aria-label={props['aria-label']} aria-expanded={open} aria-controls={open ? listId : undefined}
           aria-describedby={props['aria-describedby']} aria-invalid={props['aria-invalid']}
           aria-autocomplete="list" aria-activedescendant={open && choices[current] ? `${listId}-${current}` : undefined}
           className="flex-1 min-w-[8rem] bg-transparent px-1 py-0.5 outline-none placeholder:text-slate-500"
           value={query} placeholder={value.length ? undefined : placeholder}
           onChange={e => { setQuery(e.target.value); setOpen(true); setActive(0); onQueryChange?.(e.target.value) }}
-          onFocus={() => setOpen(true)} onKeyDown={onKeyDown} />
+          onFocus={() => setOpen(true)} onKeyDown={onKeyDown}
+          onBlur={e => !rootRef.current?.contains(e.relatedTarget) && setOpen(false)} />
       </div>
       {open && (
         <div className="absolute z-20 mt-1 w-full max-h-64 overflow-auto bg-white border border-slate-200 rounded-lg shadow-lg py-1">
@@ -672,6 +686,8 @@ export const Combobox = ({ value, onChange, options, placeholder, allowCustom, l
   const [open, setOpen] = useState(false)
   const [query, setQuery] = useState('')
   const [highlight, setHighlight] = useState(0)
+  // Until the user types, the field holds the committed label, which would filter the list down to that one option.
+  const [typed, setTyped] = useState(false)
   const listId = useId()
   const rootRef = useRef<HTMLDivElement>(null)
 
@@ -679,7 +695,9 @@ export const Combobox = ({ value, onChange, options, placeholder, allowCustom, l
   // rebuild each render: an update from every render's effect piles up in fast typing until React throws.
   const committedLabel = value ? options.find(o => o.value === value)?.label ?? value : ''
   useEffect(() => {
-    if (!open) setQuery(committedLabel)
+    if (open) return
+    setQuery(committedLabel)
+    setTyped(false)
   }, [committedLabel, open])
 
   useEffect(() => {
@@ -690,8 +708,19 @@ export const Combobox = ({ value, onChange, options, placeholder, allowCustom, l
   }, [open])
 
   const q = query.trim().toLowerCase()
-  const filtered = onQueryChange || !q ? options : options.filter(o => o.label.toLowerCase().includes(q) || o.value.toLowerCase().includes(q))
+  const filtered = onQueryChange || !q || !typed ? options : options.filter(o => o.label.toLowerCase().includes(q) || o.value.toLowerCase().includes(q))
   const current = open && !loading ? filtered[highlight] : undefined
+
+  useEffect(() => {
+    if (open) document.getElementById(`${listId}-${highlight}`)?.scrollIntoView?.({ block: 'nearest' })
+  }, [open, highlight, listId])
+
+  // Opens on the committed option, so Enter keeps it; a free-typed value has none, and Enter keeps that too.
+  const openList = () => {
+    if (open) return
+    setHighlight(value ? options.findIndex(o => o.value === value) : 0)
+    setOpen(true)
+  }
 
   const commitTyped = () => {
     const match = options.find(o => o.label === query || o.value === query.trim())
@@ -709,8 +738,8 @@ export const Combobox = ({ value, onChange, options, placeholder, allowCustom, l
   const onKeyDown = (e: ReactKeyboardEvent<HTMLInputElement>) => {
     if (e.key === 'ArrowDown') {
       e.preventDefault()
-      setHighlight(open ? Math.min(highlight + 1, filtered.length - 1) : 0)
-      setOpen(true)
+      if (open) setHighlight(Math.min(highlight + 1, filtered.length - 1))
+      else openList()
     } else if (e.key === 'ArrowUp') {
       e.preventDefault()
       setHighlight(Math.max(highlight - 1, 0))
@@ -738,8 +767,8 @@ export const Combobox = ({ value, onChange, options, placeholder, allowCustom, l
       <input {...inputProps} type="text" role="combobox" aria-expanded={open} aria-controls={open ? listId : undefined} aria-autocomplete="list"
         aria-activedescendant={current ? optionId(highlight) : undefined}
         className={controlClass()} value={query} disabled={disabled} placeholder={placeholder}
-        onChange={e => { setQuery(e.target.value); setOpen(true); setHighlight(0); onQueryChange?.(e.target.value) }}
-        onFocus={() => setOpen(true)} onBlur={commitTyped} onKeyDown={onKeyDown} />
+        onChange={e => { setQuery(e.target.value); setTyped(true); setOpen(true); setHighlight(0); onQueryChange?.(e.target.value) }}
+        onFocus={openList} onBlur={commitTyped} onKeyDown={onKeyDown} />
       {open && (
         <div className={cx('absolute z-20 w-full max-h-64 overflow-auto bg-white border border-slate-200 rounded-lg shadow-lg py-1', above ? 'bottom-full mb-1' : 'mt-1')}>
           {loading && <p className="px-3 py-2 text-sm text-slate-500">Loading...</p>}
@@ -817,8 +846,7 @@ export const useSubmit = () => {
       await work()
       return true
     } catch (err) {
-      // A refused MCP call's message leads with which tool refused, which the form already says.
-      setError((err instanceof Error ? err.message : String(err)).replace(/^Error calling tool '[^']*':\s*/, ''))
+      setError(err instanceof Error ? err.message : String(err))
       return false
     } finally {
       setBusy(false)
@@ -969,7 +997,7 @@ export function Tabs<T extends string>({ options, value, onChange, label, childr
     <>
       {/* Phones scroll one row of tabs sideways rather than wrapping a long set into a block of rows. */}
       <div role="tablist" aria-label={label} onKeyDown={onKeyDown}
-        className="flex sm:flex-wrap gap-1 border-b border-slate-200 max-sm:overflow-x-auto max-sm:overflow-y-hidden max-sm:[scrollbar-width:none] max-sm:[&::-webkit-scrollbar]:hidden">
+        className="flex sm:flex-wrap gap-1 border-b border-slate-200 max-sm:overflow-x-auto max-sm:overflow-y-hidden max-sm:[scrollbar-width:thin]">
         {options.map(o => (
           <button key={o.value} id={tabId(o.value)} ref={o.value === value ? selectedRef : undefined} type="button" role="tab"
             aria-selected={o.value === value} aria-controls={o.value === value ? panelId : undefined} tabIndex={o.value === value ? 0 : -1}
@@ -1114,15 +1142,38 @@ interface ConfirmButtonProps extends Omit<ButtonProps, 'onClick'> {
 }
 
 /** A button that asks before acting: the one way to confirm deletes and other destructive actions. */
-export const ConfirmButton = ({ confirm, onConfirm, confirmLabel, cancelLabel, variant = 'danger', size = 'sm', children = 'Delete', ...props }: ConfirmButtonProps) => {
+export const ConfirmButton = ({ confirm, onConfirm, confirmLabel, cancelLabel, variant = 'danger', size = 'sm', children = 'Delete', className, ...props }: ConfirmButtonProps) => {
   const [asking, setAsking] = useState(false)
+  const [busy, setBusy] = useState(false)
+  const trigger = useRef<HTMLButtonElement>(null)
+  // A delete usually removes the trigger with its row; focus left on <body> would restart at the page top.
+  // Inside an open modal it stays in the modal, since #main sits behind it.
+  useLayoutEffect(() => {
+    const node = trigger.current
+    return () => {
+      if (!node || node !== document.activeElement) return
+      const container = node.closest<HTMLElement>('[role="dialog"]') ?? document.getElementById('main')
+      container?.focus({ preventScroll: true })
+    }
+  }, [])
+  const run = async () => {
+    setAsking(false)
+    setBusy(true)
+    try {
+      await onConfirm()
+    } finally {
+      setBusy(false)
+    }
+  }
   return (
     <>
-      <Button variant={variant} size={size} onClick={() => setAsking(true)} {...props}>{children}</Button>
+      {/* aria-disabled rather than disabled, so the focus the dialog hands back stays on the trigger. */}
+      <Button ref={trigger} variant={variant} size={size} aria-disabled={busy || undefined} aria-busy={busy || undefined}
+        className={cx(busy && 'opacity-50 cursor-wait', className)} onClick={() => !busy && setAsking(true)} {...props}>{children}</Button>
       {asking && (
         <ConfirmDialog message={confirm} confirmLabel={confirmLabel ?? (typeof children === 'string' ? children : 'Confirm')} cancelLabel={cancelLabel}
           onCancel={() => setAsking(false)}
-          onConfirm={async () => { setAsking(false); await onConfirm() }} />
+          onConfirm={run} />
       )}
     </>
   )

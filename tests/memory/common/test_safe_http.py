@@ -1,13 +1,19 @@
+import ast
 import asyncio
 import gzip
 import ipaddress
+import pathlib
+import socket
+from unittest.mock import Mock
 
 import httpcore
 import httpx
 import pytest
+import yaml
 
 from memory.common import safe_http, settings
 from memory.common.safe_http import (
+    STACK_SERVICES,
     BlockedDestination,
     NetworkPolicy,
     PinnedBackend,
@@ -20,6 +26,8 @@ from memory.common.safe_http import (
     public_http_client,
 )
 from memory.common.ssrf import UnsafeURLError
+
+REPO_ROOT = pathlib.Path(__file__).parents[3]
 
 ip = ipaddress.ip_address
 
@@ -77,6 +85,8 @@ class resolver_for:
         "192.0.0.192",  # Oracle Cloud metadata
         "168.63.129.16",  # Azure WireServer
         "fec0::1",  # deprecated site-local
+        "::ffff:0:7f00:1",  # SIIT IPv4-translated 127.0.0.1
+        "::ffff:0:a9fe:a9fe",  # SIIT IPv4-translated 169.254.169.254
     ],
 )
 def test_always_blocked_addresses_are_refused(address):
@@ -165,6 +175,11 @@ def test_connected_networks_are_read_from_the_route_tables():
     ]
 
 
+@pytest.fixture(autouse=True)
+def fresh_sync_stack(monkeypatch):
+    monkeypatch.setattr(safe_http, "SYNC_STACK", safe_http.StackCache())
+
+
 @pytest.fixture
 def fresh_policy():
     default_policy.cache_clear()
@@ -180,6 +195,19 @@ def test_default_policy_blocks_the_stack(monkeypatch, fresh_policy):
 
     assert {"postgres", "redis", "qdrant", "api", "memory.example.com"} <= policy.blocked_hosts
     assert ipaddress.ip_network("10.2.0.0/16") in policy.blocked_networks
+
+
+def test_every_compose_service_is_a_blocked_host():
+    compose = yaml.safe_load((REPO_ROOT / "docker-compose.yaml").read_text())
+
+    assert set(compose["services"]) <= set(STACK_SERVICES)
+
+
+@pytest.mark.parametrize("image", ["agents", "api", "ingest_hub", "workers"])
+def test_every_image_that_dials_user_urls_blocks_its_container_networks(image):
+    dockerfile = (REPO_ROOT / "docker" / image / "Dockerfile").read_text()
+
+    assert "ENV MCP_BLOCK_CONTAINER_NETWORKS=1" in dockerfile.splitlines()
 
 
 def test_container_networks_fail_closed(monkeypatch, fresh_policy):
@@ -325,7 +353,7 @@ def test_routing_overrides_are_refused(kwarg):
 def test_the_client_uses_the_pinned_transport():
     client = public_http_client()
 
-    assert isinstance(client._transport, PinnedTransport)  # type: ignore[attr-defined]
+    assert isinstance(client._transport, PinnedTransport)
 
 
 async def serve_once(response: bytes):
@@ -415,12 +443,12 @@ async def test_one_oversized_event_is_aborted():
 
 
 def test_sync_backend_pins_checked_address_across_dns_rebinding(monkeypatch):
-    from unittest.mock import Mock
-    import socket
     answers = iter(["93.184.216.34", "127.0.0.1"])
     calls = []
 
     def resolve(host, port, **kwargs):
+        if host != "rebind.example":
+            raise socket.gaierror(host)
         calls.append(host)
         return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", (next(answers), port))]
 
@@ -437,8 +465,6 @@ def test_sync_backend_pins_checked_address_across_dns_rebinding(monkeypatch):
 
 @pytest.mark.parametrize("address", ["10.0.0.1", "127.0.0.1", "169.254.169.254", "::1", "192.168.1.1"])
 def test_sync_backend_denies_nonpublic_addresses(monkeypatch, address):
-    from unittest.mock import Mock
-    import socket
     monkeypatch.setattr(socket, "getaddrinfo", lambda *a, **kw: [(2, 1, 6, "", (address, 80))])
     inner = Mock()
     with pytest.raises(BlockedDestination):
@@ -447,7 +473,6 @@ def test_sync_backend_denies_nonpublic_addresses(monkeypatch, address):
 
 
 def test_sync_transport_enforces_stream_cap_and_preserves_tls_hostname():
-    from unittest.mock import Mock
     class Stream(httpcore.NetworkStream):
         def __init__(self):
             self.raw = b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello"
@@ -471,3 +496,78 @@ def test_sync_transport_enforces_stream_cap_and_preserves_tls_hostname():
         with pytest.raises(ResponseTooLarge):
             client.get("https://original.example/file")
     assert stream.server_hostname == "original.example"
+
+
+@pytest.mark.parametrize("host", ["93.184.216.34", "memory.example.com", "alias.example.com"])
+def test_sync_backend_refuses_the_instances_own_host(monkeypatch, fresh_policy, host):
+    monkeypatch.setattr(settings, "SERVER_URL", "https://memory.example.com")
+    names = dict.fromkeys(["memory.example.com", "alias.example.com", "93.184.216.34"], "93.184.216.34")
+
+    def resolve(name, port, **kwargs):
+        if name not in names:
+            raise socket.gaierror(name)
+        return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", (names[name], port))]
+
+    monkeypatch.setattr(socket, "getaddrinfo", resolve)
+    inner = Mock()
+    with pytest.raises(BlockedDestination):
+        safe_http.PinnedSyncBackend(inner=inner).connect_tcp(host, 8080)
+    inner.connect_tcp.assert_not_called()
+
+
+SRC = pathlib.Path(__file__).parents[3] / "src" / "memory"
+RAW_CLIENTS = {"requests", "httpx", "aiohttp", "urllib.request"}
+# Why each module may import a raw HTTP client. A user-supplied URL goes through
+# safe_http; a new import fails here until someone says why it's safe.
+RAW_CLIENT_IMPORTS = {
+    "agents/external.py": "types; requests go through safe_http",
+    "agents/provider_keys.py": "fixed LLM provider hosts",
+    "agents/run_auth.py": "httpx.Auth type",
+    "agents/toolhub.py": "exception types",
+    "api/github_sources.py": "exception types",
+    "api/MCP/servers/ingest.py": "exception types",
+    "api/search/embeddings.py": "exception types",
+    "common/beeper.py": "operator-allowlisted private hosts (AllowlistTransport)",
+    "common/discord.py": "the compose collector service from settings",
+    "common/downloads.py": "safe_http's streaming helpers",
+    "common/github/core.py": "fixed host: GITHUB_API_URL",
+    "common/llms/__init__.py": "exception types",
+    "common/llms/batches.py": "exception types",
+    "common/markets.py": "fixed prediction-market hosts",
+    "common/mcp_oauth.py": "types; requests go through safe_http",
+    "common/safe_http.py": "the guard itself",
+    "common/slack.py": "types; requests go through safe_http",
+    "common/version.py": "LATEST_RELEASE_URL from settings",
+    "discord/proxied_http.py": "pinned resolver for the Discord gateway",
+    "discord/rest.py": "types; requests go through safe_http",
+    "parsers/feeds.py": "exception types",
+    "parsers/fireflies.py": "fixed host: FIREFLIES_GRAPHQL_URL",
+    "parsers/google_drive.py": "exception types",
+    "parsers/html.py": "types; requests go through safe_http",
+    "parsers/lesswrong.py": "fixed host: the LessWrong GraphQL API",
+    "workers/caldav_session.py": "types for the caldav session safe_http builds",
+    "workers/tasks/calendar.py": "exception types",
+    "workers/tasks/comic.py": "exception types",
+    "workers/tasks/github.py": "exception types",
+    "workers/tasks/slack.py": "exception types",
+}
+
+
+def raw_client_imports(path: pathlib.Path) -> set[str]:
+    imported = set()
+    for node in ast.walk(ast.parse(path.read_text())):
+        if isinstance(node, ast.Import):
+            imported |= {alias.name for alias in node.names}
+        elif isinstance(node, ast.ImportFrom) and node.module and not node.level:
+            imported.add(node.module)
+    return {name for name in imported if name in RAW_CLIENTS or name.split(".")[0] in RAW_CLIENTS}
+
+
+def test_every_raw_http_client_import_is_accounted_for():
+    found = {
+        str(path.relative_to(SRC))
+        for path in SRC.rglob("*.py")
+        if raw_client_imports(path)
+    }
+
+    assert found == set(RAW_CLIENT_IMPORTS)

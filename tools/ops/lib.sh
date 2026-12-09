@@ -283,7 +283,7 @@ restore_postgres() {
 
 # Armed before the first destructive step; prints a fixed line, never content.
 # RESTORE_STEP names where it failed: qdrant-copy, qdrant-restore,
-# qdrant-putback-failed, postgres, secrets, files, starting, or anything else.
+# qdrant-putback-failed, qdrant-back, postgres, secrets, files, starting, or anything else.
 RESTORE_STEP=preparing
 arm_restore_failure_trap() {
     SAFETY_DUMP=${1:-}
@@ -308,6 +308,7 @@ restore_failed() {
             effect="Qdrant, Postgres and files are restored."
             services="The services were started but are not healthy."
             ;;
+        qdrant-back) effect="Qdrant's storage may be partly replaced; its copy from before Qdrant 1.15 is still in the qdrant_snapshots volume (pre-1.15-storage). Qdrant won't start on it: re-run tools/ops/rollback.sh to finish putting it back." ;;
         *) effect="Data may be partly restored." ;;
     esac
     {
@@ -327,9 +328,11 @@ qdrant_request() {
     head -n1 <<<"$response" | grep -q '^HTTP/[0-9.]* 2' || return 1
     sed '1,/^.\{0,1\}$/d' <<<"$response"
 }
+# Up to 30 minutes: a first start or a restore may open the storage with 1.15
+# and then migrate its payload indexes (docker/qdrant).
 wait_qdrant() {
     local _
-    for _ in {1..60}; do
+    for _ in {1..900}; do
         qdrant_request GET /readyz "$@" >/dev/null && return
         sleep 2
     done
@@ -391,4 +394,56 @@ restore_qdrant() {
         echo "Qdrant step failed AND putting the previous data back failed; the copy is $safety" >&2
     fi
     return 1
+}
+
+# Qdrant before 1.15 misreads storage that 1.16 has opened, without an error.
+# Going back to a release that runs one puts back the copy
+# docker/qdrant/step-storage.sh kept of the storage before 1.15 first opened it,
+# and is refused without one.
+runs_qdrant_before_1_15() {
+    # Not grep -q: with pipefail, git show's SIGPIPE would fail a match.
+    git show "$1:docker-compose.yaml" 2>/dev/null | grep -E '^ *image: qdrant/qdrant:v1\.([0-9]|1[0-4])\.' >/dev/null
+}
+# An unfinished put-back leaves storage that may still carry the marker, or
+# look unstepped; only finishing it from the copy is safe. A step that started
+# (.memory-pre-1.15-copied) but never finished leaves a copy the next step
+# would keep instead of taking a fresh one.
+QDRANT_STORAGE_STATE='cd /qdrant/storage || exit 1
+if [[ -e .memory-putback-incomplete ]]; then [[ -d ../snapshots/pre-1.15-storage ]] && echo copy || echo no-copy
+elif [[ ! -e .memory-past-qdrant-1.15 ]]; then
+    if [[ ! -e .memory-pre-1.15-copied ]]; then echo unstepped
+    elif [[ -d ../snapshots/pre-1.15-storage ]]; then echo copy
+    else echo step-started; fi
+elif ! compgen -G "collections/*" > /dev/null; then echo empty
+elif [[ -d ../snapshots/pre-1.15-storage ]]; then echo copy
+else echo no-copy; fi'
+QDRANT_PUT_BACK='cd /qdrant/storage && test -d ../snapshots/pre-1.15-storage && touch .memory-putback-incomplete && find . -mindepth 1 ! -name .memory-putback-incomplete -delete && cp -a ../snapshots/pre-1.15-storage/. . && rm .memory-putback-incomplete'
+QDRANT_BACK=""
+check_qdrant_back_to() {
+    QDRANT_BACK=""
+    runs_qdrant_before_1_15 "$1" || return 0
+    QDRANT_BACK=$(qdrant_exec bash qdrant -c "$QDRANT_STORAGE_STATE") || QDRANT_BACK=unreadable
+    case $QDRANT_BACK in
+        unstepped | step-started | empty | copy) ;;
+        *)
+            echo "Qdrant 1.16 has opened its storage, which the Qdrant of the release to go back to misreads, and no copy from before is kept ($QDRANT_BACK); refusing. Finish the update instead (re-run tools/update.sh); UPDATING.md section 4 has the alternatives." >&2
+            return 1
+            ;;
+    esac
+}
+# Once the app services are stopped, before the older release starts.
+put_qdrant_back() {
+    case $QDRANT_BACK in
+        empty) run qdrant_exec rm qdrant -f /qdrant/storage/.memory-past-qdrant-1.15 ;;
+        step-started)
+            # Stopped first: a restarting qdrant would take a copy and set the flag again.
+            run $COMPOSE stop qdrant
+            run qdrant_exec rm qdrant -f /qdrant/storage/.memory-pre-1.15-copied
+            ;;
+        copy)
+            RESTORE_STEP=qdrant-back
+            run $COMPOSE stop qdrant
+            run qdrant_exec bash qdrant -c "$QDRANT_PUT_BACK"
+            ;;
+    esac
 }

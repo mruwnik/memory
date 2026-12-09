@@ -135,7 +135,7 @@ def test_get_server_instance_returns_fastmcp(server):
 def test_get_server_instance_raises_on_invalid():
     """get_server_instance raises ValueError for unknown servers."""
     with pytest.raises(ValueError, match="Unknown server"):
-        get_server_instance("not_a_server")  # type: ignore
+        get_server_instance("not_a_server")  # pyright: ignore[reportArgumentType]
 
 
 # --- parse_csv_set tests ---

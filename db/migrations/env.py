@@ -10,6 +10,7 @@ from sqlalchemy import pool
 from alembic import context
 
 from memory.common import settings
+from memory.common.db.autogenerate import include_object
 from memory.common.db.models import Base
 
 # this is the Alembic Config object
@@ -30,22 +31,6 @@ target_metadata = Base.metadata
 # other values from the config, defined by the needs of env.py,
 # can be acquired:
 # my_important_option = config.get_main_option("my_important_option")
-
-# Tables to exclude from auto-generation - these are managed by Celery
-excluded_tables = {
-    "celery_taskmeta",
-    "celery_tasksetmeta",
-    # Converted by 20261213_time_events; kept until their drop is released.
-    "scheduled_tasks",
-    "task_executions",
-}
-
-
-def include_object(object, name, type_, reflected, compare_to):
-    if type_ == "table" and name in excluded_tables:
-        return False
-    return True
-
 
 def run_migrations_offline() -> None:
     """

@@ -69,20 +69,6 @@ describe('usePolls.listPolls', () => {
   })
 })
 
-describe('usePolls.getPoll', () => {
-  it('returns poll results and sends poll_id via polling_fetch', async () => {
-    const results = { poll: poll(), response_count: 0, aggregated: [], best_slots: [] }
-    const fetchMock = mockFetchRoutes({ polling_fetch: mcpResult(results) })
-    const { getPoll } = setup()
-
-    const out = await getPoll(7)
-
-    expect(out).toEqual(results)
-    expect(mcpToolAt(fetchMock)).toBe('polling_fetch')
-    expect(mcpArgsAt(fetchMock)).toEqual({ poll_id: 7 })
-  })
-})
-
 describe('usePolls.updatePoll', () => {
   it('forwards the full update request', async () => {
     const fetchMock = mockFetchRoutes({ polling_upsert_poll: mcpResult(poll()) })

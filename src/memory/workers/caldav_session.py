@@ -9,6 +9,7 @@ response size. GET redirects are followed by httpx through the same transport,
 dropping credentials when the origin changes.
 """
 
+import time
 from typing import Any, cast
 
 import httpx
@@ -19,6 +20,10 @@ from memory.common.safe_http import NetworkPolicy, public_sync_http_client
 
 CALDAV_TIMEOUT_SEC = 30.0
 CALDAV_MAX_RESPONSE_BYTES = 50 * 1024 * 1024
+
+
+class CalDAVDeadlineExceeded(Exception):
+    """The CalDAV exchange ran past its deadline."""
 
 
 def httpx_auth(auth: Any) -> Any:
@@ -33,7 +38,10 @@ def httpx_auth(auth: Any) -> Any:
 class PinnedDAVSession:
     """Stands in for the niquests session DAVClient makes for itself."""
 
-    def __init__(self, policy: NetworkPolicy | None = None):
+    def __init__(self, policy: NetworkPolicy | None = None, deadline: float | None = None):
+        # time.monotonic() after which no request starts or keeps reading:
+        # the client's timeout bounds each read, not a server that trickles
+        self.deadline = deadline
         self.client = public_sync_http_client(
             timeout=CALDAV_TIMEOUT_SEC,
             max_response_bytes=CALDAV_MAX_RESPONSE_BYTES,
@@ -64,21 +72,40 @@ class PinnedDAVSession:
     ) -> httpx.Response:
         """caldav's `proxies`, `verify`, `cert` and `timeout` are ignored: no
         proxy is used, TLS is always verified and the client's timeout applies."""
-        return self.client.request(
+        self.check_deadline()
+        with self.client.stream(
             method,
             url,
             content=data,
             headers=headers,
             auth=self.converted_auth(auth),
             follow_redirects=allow_redirects,
+        ) as response:
+            body = bytearray()
+            for chunk in response.iter_raw():
+                body += chunk
+                self.check_deadline()
+        # Raw bytes and the original headers, so the response decodes as usual
+        return httpx.Response(
+            response.status_code,
+            headers=response.headers,
+            content=bytes(body),
+            request=response.request,
+            extensions=response.extensions,
         )
+
+    def check_deadline(self) -> None:
+        if self.deadline is not None and time.monotonic() > self.deadline:
+            raise CalDAVDeadlineExceeded()
 
     def close(self) -> None:
         self.client.close()
 
 
-def pin_session(client: DAVClient, policy: NetworkPolicy | None = None) -> DAVClient:
+def pin_session(
+    client: DAVClient, policy: NetworkPolicy | None = None, deadline: float | None = None
+) -> DAVClient:
     """Replace `client`'s own niquests session with a PinnedDAVSession."""
     client.session.close()
-    cast(Any, client).session = PinnedDAVSession(policy)
+    cast(Any, client).session = PinnedDAVSession(policy, deadline)
     return client

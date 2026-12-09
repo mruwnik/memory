@@ -5,7 +5,7 @@
 // configuring the events URL, and posting a first message, whose ingestion
 // flips the app to 'live'. Polls /slack/apps/{id}/wizard-status for async
 // transitions (url_verification, first ingested event).
-import {useCallback, useEffect, useState} from 'react'
+import {useCallback, useEffect, useRef, useState} from 'react'
 import {useAuth} from '../../../hooks/useAuth'
 import {
   type SlackAppCreate,
@@ -13,7 +13,7 @@ import {
   type SlackAppResponse,
   useSlackWizard,
 } from '../../../hooks/useSlackWizard'
-import { Button, Disclosure, Field, FormActions, Hint, Input, Modal, Notice, CopyButton, NewTabLink } from '@/components/shared/ui'
+import { Button, Disclosure, Field, FormActions, Hint, Input, LoadingState, Modal, Notice, CopyButton, NewTabLink } from '@/components/shared/ui'
 import { PopupBlockedNotice, openPopup } from '../shared'
 
 // The server's defaults; the Advanced fields hold only a Slack-compatible server's URLs.
@@ -68,6 +68,7 @@ const resumeStep = (app: SlackAppResponse, connected: boolean): Step => {
 
 export const POLL_INTERVAL_MS = 3000
 export const MESSAGE_HINT_AFTER_MS = 30_000
+export const URL_HINT_AFTER_MS = 60_000
 
 const SUGGESTED_TEST_MESSAGE = 'Testing the Memory connection'
 
@@ -76,27 +77,29 @@ const submit = (handler: () => void) => (e: React.FormEvent) => {
   handler()
 }
 
-const AwaitingMessage = ({ host }: { host: string | null }) => {
-  const [slow, setSlow] = useState(false)
+const After = ({ ms, children }: { ms: number; children: React.ReactNode }) => {
+  const [shown, setShown] = useState(false)
   useEffect(() => {
-    const timer = setTimeout(() => setSlow(true), MESSAGE_HINT_AFTER_MS)
+    const timer = setTimeout(() => setShown(true), ms)
     return () => clearTimeout(timer)
-  }, [])
-  return (
-    <>
-      <p role="status" className="text-sm text-slate-600">Waiting for your message…</p>
-      {slow && (
-        <Notice tone="warning">
-          {host ? <>Still nothing. Check that the events URL from step 5 is saved on {host}.</> : <>
-            Still nothing from Slack. Usually the bot isn't in that channel, or
-            the app isn't subscribed to the message.channels (public) or
-            message.groups (private) bot events on step 5.
-          </>}
-        </Notice>
-      )}
-    </>
-  )
+  }, [ms])
+  return shown ? <>{children}</> : null
 }
+
+const AwaitingMessage = ({ host }: { host: string | null }) => (
+  <>
+    <p role="status" className="text-sm text-slate-600">Waiting for your message…</p>
+    <After ms={MESSAGE_HINT_AFTER_MS}>
+      <Notice tone="warning">
+        {host ? <>Still nothing. Check that the events URL from step 5 is saved on {host}.</> : <>
+          Still nothing from Slack. Usually the bot isn't in that channel, or
+          the app isn't subscribed to the message.channels (public) or
+          message.groups (private) bot events on step 5.
+        </>}
+      </Notice>
+    </After>
+  </>
+)
 
 // Hand-selecting a long URL is hard on touch screens, so each value gets a copy button.
 const CopyableCode = ({ value, label }: { value: string; label: string }) => (
@@ -151,26 +154,56 @@ export const SlackAppWizard = ({
   const [signingSecret, setSigningSecret] = useState('')
 
   const [nonceData, setNonceData] = useState<SlackAppNonceResponse | null>(null)
+  const [nonceError, setNonceError] = useState<string | null>(null)
+  const [nonceRequest, setNonceRequest] = useState(0)
+  const [pollError, setPollError] = useState<string | null>(null)
 
   const callbackUrl = nonceData?.callback_url
   const eventsUrl = nonceData?.events_url
 
-  // A resumed wizard lands on these steps without the nonce that earlier steps issued.
+  // Each entry to these steps gets a fresh nonce: the events URL carries one that expires after 30 minutes
+  // or when the api restarts.
+  const appId = app?.id
+  const { issueWizardNonce, getApp } = wizard
   useEffect(() => {
-    if (!app || nonceData || (step !== 'oauth' && step !== 'events-url')) return
+    if (appId === undefined || (step !== 'oauth' && step !== 'events-url')) return
     let cancelled = false
-    wizard.issueWizardNonce(app.id)
-      .then(nonce => { if (!cancelled) setNonceData(nonce) })
-      .catch(e => { if (!cancelled) setError((e as Error).message) })
+    setNonceData(null)
+    setNonceError(null)
+    issueWizardNonce(appId).then(
+      nonce => { if (!cancelled) setNonceData(nonce) },
+      e => { if (!cancelled) setNonceError((e as Error).message) },
+    )
     return () => { cancelled = true }
-  }, [app, nonceData, step, wizard])
+  }, [appId, step, nonceRequest, issueWizardNonce])
+
+  const finishOAuth = useCallback(async (id: number) => {
+    try {
+      const fresh = await getApp(id)
+      setApp(fresh)
+      setConnected(true)
+      setStep(resumeStep(fresh, true))
+    } catch (e) {
+      setError((e as Error).message)
+    }
+  }, [getApp])
+
+  // Moving focus off the removed step keeps keyboard users inside the dialog and announces the new step.
+  const stepLabel = useRef<HTMLParagraphElement>(null)
+  const shownStep = useRef(step)
+  useEffect(() => {
+    if (shownStep.current === step) return
+    shownStep.current = step
+    stepLabel.current?.focus()
+  }, [step])
 
   // === Polling for async state transitions ===
   // setup_state: draft → (url_verification) → signing_verified → (first ingested event) → live
   useEffect(() => {
     if (!app) return
     // A verified URL has nothing left to wait for, and polling would bounce a user who came back to it.
-    if (!(step === 'events-url' && app.setup_state === 'draft') && step !== 'test-message') return
+    const awaitingOAuth = step === 'oauth' && !connected
+    if (!awaitingOAuth && !(step === 'events-url' && app.setup_state === 'draft') && step !== 'test-message') return
     let cancelled = false
     let consecutiveFailures = 0
     const FAILURE_THRESHOLD = 3
@@ -179,7 +212,12 @@ export const SlackAppWizard = ({
         const status = await wizard.getWizardStatus(app.id)
         if (cancelled) return
         consecutiveFailures = 0
-        clearError()
+        setPollError(null)
+        // The popup's completion message can be missed (closed early, another browser).
+        if (awaitingOAuth) {
+          if (status.has_credentials) await finishOAuth(app.id)
+          return
+        }
         if (status.setup_state === 'live') {
           const fresh = await wizard.getApp(app.id)
           if (cancelled) return
@@ -196,7 +234,7 @@ export const SlackAppWizard = ({
         console.warn('Wizard polling tick failed:', e)
         // Surface only persistent failures, not single network blips.
         if (!cancelled && consecutiveFailures >= FAILURE_THRESHOLD) {
-          setError((e as Error).message)
+          setPollError((e as Error).message)
         }
       }
     }
@@ -205,7 +243,7 @@ export const SlackAppWizard = ({
       cancelled = true
       window.clearInterval(id)
     }
-  }, [app, step, wizard])
+  }, [app, step, wizard, connected, finishOAuth])
 
   // === Listen for OAuth completion via per-user BroadcastChannel ===
   // The backend's callback HTML posts to slack-oauth-{user.id}; we listen on
@@ -216,16 +254,12 @@ export const SlackAppWizard = ({
   useEffect(() => {
     if (!app || step !== 'oauth' || !authUser) return
     const channel = new BroadcastChannel(`slack-oauth-${authUser.id}`)
-    channel.addEventListener('message', async (evt: MessageEvent) => {
-      if (evt.data?.type === 'oauth-complete' && app) {
-        const fresh = await wizard.getApp(app.id)
-        setApp(fresh)
-        setConnected(true)
-        setStep(resumeStep(fresh, true))
-      }
+    channel.addEventListener('message', (evt: MessageEvent) => {
+      if (evt.data?.type === 'oauth-complete') finishOAuth(app.id)
+      if (evt.data?.type === 'oauth-failed') setError(evt.data.reason || 'Authorization failed')
     })
     return () => channel.close()
-  }, [app, step, wizard, authUser])
+  }, [app, step, authUser, finishOAuth])
 
   const handleError = (e: unknown) => setError((e as Error).message)
   const clearError = () => setError(null)
@@ -329,9 +363,6 @@ export const SlackAppWizard = ({
     try {
       setApp(await wizard.setSigningSecret(app.id, signingSecret.trim()))
       setSigningSecret('')
-      // Re-issue nonce so the URL the user pastes carries a fresh token.
-      const nonce = await wizard.issueWizardNonce(app.id)
-      setNonceData(nonce)
       setStep('events-url')
     } catch (e) {
       handleError(e)
@@ -352,6 +383,10 @@ export const SlackAppWizard = ({
     </>
   )
 
+  const nonceStatus = nonceError
+    ? <Notice tone="error" onRetry={() => setNonceRequest(n => n + 1)}>{nonceError}</Notice>
+    : <LoadingState />
+
   const finish = () => (app ? onComplete?.(app) : onCancel())
   const host = serverHost(step === 'register' ? authorizeUrl.trim() : app?.authorize_url ?? '')
   const setupPage = `${host}'s setup page`
@@ -360,7 +395,7 @@ export const SlackAppWizard = ({
     <Modal title={initialApp ? `Finish setting up ${initialApp.name}` : 'Connect a Slack app'}
       onClose={step === 'done' ? finish : onCancel}>
       <div className="space-y-4">
-        <p className="text-xs text-slate-500">Step {stepIndex + 1} of 7</p>
+        <p ref={stepLabel} tabIndex={-1} className="text-xs text-slate-500 focus:outline-none">Step {stepIndex + 1} of 7</p>
 
         <div role="progressbar" aria-label="Setup progress" aria-valuemin={1} aria-valuemax={7} aria-valuenow={stepIndex + 1}
           className="h-1 w-full bg-slate-200 rounded overflow-hidden">
@@ -371,6 +406,7 @@ export const SlackAppWizard = ({
         </div>
 
         {error && <Notice tone="error">{error}</Notice>}
+        {pollError && <Notice tone="error">{pollError}</Notice>}
 
         {step === 'register' && (
           <form onSubmit={submit(handleRegister)} className="space-y-4">
@@ -456,13 +492,13 @@ export const SlackAppWizard = ({
           </form>
         )}
 
-        {step === 'oauth' && app && callbackUrl && (
+        {step === 'oauth' && app && (
           <div className="space-y-4">
             <p className="text-sm text-slate-600">
               On {host ? setupPage : `Slack's "OAuth & Permissions" page`}, set your{' '}
               <strong>Redirect URL</strong> to:
             </p>
-            <CopyableCode value={callbackUrl} label="Copy redirect URL" />
+            {callbackUrl ? <CopyableCode value={callbackUrl} label="Copy redirect URL" /> : nonceStatus}
             <p className="text-sm text-slate-600">
               Then click below to launch the OAuth flow:
             </p>
@@ -472,14 +508,14 @@ export const SlackAppWizard = ({
               <Button variant={connected ? undefined : 'primary'}
                 type="button"
                 onClick={handleOpenOAuth}
-                disabled={busy}
+                disabled={busy || !callbackUrl}
               >
                 Authorize workspace
               </Button>
               {connected && <Button variant="primary" type="button" onClick={() => setStep('signing-secret')}>Continue</Button>}
             </FormActions>
             <Hint>
-              {connected ? 'A workspace is already connected through this app.' : "We'll advance automatically once you complete OAuth."}
+              {connected ? 'A workspace is already connected through this app.' : "We'll advance automatically once you complete OAuth, or say here what went wrong."}
             </Hint>
           </div>
         )}
@@ -509,7 +545,7 @@ export const SlackAppWizard = ({
           </form>
         )}
 
-        {step === 'events-url' && app && eventsUrl && (
+        {step === 'events-url' && app && (
           <div className="space-y-4">
             {host ? (
               <p className="text-sm text-slate-600">
@@ -521,7 +557,7 @@ export const SlackAppWizard = ({
                 <strong>Request URL</strong> to:
               </p>
             )}
-            <CopyableCode value={eventsUrl} label="Copy request URL" />
+            {eventsUrl ? <CopyableCode value={eventsUrl} label="Copy request URL" /> : nonceStatus}
             {host ? (
               <p className="text-sm text-slate-600">
                 Save it there. We'll detect the verification ping and advance automatically.
@@ -546,9 +582,21 @@ export const SlackAppWizard = ({
                 </p>
               </>
             )}
-            <Hint>{app.setup_state === 'draft' ? 'Polling…' : `${host ?? 'Slack'} has verified the events URL.`}</Hint>
+            {app.setup_state === 'draft' ? <>
+              <Hint>Waiting for {host ?? 'Slack'} to verify the URL. It works for 30 minutes.</Hint>
+              {eventsUrl && (
+                <After key={eventsUrl} ms={URL_HINT_AFTER_MS}>
+                  <Notice tone="warning">
+                    Nothing from {host ?? 'Slack'} yet. If it said the URL didn't respond, get a new URL and paste it again.
+                  </Notice>
+                </After>
+              )}
+            </> : <Hint>{host ?? 'Slack'} has verified the events URL.</Hint>}
             <FormActions>
               {leaveButtons}
+              {app.setup_state === 'draft' && eventsUrl && (
+                <Button type="button" onClick={() => setNonceRequest(n => n + 1)}>Get a new URL</Button>
+              )}
               {app.setup_state !== 'draft' && (
                 <Button variant="primary" type="button" onClick={() => setStep('test-message')}>Continue</Button>
               )}

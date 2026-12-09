@@ -52,47 +52,55 @@ def extract_conversation_text(transcript_path: str) -> str:
     - Tool results
     - System messages
 
-    Returns a formatted conversation string.
+    Returns a formatted conversation string, read only until it passes
+    MAX_CONVERSATION_LENGTH: transcripts may be hundreds of MB and the summarizer
+    sees only the start.
     """
     transcript_file = settings.SESSIONS_STORAGE_DIR / transcript_path
     if not transcript_file.exists():
         return ""
 
     messages = []
-    for line in transcript_file.read_text().splitlines():
-        if not line.strip():
-            continue
+    length = 0
+    with transcript_file.open() as lines:
+        for line in lines:
+            if length > MAX_CONVERSATION_LENGTH:
+                break
+            if not line.strip():
+                continue
 
-        try:
-            event = json.loads(line)
-        except json.JSONDecodeError:
-            continue
+            try:
+                event = json.loads(line)
+            except json.JSONDecodeError:
+                continue
 
-        event_type = event.get("type")
-        if event_type not in ("user", "assistant"):
-            continue
+            event_type = event.get("type")
+            if event_type not in ("user", "assistant"):
+                continue
 
-        msg = event.get("message", {})
-        content = msg.get("content", [])
+            msg = event.get("message", {})
+            content = msg.get("content", [])
 
-        # Extract text blocks only
-        text_parts = []
-        if isinstance(content, str):
-            text_parts.append(content)
-        elif isinstance(content, list):
-            for block in content:
-                if isinstance(block, dict) and block.get("type") == "text":
-                    text_parts.append(block.get("text", ""))
+            # Extract text blocks only
+            text_parts = []
+            if isinstance(content, str):
+                text_parts.append(content)
+            elif isinstance(content, list):
+                for block in content:
+                    if isinstance(block, dict) and block.get("type") == "text":
+                        text_parts.append(block.get("text", ""))
 
-        if text_parts:
-            role = event_type.capitalize()
-            messages.append(f"{role}: {' '.join(text_parts)}")
+            if text_parts:
+                role = event_type.capitalize()
+                messages.append(f"{role}: {' '.join(text_parts)}")
+                length += len(messages[-1]) + 2
 
     return "\n\n".join(messages)
 
 
-def generate_summary(conversation: str, key: Credential) -> str:
-    """A 1-2 sentence summary of what was done in the session, or "" if none could be made."""
+def generate_summary(conversation: str, key: Credential) -> str | None:
+    """A 1-2 sentence summary of what was done in the session: "" when the model
+    gave none, None when the call failed."""
     if not conversation.strip():
         return ""
     if len(conversation) > MAX_CONVERSATION_LENGTH:
@@ -105,7 +113,7 @@ def generate_summary(conversation: str, key: Credential) -> str:
         )
     except (LLMError, *PROVIDER_ERRORS) as e:
         logger.warning(f"Failed to generate summary: {type(e).__name__}")
-        return ""
+        return None
     return result.text.strip()
 
 
@@ -154,22 +162,30 @@ def summarize_session(session_id: str) -> dict:
         if found is None:
             return {"status": "skipped", "message": "No key"}
 
+        # The hourly sweep re-queues a session until summary_updated_at passes its
+        # transcript's mtime, so outcomes that would repeat unchanged stamp it too.
         conversation = extract_conversation_text(session.transcript_path)
         if not conversation:
             logger.info(f"Session {session_id} has no conversation content")
+            session.summary_updated_at = datetime.now(timezone.utc)
+            db.commit()
             return {"status": "skipped", "message": "No conversation content"}
 
         summary = generate_summary(conversation, credential(found, session.user_id))
-        if not summary:
+        if summary is None:
             logger.warning(f"Failed to generate summary for session {session_id}")
             return {"status": "error", "message": "Summary generation failed"}
+        if not summary:
+            logger.warning(f"Empty summary for session {session_id}")
+            session.summary_updated_at = datetime.now(timezone.utc)
+            db.commit()
+            return {"status": "skipped", "message": "Model gave no summary"}
 
-        # Update session
         session.summary = summary
         session.summary_updated_at = datetime.now(timezone.utc)
         db.commit()
 
-        logger.debug(f"Summarized session {session_id}: {summary[:100]}...")
+        logger.debug(f"Summarized session {session_id}")
         return {"status": "success", "summary": summary}
 
 

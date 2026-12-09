@@ -18,7 +18,7 @@ from sqlalchemy.orm import Query
 
 from memory.api.search import filters as F
 from memory.api.search.bm25 import search_bm25
-from memory.api.search.embeddings import search_chunks
+from memory.api.search.embeddings import vector_scores
 from memory.api.search.types import MCPSearchFilters, SearchFilters
 from memory.api.MCP.servers.core import apply_item_filters
 from memory.common.db.models import (
@@ -32,7 +32,6 @@ from memory.common.db.models import (
     GithubItem,
     SourceItem,
 )
-from memory.common.extract import DataChunk
 from tests.conftest import make_source_item, unique_sha256
 
 
@@ -271,7 +270,6 @@ def test_registry_sql_empty_values_skipped():
                 {"key": "authors", "match": {"value": "a"}},
             ]},
         ),
-        ({"folder_path": "p"}, {"key": "folder_path", "match": {"value": "p"}}),
         ({"folder": "INBOX"}, {"key": "folder", "match": {"value": "INBOX"}}),
         ({"min_size": 5}, {"key": "size", "range": {"gte": 5}}),
         ({"max_size": 9}, {"key": "size", "range": {"lte": 9}}),
@@ -319,9 +317,15 @@ def test_qdrant_published_range_merges():
 # --- (c) UNSUPPORTED-over-Qdrant raises -------------------------------------
 
 
-def test_qdrant_subject_raises():
+@pytest.mark.parametrize("key", ["subject", "folder_path"])
+def test_qdrant_substring_filter_raises(key):
     with pytest.raises(ValueError, match="no faithful Qdrant translation"):
-        F.build_registry_qdrant_filters({"subject": "anything"})
+        F.build_registry_qdrant_filters({key: "anything"})
+
+
+@pytest.mark.parametrize("key", ["subject", "folder_path"])
+def test_qdrant_substring_filter_is_left_to_the_source_ids_it_was_folded_into(key):
+    assert F.build_registry_qdrant_filters({key: "anything", "source_ids": [1]}) == []
 
 
 def test_qdrant_subject_skipped_when_empty():
@@ -353,7 +357,7 @@ def test_reject_unknown_filter_keys_allows_known():
 
 def test_core_entry_rejects_unknown_key():
     with pytest.raises(ValueError, match="Unsupported filter"):
-        apply_item_filters(Query(SourceItem), set(), {"bogus": "x"})  # type: ignore[arg-type]
+        apply_item_filters(Query(SourceItem), set(), {"bogus": "x"})  # pyright: ignore[reportArgumentType]
 
 
 def test_bm25_entry_rejects_unknown_key():
@@ -362,7 +366,7 @@ def test_bm25_entry_rejects_unknown_key():
             search_bm25(
                 "hello",
                 {"mail"},
-                filters={"access_filter": None, "bogus": "x"},  # type: ignore[typeddict-unknown-key]
+                filters={"access_filter": None, "bogus": "x"},  # pyright: ignore[reportArgumentType]
             )
         )
 
@@ -370,10 +374,10 @@ def test_bm25_entry_rejects_unknown_key():
 def test_embeddings_entry_rejects_unknown_key():
     with pytest.raises(ValueError, match="Unsupported filter"):
         asyncio.run(
-            search_chunks(
-                [DataChunk(data=["q"])],
+            vector_scores(
+                ["q"],
                 {"mail"},
-                filters={"access_filter": None, "bogus": "x"},  # type: ignore[typeddict-unknown-key]
+                filters={"access_filter": None, "bogus": "x"},  # pyright: ignore[reportArgumentType]
             )
         )
 
@@ -382,8 +386,8 @@ def test_embeddings_entry_rejects_subject_loudly():
     # subject has no faithful Qdrant translation: it must fail, not leak.
     with pytest.raises(ValueError, match="no faithful Qdrant translation"):
         asyncio.run(
-            search_chunks(
-                [DataChunk(data=["q"])],
+            vector_scores(
+                ["q"],
                 {"mail"},
                 filters={"access_filter": None, "subject": "hi"},
             )

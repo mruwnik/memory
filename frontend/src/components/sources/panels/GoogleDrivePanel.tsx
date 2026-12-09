@@ -1,8 +1,8 @@
 import { useState, useEffect, useCallback } from 'react'
+import { useNewestRequest } from '@/hooks/useNewestRequest'
 import { useSources, GoogleAccount, GoogleFolder, DriveItem, LLMKeyChoice } from '@/hooks/useSources'
-import { useModule } from '@/hooks/useModule'
-import { useProjects, Project } from '@/hooks/useProjects'
-import { ProjectField, PauseButton, SyncScheduleFields, SensitivitySelect, Sensitivity, StatusBadge, SyncButton, SyncFailingBadge, SyncFailure, TagsInput, formatRelativeTime } from '../shared'
+import { Project } from '@/hooks/useProjects'
+import { ProjectField, PauseButton, SyncScheduleFields, SensitivitySelect, Sensitivity, StatusBadge, SyncButton, SyncFailingBadge, SyncFailure, TagsInput, formatRelativeTime, useSourceProjects } from '../shared'
 import { Badge, Button, Checkbox, ConfirmButton, EmptyState, ErrorState, Field, FieldRow, FormActions, Input, List, LoadingState, Modal, Notice, Row, RowError, Section, SubList, cx, useActionNotice, useSubmit, NewTabLink } from '@/components/shared/ui'
 import { useSourcesContext } from '../context'
 import { LLMKeyField } from '../LLMKeyField'
@@ -12,8 +12,7 @@ export const GoogleDrivePanel = () => {
     listGoogleAccounts,
     addGoogleFolder, updateGoogleFolder, deleteGoogleFolder, syncGoogleFolder
   } = useSources()
-  const { listProjects } = useProjects()
-  const teamsOn = useModule('teams')
+  const listProjects = useSourceProjects()
   const { userId, refreshCounts } = useSourcesContext()
   const [accounts, setAccounts] = useState<GoogleAccount[]>([])
   const [projects, setProjects] = useState<Project[]>([])
@@ -23,13 +22,13 @@ export const GoogleDrivePanel = () => {
   const [browsingFoldersFor, setBrowsingFoldersFor] = useState<number | null>(null)
   const [editingFolder, setEditingFolder] = useState<{ accountId: number; folder: GoogleFolder } | null>(null)
   const [managingExclusionsFor, setManagingExclusionsFor] = useState<{ accountId: number; folder: GoogleFolder } | null>(null)
-  const { run, notice } = useActionNotice()
+  const { run, notice } = useActionNotice({ floating: true })
 
   const loadData = useCallback(async () => {
     try {
       const [accountsData, projectsData] = await Promise.all([
         listGoogleAccounts(userId),
-        (teamsOn ? listProjects() : Promise.resolve<Project[]>([]))
+        listProjects()
       ])
       setAccounts(accountsData)
       setProjects(projectsData)
@@ -40,7 +39,7 @@ export const GoogleDrivePanel = () => {
       setLoading(false)
       refreshCounts()
     }
-  }, [listGoogleAccounts, listProjects, teamsOn, userId, refreshCounts])
+  }, [listGoogleAccounts, listProjects, userId, refreshCounts])
 
   useEffect(() => { loadData() }, [loadData])
 
@@ -253,41 +252,70 @@ interface FolderBrowserProps {
   onCancel: () => void
 }
 
-const FolderBrowser = ({ accountId, projects, onSelect, onCancel }: FolderBrowserProps) => {
+// One folder's listing, a page at a time. A folder that is no longer shown can't write its late answer, and a
+// new folder starts empty so a failed load never leaves the previous folder's rows under its breadcrumb.
+const useDriveFolder = (accountId: number, folderId: string) => {
   const { browseGoogleDrive } = useSources()
-  const [path, setPath] = useState<PathItem[]>([{ id: 'root', name: 'My Drive' }])
+  const begin = useNewestRequest()
   const [items, setItems] = useState<DriveItem[]>([])
-  const [selected, setSelected] = useState<Map<string, SelectedItem>>(new Map())
-  const [access, setAccess] = useState<FolderAccess>({ sensitivity: 'basic' })
+  const [nextPage, setNextPage] = useState<string | null>(null)
   const [loading, setLoading] = useState(true)
+  const [loadingMore, setLoadingMore] = useState(false)
   const [error, setError] = useState<string | null>(null)
 
-  const currentFolderId = path[path.length - 1].id
-
-  const loadFolder = useCallback(async (folderId: string) => {
-    setLoading(true)
+  const fetchPage = useCallback(async (pageToken?: string) => {
+    const isStale = begin()
     setError(null)
-    try {
-      const response = await browseGoogleDrive(accountId, folderId)
-      setItems(response.items)
-    } catch (e) {
-      setError(e instanceof Error ? e.message : 'Failed to load folder')
-    } finally {
-      setLoading(false)
+    if (pageToken) {
+      setLoadingMore(true)
+    } else {
+      setLoading(true)
+      setItems([])
+      setNextPage(null)
     }
-  }, [accountId, browseGoogleDrive])
+    try {
+      const response = await (pageToken ? browseGoogleDrive(accountId, folderId, pageToken) : browseGoogleDrive(accountId, folderId))
+      if (isStale()) return
+      setItems(prev => pageToken ? [...prev, ...response.items] : response.items)
+      setNextPage(response.next_page_token)
+    } catch (e) {
+      if (!isStale()) setError(e instanceof Error ? e.message : 'Failed to load folder')
+    } finally {
+      if (!isStale()) {
+        setLoading(false)
+        setLoadingMore(false)
+      }
+    }
+  }, [accountId, folderId, browseGoogleDrive, begin])
 
   useEffect(() => {
-    loadFolder(currentFolderId)
-  }, [currentFolderId, loadFolder])
+    fetchPage()
+  }, [fetchPage])
 
-  const navigateToFolder = (item: DriveItem) => {
-    setPath([...path, { id: item.id, name: item.name }])
+  return {
+    items, loading, error,
+    retry: () => fetchPage(nextPage ?? undefined),
+    more: nextPage && <Button size="sm" disabled={loadingMore} onClick={() => fetchPage(nextPage)}>{loadingMore ? 'Loading...' : 'Load more'}</Button>,
   }
+}
 
-  const navigateToPathIndex = (index: number) => {
-    setPath(path.slice(0, index + 1))
+// A breadcrumb walk down from `root`, listing the folder at its end.
+const useDriveBrowser = (accountId: number, root: PathItem) => {
+  const [path, setPath] = useState<PathItem[]>([root])
+  const listing = useDriveFolder(accountId, path[path.length - 1].id)
+  return {
+    ...listing,
+    path,
+    navigateToFolder: (item: DriveItem) => setPath(prev => [...prev, { id: item.id, name: item.name }]),
+    navigateToPathIndex: (index: number) => setPath(prev => prev.slice(0, index + 1)),
   }
+}
+
+const FolderBrowser = ({ accountId, projects, onSelect, onCancel }: FolderBrowserProps) => {
+  const [selected, setSelected] = useState<Map<string, SelectedItem>>(new Map())
+  const [access, setAccess] = useState<FolderAccess>({ sensitivity: 'basic' })
+  const { path, items, loading, error, retry, more, navigateToFolder, navigateToPathIndex } =
+    useDriveBrowser(accountId, { id: 'root', name: 'My Drive' })
 
   const toggleSelect = (item: DriveItem) => {
     const newSelected = new Map(selected)
@@ -322,12 +350,12 @@ const FolderBrowser = ({ accountId, projects, onSelect, onCancel }: FolderBrowse
       <div className="space-y-4">
         <Breadcrumb path={path} onNavigate={navigateToPathIndex} />
 
-        {error && <Notice tone="error">{error}</Notice>}
+        {error && <Notice tone="error" onRetry={retry}>{error}</Notice>}
 
         {loading ? (
           <LoadingState />
         ) : items.length === 0 ? (
-          <div className="text-sm text-slate-500 py-8 text-center">This folder is empty</div>
+          !error && <div className="text-sm text-slate-500 py-8 text-center">This folder is empty</div>
         ) : (
           <div className="max-h-80 overflow-y-auto border border-slate-200 rounded-lg">
             {items.map(item => (
@@ -371,6 +399,7 @@ const FolderBrowser = ({ accountId, projects, onSelect, onCancel }: FolderBrowse
             ))}
           </div>
         )}
+        {!loading && more}
 
         <FieldRow>
           <ProjectField hint="Project for access control" value={access.project_id} projects={projects}
@@ -418,53 +447,25 @@ interface ExcludedFolder {
 
 const ExclusionBrowser = ({ accountId, folder, onSave, onCancel }: ExclusionBrowserProps) => {
   const { browseGoogleDrive } = useSources()
-  const [path, setPath] = useState<PathItem[]>([{ id: folder.folder_id, name: folder.folder_name }])
-  const [items, setItems] = useState<DriveItem[]>([])
-  const [excluded, setExcluded] = useState<Map<string, ExcludedFolder>>(() => {
-    // Initialize with current exclusions (we don't have names, so use ID as name)
-    const map = new Map<string, ExcludedFolder>()
-    for (const id of folder.exclude_folder_ids) {
-      map.set(id, { id, name: id, path: '(previously excluded)' })
-    }
-    return map
-  })
-  const [loading, setLoading] = useState(true)
-  const [error, setError] = useState<string | null>(null)
+  const [excluded, setExcluded] = useState<Map<string, ExcludedFolder>>(() => new Map(
+    folder.exclude_folder_ids.map(id => [id, { id, name: id, path: '(previously excluded)' }]),
+  ))
+  const { path, items: listed, loading, error, retry, more, navigateToFolder, navigateToPathIndex } =
+    useDriveBrowser(accountId, { id: folder.folder_id, name: folder.folder_name })
+  const items = listed.filter(item => item.is_folder)
 
-  const currentFolderId = path[path.length - 1].id
   const currentPath = path.map(p => p.name).join(' > ')
 
-  const loadFolder = useCallback(async (folderId: string) => {
-    setLoading(true)
-    setError(null)
-    try {
-      const response = await browseGoogleDrive(accountId, folderId)
-      // Only show folders, not files
-      const folders = response.items.filter(item => item.is_folder)
-      setItems(folders)
-      // Saved exclusions are bare IDs; name them once browsing reaches them.
-      setExcluded(prev => new Map([...prev].map(([id, ex]) => {
-        const seen = ex.name === id && folders.find(f => f.id === id)
-        return [id, seen ? { ...ex, name: seen.name } : ex]
-      })))
-    } catch (e) {
-      setError(e instanceof Error ? e.message : 'Failed to load folder')
-    } finally {
-      setLoading(false)
-    }
-  }, [accountId, browseGoogleDrive])
-
+  // Saved exclusions are bare IDs; browsing each one gives back its name.
   useEffect(() => {
-    loadFolder(currentFolderId)
-  }, [currentFolderId, loadFolder])
-
-  const navigateToFolder = (item: DriveItem) => {
-    setPath([...path, { id: item.id, name: item.name }])
-  }
-
-  const navigateToPathIndex = (index: number) => {
-    setPath(path.slice(0, index + 1))
-  }
+    folder.exclude_folder_ids.forEach(id => browseGoogleDrive(accountId, id).then(
+      response => setExcluded(prev => {
+        const ex = prev.get(id)
+        return ex && ex.name === id ? new Map(prev).set(id, { ...ex, name: response.folder_name }) : prev
+      }),
+      () => {},
+    ))
+  }, [accountId, folder.exclude_folder_ids, browseGoogleDrive])
 
   const toggleExclude = (item: DriveItem) => {
     const newExcluded = new Map(excluded)
@@ -503,7 +504,7 @@ const ExclusionBrowser = ({ accountId, folder, onSave, onCancel }: ExclusionBrow
                   <span aria-hidden="true">📁</span> {item.name}
                   <button
                     type="button"
-                    className="text-amber-600 hover:text-amber-800"
+                    className="px-1.5 py-0.5 max-sm:px-2.5 max-sm:py-2 rounded leading-none text-amber-700 hover:text-amber-900 hover:bg-amber-100"
                     onClick={() => removeExclusion(item.id)}
                     aria-label={`Remove exclusion ${item.name}`}
                   >
@@ -517,12 +518,12 @@ const ExclusionBrowser = ({ accountId, folder, onSave, onCancel }: ExclusionBrow
 
         <Breadcrumb path={path} onNavigate={navigateToPathIndex} />
 
-        {error && <Notice tone="error">{error}</Notice>}
+        {error && <Notice tone="error" onRetry={retry}>{error}</Notice>}
 
         {loading ? (
           <LoadingState />
-        ) : items.length === 0 ? (
-          <div className="text-sm text-slate-500 py-8 text-center">No subfolders in this folder</div>
+        ) : items.length === 0 && !more ? (
+          !error && <div className="text-sm text-slate-500 py-8 text-center">No subfolders in this folder</div>
         ) : (
           <div className="max-h-60 overflow-y-auto border border-slate-200 rounded-lg">
             {items.map(item => (
@@ -557,6 +558,7 @@ const ExclusionBrowser = ({ accountId, folder, onSave, onCancel }: ExclusionBrow
             ))}
           </div>
         )}
+        {!loading && more}
 
         {/* Footer */}
         <div className="flex items-center justify-between pt-2 border-t border-slate-100">

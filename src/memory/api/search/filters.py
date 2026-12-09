@@ -234,10 +234,7 @@ _SPECS: tuple[FilterSpec, ...] = (
     FilterSpec("min_sent_at", (SqlTarget(MailMessage, "sent_at"),), SqlOp.GTE, ("date",), QdrantOp.RANGE_GTE),
     FilterSpec("max_sent_at", (SqlTarget(MailMessage, "sent_at"),), SqlOp.LTE, ("date",), QdrantOp.RANGE_LTE),
     # Google Docs
-    FilterSpec(
-        "folder_path", (SqlTarget(GoogleDoc, "folder_path"),), SqlOp.ILIKE_SUBSTR,
-        ("folder_path",), QdrantOp.MATCH_VALUE,
-    ),
+    FilterSpec("folder_path", (SqlTarget(GoogleDoc, "folder_path"),), SqlOp.ILIKE_SUBSTR, (), QDRANT_UNSUPPORTED),
     # Blog
     FilterSpec("domain", (SqlTarget(BlogPost, "domain"),), SqlOp.EQ, ("domain",), QdrantOp.MATCH_VALUE),
     # Authors and publication dates, on every type that has them. Forum posts
@@ -452,6 +449,15 @@ def spec_clause(spec: FilterSpec, value: Any):
     return or_(*(target_clause(target, spec.sql_op, value, spec.key) for target in spec.targets))
 
 
+def sql_only_clauses(filters) -> list:
+    """SQL conditions for the filters in ``filters`` that Qdrant can't apply."""
+    return [
+        spec_clause(spec, filters[key])
+        for key, spec in FILTER_REGISTRY.items()
+        if isinstance(spec.qdrant_op, QdrantUnsupported) and not is_empty_value(filters.get(key))
+    ]
+
+
 def lowercase_filter_value(value: Any) -> Any:
     """Lowercase a scalar or list filter value; pass anything else through.
 
@@ -506,10 +512,10 @@ def merge_range(filters: list[dict[str, Any]], key: str, op: QdrantOp, value: An
 def build_registry_qdrant_filters(filters) -> list[dict[str, Any]]:
     """Translate registry filters present in ``filters`` into Qdrant dicts.
 
-    Raises ``ValueError`` if a filter whose Qdrant translation is
-    :data:`QDRANT_UNSUPPORTED` (e.g. ``subject``) was provided, so an
-    unsupported Qdrant filter fails loudly instead of leaking unfiltered
-    results.
+    A filter whose Qdrant translation is :data:`QDRANT_UNSUPPORTED` (e.g.
+    ``subject``) is left to ``source_ids``, which search resolves it into in
+    SQL (see :func:`sql_only_clauses`). Without ``source_ids`` it raises
+    ``ValueError``, so it can't leak unfiltered results.
     """
     result: list[dict[str, Any]] = []
     for key, spec in FILTER_REGISTRY.items():
@@ -517,6 +523,8 @@ def build_registry_qdrant_filters(filters) -> list[dict[str, Any]]:
         if is_empty_value(value):
             continue
         if isinstance(spec.qdrant_op, QdrantUnsupported):
+            if filters.get("source_ids") is not None:
+                continue
             raise ValueError(
                 f"filter {key!r} has no faithful Qdrant translation "
                 f"(SQL uses {spec.sql_op.value}); it cannot be applied to a "

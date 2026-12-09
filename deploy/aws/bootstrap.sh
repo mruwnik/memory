@@ -144,11 +144,28 @@ if [[ $(cat /etc/docker/daemon.json 2>/dev/null) != "$daemon_json" ]]; then
 fi
 printf '[Unit]\nRequiresMountsFor=%s\n' "$DATA" > /etc/systemd/system/docker.service.d/memory.conf
 install -m 0755 -d /etc/apt/keyrings
-curl -fsSL https://download.docker.com/linux/ubuntu/gpg -o /etc/apt/keyrings/docker.asc
-echo "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/docker.asc] https://download.docker.com/linux/ubuntu $(. /etc/os-release && echo "$VERSION_CODENAME") stable" \
+# A vendor's signing key is trusted only if it is exactly the pinned primary key:
+# docker-ce and caddy install as root from whatever repo it signs.
+trusted_apt_key() {
+    local url=$1 fingerprint=$2 dest=$3 d found
+    d=$(mktemp -d)
+    curl -fsSL -o "$d/key" "$url"
+    found=$(gpg --homedir "$d" --batch --show-keys --with-colons "$d/key" \
+        | awk -F: '$1=="pub"{p=1} $1=="sub"{p=0} $1=="fpr"&&p{print $10; p=0}')
+    if [[ $found != "$fingerprint" ]]; then
+        log "the key at $url is not the pinned $fingerprint"
+        rm -rf "$d"
+        return 1
+    fi
+    gpg --batch --yes --dearmor -o "$dest" < "$d/key"
+    rm -rf "$d"
+}
+# Docker's and Caddy's keys, from their Ubuntu install pages.
+trusted_apt_key https://download.docker.com/linux/ubuntu/gpg 9DC858229FC7DD38854AE2D88D81803C0EBFCD88 /etc/apt/keyrings/docker.gpg
+echo "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/docker.gpg] https://download.docker.com/linux/ubuntu $(. /etc/os-release && echo "$VERSION_CODENAME") stable" \
     > /etc/apt/sources.list.d/docker.list
-curl -fsSL https://dl.cloudsmith.io/public/caddy/stable/gpg.key \
-    | gpg --batch --yes --dearmor -o /usr/share/keyrings/caddy-stable-archive-keyring.gpg
+trusted_apt_key https://dl.cloudsmith.io/public/caddy/stable/gpg.key 65760C51EDEA2017CEA2CA15155B6D79CA56EA34 \
+    /usr/share/keyrings/caddy-stable-archive-keyring.gpg
 echo "deb [signed-by=/usr/share/keyrings/caddy-stable-archive-keyring.gpg] https://dl.cloudsmith.io/public/caddy/stable/deb/debian any-version main" \
     > /etc/apt/sources.list.d/caddy-stable.list
 apt_get update

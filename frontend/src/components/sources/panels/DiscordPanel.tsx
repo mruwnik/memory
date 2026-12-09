@@ -1,8 +1,7 @@
 import { useState, useEffect, useCallback } from 'react'
 import { useDiscord, DiscordBot, DiscordBotCreate, DiscordBotUpdate, DiscordRealtime, DiscordServer, DiscordChannel, DiscordChannelUpdate, DiscordServerUpdate } from '@/hooks/useDiscord'
-import { useModule } from '@/hooks/useModule'
-import { useProjects, Project } from '@/hooks/useProjects'
-import { AccessSelects, CollectSelect, PauseButton, PopupBlockedNotice, PUSH_CAUSES, PushBadge, StatusBadge, SyncButton, formatRelativeTime, lazySubList, openPopup, useBusy } from '../shared'
+import { Project } from '@/hooks/useProjects'
+import { AccessSelects, CollectSelect, PauseButton, PopupBlockedNotice, PUSH_CAUSES, PushBadge, StatusBadge, SyncButton, formatRelativeTime, lazySubList, openPopup, useBusy, useSourceProjects } from '../shared'
 import { LLMKeyField } from '../LLMKeyField'
 import { Badge, Button, ConfirmButton, Disclosure, EmptyState, ErrorState, ExpandToggle, Field, Fieldset, FormActions, Input, List, LoadingState, Modal, Notice, Row, RowError, Section, SubList, ToggleGroup, useActionNotice, useSubmit } from '@/components/shared/ui'
 import { useSourcesContext } from '../context'
@@ -22,8 +21,7 @@ export const DiscordPanel = () => {
     listBotDms,
     updateChannel,
   } = useDiscord()
-  const { listProjects } = useProjects()
-  const teamsOn = useModule('teams')
+  const listProjects = useSourceProjects()
 
   const [bots, setBots] = useState<DiscordBot[]>([])
   const [servers, setServers] = useState<DiscordServer[]>([])
@@ -38,13 +36,13 @@ export const DiscordPanel = () => {
   const [addingBot, setAddingBot] = useState(false)
   const [editingBot, setEditingBot] = useState<DiscordBot | null>(null)
   const [blockedInvite, setBlockedInvite] = useState<string | null>(null)
-  const { run, notice } = useActionNotice()
+  const { run, notice } = useActionNotice({ floating: true })
 
   const loadData = useCallback(async () => {
     try {
       const [botsData, projectsData] = await Promise.all([
         listBots(userId),
-        (teamsOn ? listProjects() : Promise.resolve<Project[]>([]))
+        listProjects()
       ])
       setBots(botsData)
       setProjects(projectsData)
@@ -61,14 +59,14 @@ export const DiscordPanel = () => {
       setLoading(false)
       refreshCounts()
     }
-  }, [listBots, listServers, listProjects, teamsOn, userId, refreshCounts])
+  }, [listBots, listServers, listProjects, userId, refreshCounts])
 
   useEffect(() => {
     loadData()
   }, [loadData])
 
-  const loadChannels = async (serverId: string) => {
-    if (Array.isArray(channelsByServer[serverId])) return
+  const loadChannels = async (serverId: string, reload = false) => {
+    if (!reload && Array.isArray(channelsByServer[serverId])) return
     setChannelsByServer(prev => Object.fromEntries(Object.entries(prev).filter(([id]) => id !== serverId)))
     try {
       const channels = await listChannels(serverId)
@@ -111,11 +109,10 @@ export const DiscordPanel = () => {
 
   const handleRefreshMetadata = (botId: string) => run(async () => {
     await refreshBotMetadata(botId)
-    // Reload servers after metadata refresh
-    const serversData = await listServers()
-    setServers(serversData)
-    // Clear cached channels to force reload
+    setServers(await listServers())
     setChannelsByServer({})
+    // Channels load on expand, so a server open now needs its own reload.
+    if (expandedServer) loadChannels(expandedServer, true)
   })
 
   const handleGetInviteUrl = (botId: string) => run(async () => {
@@ -367,7 +364,7 @@ const ServerRow = ({
       badges={<Badge tone={server.collect_messages ? 'success' : 'neutral'}>{server.collect_messages ? 'Collecting' : 'Paused'}</Badge>}
       meta={[server.member_count ? `${server.member_count} members` : null, `${server.channel_count} channels`]}
       actions={<>
-        <AccessSelects projectId={server.project_id} sensitivity={server.sensitivity} projects={projects} disabled={update.busy}
+        <AccessSelects projectId={server.project_id} sensitivity={server.sensitivity} projects={projects} busy={update.busy}
           onChange={changes => update.submit(() => onUpdate(changes))} />
         <LLMKeyField compact value={server.llm_key} onChange={llm_key => update.submit(() => onUpdate({ llm_key }))} />
         <PauseButton active={server.collect_messages} onClick={handleToggle} disabled={toggling} />
@@ -417,9 +414,9 @@ const ChannelRow = ({ channel, projects, serverCollecting, onUpdate }: ChannelRo
       className="py-2"
       title={<><span aria-hidden="true" className="text-slate-500 mr-1">{typeIcon}</span><span>{channel.name}</span></>}
       actions={<>
-        <AccessSelects projectId={channel.project_id} sensitivity={channel.sensitivity} projects={projects} disabled={updating}
+        <AccessSelects projectId={channel.project_id} sensitivity={channel.sensitivity} projects={projects} busy={updating}
           onChange={update} />
-        <CollectSelect value={channel.collect_messages} inherited={serverCollecting} disabled={updating}
+        <CollectSelect value={channel.collect_messages} inherited={serverCollecting} busy={updating}
           onChange={collect_messages => update({ collect_messages })} />
       </>}
     />
@@ -591,7 +588,8 @@ const EditBotForm = ({ bot, onSave, onCancel }: EditBotFormProps) => {
       token: changed(token, null),
       realtime: realtime !== bot.realtime ? realtime : undefined,
       public_key: realtime === 'webhook' ? changed(publicKey, bot.public_key) : undefined,
-      api_base_url: changed(apiBaseUrl, bot.api_base_url),
+      // An emptied field means Discord's own API, as its hint says.
+      api_base_url: changed(apiBaseUrl || DISCORD_API_BASE_URL, bot.api_base_url),
     }
     const sent = Object.fromEntries(Object.entries(updates).filter(([, value]) => value !== undefined))
     if (await save.submit(() => onSave(sent))) onCancel()

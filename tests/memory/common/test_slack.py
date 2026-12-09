@@ -118,3 +118,20 @@ async def test_async_call_gives_up_on_a_long_retry_after():
         await slack.async_slack_call("xoxp-1", "chat.postMessage", channel="C1")
 
     sleep.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "answer, revoked",
+    [
+        ({"ok": True, "revoked": True}, True),
+        # Already dead at Slack: nothing left to revoke.
+        (slack.SlackAPIError("token_revoked"), True),
+        (slack.SlackAPIError("invalid_auth"), True),
+        (slack.SlackAPIError("ratelimited"), False),
+        (httpx.ConnectError("down"), False),
+    ],
+)
+def test_revoke_slack_token_says_whether_the_token_is_dead(answer, revoked):
+    with patch.object(slack.SlackClient, "call", side_effect=[answer]) as call:
+        assert slack.revoke_slack_token(slack.SlackClient("xoxp-1")) is revoked
+    call.assert_called_once_with("auth.revoke")

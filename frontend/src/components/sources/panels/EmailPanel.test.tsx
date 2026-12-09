@@ -107,6 +107,18 @@ describe('EmailPanel project field', () => {
   })
 })
 
+describe('EmailPanel without the projects scope', () => {
+  it('lists accounts and offers adding one when projects_list_all is refused', async () => {
+    mockFetchRoutes({
+      ...baseRoutes([imapAccount]),
+      '/mcp/projects_list_all': { json: { jsonrpc: '2.0', id: 1, result: { isError: true, content: [{ text: 'Access denied: projects_list_all' }] } } },
+    })
+    renderWithRouter(<EmailPanel />)
+    await waitFor(() => expect(screen.getByText('Work IMAP')).toBeInTheDocument())
+    expect(screen.getByRole('button', { name: 'Add account' })).toBeInTheDocument()
+  })
+})
+
 describe('EmailPanel create flow', () => {
   it('submits an IMAP account create with the entered fields', async () => {
     const fetchMock = mockFetchRoutes(baseRoutes([]))
@@ -220,6 +232,7 @@ describe('EmailPanel mutate flows', () => {
     const { user } = renderWithRouter(<EmailPanel />)
     await waitFor(() => expect(screen.getByText('Work IMAP')).toBeInTheDocument())
     await user.click(screen.getByRole('button', { name: 'Delete' }))
+    expect(screen.getByRole('dialog')).toHaveTextContent('The mail collected from it is deleted too.')
     await user.click(within(screen.getByRole('dialog')).getByRole('button', { name: 'Delete' }))
     await waitFor(() => {
       const del = fetchMock.mock.calls.find(
@@ -256,6 +269,26 @@ describe('EmailPanel mutate flows', () => {
 })
 
 describe('EmailPanel edit flow', () => {
+  it('clears the project by sending null', async () => {
+    const fetchMock = mockFetchRoutes({
+      ...baseRoutes([{ ...imapAccount, project_id: 7 }]),
+      '/mcp/projects_list_all': { json: { jsonrpc: '2.0', id: 1, result: { content: [{ text: JSON.stringify({ projects: [{ id: 7, title: 'Acme' }], count: 1 }) }] } } },
+    })
+    const { user } = renderWithRouter(<EmailPanel />, { modules: new Set(['teams']) })
+    await waitFor(() => expect(screen.getByText('Work IMAP')).toBeInTheDocument())
+    await user.click(screen.getByRole('button', { name: 'Edit' }))
+    const dialog = await screen.findByRole('dialog')
+    await waitFor(() => expect(within(field(dialog, 'Project')).getByRole('option', { name: /Acme/ })).toBeInTheDocument())
+    await user.selectOptions(field(dialog, 'Project'), '')
+    await user.click(within(dialog).getByRole('button', { name: 'Save' }))
+    await waitFor(() => {
+      const patch = fetchMock.mock.calls.find(
+        ([url, init]) => String(url).includes('/email-accounts/1') && (init as RequestInit)?.method === 'PATCH',
+      )
+      expect(JSON.parse((patch![1] as RequestInit).body as string)).toHaveProperty('project_id', null)
+    })
+  })
+
   it('opens edit with the account type field disabled and omits empty password', async () => {
     const fetchMock = mockFetchRoutes(baseRoutes([imapAccount]))
     const { user } = renderWithRouter(<EmailPanel />)
@@ -273,6 +306,50 @@ describe('EmailPanel edit flow', () => {
     })
   })
 
+  it('sets the SMTP port back to 587 and clears the SMTP server', async () => {
+    const fetchMock = mockFetchRoutes(baseRoutes([{ ...imapAccount, smtp_server: 'smtp.old.com', smtp_port: 465 }]))
+    const { user } = renderWithRouter(<EmailPanel />)
+    await waitFor(() => expect(screen.getByText('Work IMAP')).toBeInTheDocument())
+    await user.click(screen.getByRole('button', { name: 'Edit' }))
+    const dialog = await screen.findByRole('dialog')
+    await user.clear(field(dialog, /SMTP server/))
+    await user.clear(field(dialog, 'SMTP port'))
+    await user.type(field(dialog, 'SMTP port'), '587')
+    await user.click(within(dialog).getByRole('button', { name: 'Save' }))
+    await waitFor(() => {
+      const patch = fetchMock.mock.calls.find(
+        ([url, init]) => String(url).includes('/email-accounts/1') && (init as RequestInit)?.method === 'PATCH',
+      )
+      expect(JSON.parse((patch![1] as RequestInit).body as string)).toMatchObject({ smtp_server: null, smtp_port: 587 })
+    })
+  })
+
+})
+
+describe('IMAP folders', () => {
+  const imapFolders = ['INBOX', 'Archive'].map(name => ({ name, selectable: true, flags: [] }))
+
+  it('lists the server\'s folders when editing, and keeps a saved folder the server no longer has', async () => {
+    mockFetchRoutes({
+      '/email-accounts/test': { json: { status: 'success', message: 'ok', folders: imapFolders } },
+      ...baseRoutes([imapAccount]),
+    })
+    const { user } = renderWithRouter(<EmailPanel />)
+    await user.click(await screen.findByRole('button', { name: 'Edit' }))
+    const dialog = await screen.findByRole('dialog')
+
+    expect(await within(dialog).findByRole('checkbox', { name: 'Archive' })).not.toBeChecked()
+    expect(within(dialog).getByRole('checkbox', { name: 'INBOX' })).toBeChecked()
+    expect(within(dialog).getByRole('checkbox', { name: /Sent.*not found on the server/ })).toBeChecked()
+  })
+
+  it('says a new account syncs only INBOX until a test lists its folders', async () => {
+    mockFetchRoutes(baseRoutes())
+    const { user } = renderWithRouter(<EmailPanel />)
+    await user.click((await screen.findAllByRole('button', { name: /Add account/ }))[0])
+    const dialog = await screen.findByRole('dialog')
+    expect(within(dialog).getByRole('group', { name: 'Folders to sync' })).toHaveTextContent(/only INBOX is synced/)
+  })
 })
 
 describe('EmailPanel edit with teams off', () => {

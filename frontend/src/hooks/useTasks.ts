@@ -62,15 +62,10 @@ export const useTasks = () => {
   }, [mcpCall])
 
   const getTask = useCallback(async (taskId: number): Promise<TodoTask | null> => {
-    const result = await mcpCall<{ success?: boolean; task?: TodoTask; error?: string }[]>('organizer_fetch', {
+    const result = await mcpCall<{ success?: boolean; task?: TodoTask }[]>('organizer_fetch', {
       task_id: taskId,
     })
-    // mcpCall returns array from .map(), unwrap the first element
-    const response = result?.[0]
-    if (response?.error) {
-      throw new Error(response.error)
-    }
-    return response?.task || null
+    return result?.[0]?.task || null
   }, [mcpCall])
 
   const createTask = useCallback(async (data: TodoTaskCreate): Promise<TodoTask> => {

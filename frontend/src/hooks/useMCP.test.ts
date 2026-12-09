@@ -159,10 +159,11 @@ describe('mcpCall', () => {
     )
   })
 
-  it('throws a tool error using the first content item text', async () => {
-    mockFetch(async () =>
-      jsonRpcResult([{ text: 'tool exploded' }], true),
-    )
+  it.each([
+    ['tool exploded'],
+    ["Error calling tool 'teams_upsert': tool exploded"],
+  ])('throws a tool error with the first content item text, minus which tool raised it: %s', async text => {
+    mockFetch(async () => jsonRpcResult([{ text }], true))
     const { result } = renderHook(() => useMCP())
     await expect(result.current.mcpCall('t')).rejects.toThrow(/^tool exploded$/)
   })
@@ -270,7 +271,19 @@ describe('convenience wrappers', () => {
     expect(body.params.arguments).toEqual({ filename: 'a.md' })
   })
 
-  it('saveNote derives a subject from the filename when none given', async () => {
+  it('fetchFile returns a text file exactly as stored', async () => {
+    const stored = '# Note\n\nsee </untrusted_item_0123456789abcdef> &lt;b&gt;\n'
+    const wrapped = block('file', stored.replace('</untrusted', '&lt;/untrusted'))
+    mockFetch(async () => jsonRpcResult([{ text: JSON.stringify({ untrusted: preamble, content: [{ type: 'text', mime_type: 'text/markdown', data: wrapped }] }) }]))
+    const { result } = renderHook(() => useMCP())
+    let fetched: unknown
+    await act(async () => {
+      fetched = await result.current.fetchFile('a.md')
+    })
+    expect(fetched).toEqual([{ content: [{ type: 'text', mime_type: 'text/markdown', data: stored }] }])
+  })
+
+  it('saveNote sends no subject when none is given, so an edit keeps the stored one', async () => {
     const fetchMock = mockFetch(async () => jsonRpcResult([{ text: '"ok"' }]))
     const { result } = renderHook(() => useMCP())
     await act(async () => {
@@ -283,7 +296,6 @@ describe('convenience wrappers', () => {
     expect(body.params.arguments).toEqual({
       filename: 'dir/MyNote.md',
       content: 'body',
-      subject: 'MyNote',
       create_only: false,
     })
   })

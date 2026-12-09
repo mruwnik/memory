@@ -1,6 +1,6 @@
 import { useCallback } from 'react'
 import { SERVER_URL, useAuth } from './useAuth'
-import { apiError } from './apiError'
+import { apiError, apiJson } from './apiError'
 
 export type SettingSource = 'env' | 'ui' | 'default'
 
@@ -54,11 +54,7 @@ const bootId = async (): Promise<string | null> => {
 export const useSettings = () => {
   const { apiCall } = useAuth()
 
-  const getSettings = useCallback(async (): Promise<SettingsState> => {
-    const response = await apiCall('/api/settings')
-    if (!response.ok) throw await apiError(response, 'Failed to load settings')
-    return response.json()
-  }, [apiCall])
+  const getSettings = useCallback(() => apiJson<SettingsState>(apiCall, '/api/settings', 'Failed to load settings'), [apiCall])
 
   /** A null value clears the UI value, back to the default. */
   const updateSettings = useCallback(async (values: Record<string, unknown>): Promise<SettingsState> => {

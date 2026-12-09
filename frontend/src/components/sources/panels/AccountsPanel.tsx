@@ -8,6 +8,11 @@ import { useAuth } from '@/hooks/useAuth'
 import { GoogleSetupInstructions } from './GoogleSetupInstructions'
 
 /** Both providers' accounts, or only one's where a page is about that provider. */
+// Repos, their milestone projects and the account's project trackers cascade with it; collected items only lose their repo link.
+const githubDeleteConsequence = (repos: number) => (repos
+  ? `Its ${repos} tracked ${repos === 1 ? 'repo' : 'repos'}, the projects made from their milestones and its project trackers are deleted. Issues and pull requests already collected stay.`
+  : 'Its project trackers are deleted. Issues and pull requests already collected stay.')
+
 export const AccountsPanel = ({ provider }: { provider?: 'github' | 'google' }) => {
   const {
     listGithubAccounts, createGithubAccount, updateGithubAccount, deleteGithubAccount, validateGithubAccount,
@@ -31,7 +36,7 @@ export const AccountsPanel = ({ provider }: { provider?: 'github' | 'google' }) 
   const [selectedScopes, setSelectedScopes] = useState<string[]>(['drive', 'calendar', 'gmail_read', 'gmail_send'])
   const [reauthorizingAccountId, setReauthorizingAccountId] = useState<number | null>(null)
   const [validations, setValidations] = useState<Record<number, { status: string; message: string }>>({})
-  const { run, notice } = useActionNotice()
+  const { run, notice } = useActionNotice({ floating: true })
   const [googleWait, setGoogleWait] = useState<'waiting' | 'timeout' | null>(null)
   const [blockedGoogleUrl, setBlockedGoogleUrl] = useState<string | null>(null)
 
@@ -204,6 +209,7 @@ export const AccountsPanel = ({ provider }: { provider?: 'github' | 'google' }) 
                   onToggleActive={() => handleToggleGithubActive(account)}
                   onEdit={() => setEditingGithubAccount(account)}
                   onDelete={() => handleDeleteGithubAccount(account.id)}
+                  deleteConsequence={githubDeleteConsequence(account.repos.length)}
                   additionalActions={
                     <Button size="sm" onClick={() => handleValidateGithubAccount(account.id)}>Validate</Button>
                   }
@@ -255,7 +261,7 @@ export const AccountsPanel = ({ provider }: { provider?: 'github' | 'google' }) 
                   ]} />
                   <div className="flex flex-wrap gap-2">
                     {uploadButton('Replace config')}
-                    <ConfirmButton confirm="Delete the Google OAuth configuration?" onConfirm={handleDeleteConfig}>Delete config</ConfirmButton>
+                    <ConfirmButton confirm="Delete the Google OAuth configuration? Connected Google accounts can no longer renew their access, so Gmail, Calendar and Drive stop syncing, and no account can connect until a new configuration is uploaded." onConfirm={handleDeleteConfig}>Delete config</ConfirmButton>
                   </div>
                 </div>
               </Disclosure>
@@ -277,7 +283,7 @@ export const AccountsPanel = ({ provider }: { provider?: 'github' | 'google' }) 
                       meta={[account.email, `Last sync: ${formatRelativeTime(account.last_sync_at)}`]}
                       actions={<>
                         <Button size="sm" onClick={() => handleReauthorizeGoogle(account.id)}>Re-authorize</Button>
-                        <ConfirmButton confirm={`Disconnect ${account.email}?`} onConfirm={() => handleDeleteGoogleAccount(account.id)}>Disconnect</ConfirmButton>
+                        <ConfirmButton confirm={`Disconnect ${account.email}? Its Drive folders are removed and Google calendars linked to it stop syncing. Documents already collected stay.`} onConfirm={() => handleDeleteGoogleAccount(account.id)}>Disconnect</ConfirmButton>
                       </>}
                     >
                       <SyncFailure status={account} />

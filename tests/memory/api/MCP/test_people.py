@@ -17,8 +17,8 @@ from memory.api.MCP.servers.people import (
     tidbit_update,
     upsert,
 )
-from memory.common.db import connection as db_connection
-from memory.common.people_merge import REPOINTED_PERSON_COLUMNS
+from memory.agents.mcp_client import RUN_CLAIM
+from memory.common.people_merge import REPOINTED_PERSON_COLUMNS, merge_people
 from memory.common.db.models import (
     Base,
     BeeperAccount,
@@ -42,16 +42,6 @@ from tests.conftest import in_block, make_source_item, mcp_auth_context, unwrapp
 def get_fn(tool):
     """Extract underlying function from FunctionTool if wrapped, else return as-is."""
     return getattr(tool, "fn", tool)
-
-
-@pytest.fixture(autouse=True)
-def reset_db_cache():
-    """Reset the cached database engine between tests."""
-    db_connection._engine = None
-    db_connection._session_factory = None
-    yield
-    db_connection._engine = None
-    db_connection._session_factory = None
 
 
 @pytest.fixture
@@ -204,6 +194,33 @@ async def test_upsert_create_success(db_session, admin_session):
     call_kwargs = mock_celery.send_task.call_args[1]
     assert call_kwargs["kwargs"]["content"] == "A new friend."
     assert call_kwargs["kwargs"]["tags"] == ["friend"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "change",
+    [
+        lambda user: {"user_id": user.id},
+        lambda user: {"clear_user_id": True},
+        lambda user: {"contact_info": {"email": "someone@example.com"}},
+        lambda user: {"display_name": "Someone Else"},
+        lambda user: {"aliases": ["someone"]},
+    ],
+    ids=["link-user", "unlink-user", "email", "display-name", "aliases"],
+)
+async def test_an_admins_run_cannot_change_who_a_person_is(db_session, admin_session, regular_user, sample_people, change):
+    # A Person's user link and identity fields decide who sees what, and a run's input may be anyone's content.
+    with mcp_auth_context(admin_session.token, claims={RUN_CLAIM: "run-1"}):
+        with pytest.raises(PermissionError):
+            await get_fn(upsert)(identifier="alice_chen", **change(regular_user))
+
+
+@pytest.mark.asyncio
+async def test_an_admins_run_still_updates_a_persons_other_details(db_session, admin_session, sample_people):
+    with mcp_auth_context(admin_session.token, claims={RUN_CLAIM: "run-1"}):
+        result = await get_fn(upsert)(identifier="alice_chen", contact_info={"phone": "555-9999"})
+
+    assert result["status"] == "updated"
 
 
 @pytest.mark.asyncio
@@ -824,6 +841,42 @@ async def test_tidbit_list_for_person(db_session, admin_session, sample_people):
     assert len(result) == 2
 
 
+def tidbit(person, content, creator):
+    return PersonTidbit(
+        person_id=person.id,
+        content=content,
+        tidbit_type="note",
+        creator_id=creator.id,
+        modality="text",
+        sha256=create_content_hash(content),
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "limit, offset, expected",
+    [(2, 0, ["mine 2", "mine 1"]), (1, 0, ["mine 2"]), (1, 1, ["mine 1"]), (2, 2, [])],
+)
+async def test_tidbit_list_pages_through_only_readable_tidbits(
+    db_session, user_session, regular_user, admin_user, sample_people, limit, offset, expected
+):
+    alice = db_session.query(Person).filter(Person.identifier == "alice_chen").one()
+    # The newest tidbits are ones the caller can't read, ahead of their own.
+    for t in [tidbit(alice, "mine 1", regular_user), tidbit(alice, "mine 2", regular_user)] + [
+        tidbit(alice, f"hidden {n}", admin_user) for n in range(3)
+    ]:
+        db_session.add(t)
+        db_session.flush()
+    db_session.commit()
+
+    with mcp_auth_context(user_session.token):
+        result = unwrapped(
+            await get_fn(tidbit_list)(identifier="alice_chen", limit=limit, offset=offset)
+        )["tidbits"]
+
+    assert [t["content"] for t in result] == expected
+
+
 # =============================================================================
 # Tests for tidbit_update
 # =============================================================================
@@ -856,6 +909,26 @@ async def test_tidbit_update_as_creator(db_session, admin_session, sample_people
     updated = db_session.get(PersonTidbit, tidbit_id)
     assert updated.content == "Updated content"
     assert "updated-tag" in updated.tags
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "updates",
+    [{"content": "Updated content"}, {"tags": ["updated-tag"]}, {"tidbit_type": "preference"}],
+)
+async def test_tidbit_update_reembeds_what_its_chunk_and_payload_carry(
+    db_session, admin_session, sample_people, updates
+):
+    alice = db_session.query(Person).filter(Person.identifier == "alice_chen").first()
+    tidbit = alice.tidbits[0]
+    tidbit.embed_status = "STORED"
+    db_session.commit()
+
+    with mcp_auth_context(admin_session.token):
+        await get_fn(tidbit_update)(tidbit_id=tidbit.id, **updates)
+
+    db_session.expire_all()
+    assert db_session.get(PersonTidbit, tidbit.id).embed_status == "RAW"
 
 
 @pytest.mark.asyncio
@@ -1023,6 +1096,25 @@ async def test_merge_people(db_session, admin_session, sample_people):
     primary = db_session.query(Person).filter(Person.identifier == "alice_chen").first()
     assert "alice_duplicate" in primary.aliases
     assert "twitter" in primary.contact_info
+
+
+def test_merge_people_marks_moved_items_payloads_stale(db_session):
+    primary, secondary, other = (Person(identifier=f"p{i}", display_name=f"P {i}") for i in range(3))
+    db_session.add_all([primary, secondary, other])
+    moved, shared, untouched = (make_source_item(db_session, n) for n in range(3))
+    moved.people = [secondary]
+    shared.people = [primary, secondary]
+    untouched.people = [other]
+    db_session.commit()
+    for item in (moved, shared, untouched):
+        item.access_payload_stale = False
+    db_session.commit()
+
+    merge_people(db_session, primary, [secondary])
+    db_session.commit()
+
+    db_session.expire_all()
+    assert [i.access_payload_stale for i in (moved, shared, untouched)] == [True, True, False]
 
 
 @pytest.mark.asyncio

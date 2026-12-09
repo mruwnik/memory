@@ -51,7 +51,7 @@ export const NotesSyncSettings = () => {
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState<string | null>(null)
   const [busy, setBusy] = useState(false)
-  const { run, notice } = useActionNotice()
+  const { run, notice } = useActionNotice({ floating: true })
   const load = useCallback(async () => {
     setError(null)
     setLoading(true)

@@ -48,6 +48,24 @@ class GithubQueryError(Exception):
     """GitHub answered a query with errors instead of the data asked for."""
 
 
+class GithubRateLimited(GithubQueryError):
+    def __init__(self, reset_in: float):
+        self.reset_in = reset_in
+        super().__init__(f"GitHub rate limit reached; it resets in {reset_in:.0f}s")
+
+
+def graphql_rate_limited(response: requests.Response) -> bool:
+    """Whether GitHub refused a GraphQL request for a spent budget: a 403 with none
+    remaining, or an answer whose errors say RATE_LIMITED (GitHub sends both)."""
+    if response.status_code == 403:
+        return response.headers.get(RATE_LIMIT_REMAINING_HEADER) == "0"
+    try:
+        errors = response.json().get("errors") or []
+    except ValueError:
+        return False
+    return any(e.get("type") == "RATE_LIMITED" for e in errors)
+
+
 def join_words(words: list[str]) -> str:
     return " and ".join(filter(None, [", ".join(words[:-1]), *words[-1:]]))
 
@@ -138,8 +156,11 @@ def grantable(path: list[str | int]) -> bool:
 class GithubClientCore:
     """Base client with authentication and core API methods."""
 
-    def __init__(self, credentials: GithubCredentials):
+    def __init__(self, credentials: GithubCredentials, max_rate_limit_wait: float = 0):
         self.credentials = credentials
+        # API callers keep the default 0: a sleep there holds a request (and
+        # often a DB transaction) until GitHub's hourly reset. Workers opt in.
+        self.max_rate_limit_wait = max_rate_limit_wait
         self.session = requests.Session()
         # Paths of fields GitHub withheld from queries it otherwise answered.
         self.unreadable: list[list[str | int]] = []
@@ -229,8 +250,8 @@ class GithubClientCore:
             payload["variables"] = variables
 
         max_rate_limit_retries = 3
-        response = None
-        for attempt in range(max_rate_limit_retries + 1):
+        attempt = 0
+        while True:
             try:
                 response = self.session.post(
                     GITHUB_GRAPHQL_URL,
@@ -242,33 +263,20 @@ class GithubClientCore:
                 logger.warning(f"Failed {op}: {e}")
                 return None, None
 
-            # Handle rate limit errors (403) with retry
-            if response.status_code != 403:
+            if not graphql_rate_limited(response):
                 response.raise_for_status()
                 self._handle_rate_limit(response)
                 break
 
-            remaining = response.headers.get(RATE_LIMIT_REMAINING_HEADER)
-            if remaining is None or int(remaining) != 0:
-                response.raise_for_status()
-                self._handle_rate_limit(response)
-                break
-
-            if attempt >= max_rate_limit_retries:
-                continue  # Will fall through to else block
-
-            reset_time = int(response.headers.get(RATE_LIMIT_RESET_HEADER, 0))
-            sleep_time = max(reset_time - time.time(), 0) + 1
+            sleep_time = self.rate_limit_reset_wait(response)
+            if sleep_time > self.max_rate_limit_wait or attempt >= max_rate_limit_retries:
+                raise GithubRateLimited(sleep_time)
+            attempt += 1
             logger.warning(
                 f"GitHub rate limited, sleeping for {sleep_time}s "
-                f"(attempt {attempt + 1}/{max_rate_limit_retries})"
+                f"(attempt {attempt}/{max_rate_limit_retries})"
             )
             time.sleep(sleep_time)
-        else:
-            # All retries exhausted (only reachable if we hit rate limit every time)
-            op = operation_name or "GraphQL request"
-            logger.warning(f"{op} failed: rate limit exhausted after {max_rate_limit_retries} retries")
-            return None, None
 
         result = response.json()
         data = result.get("data")
@@ -354,14 +362,21 @@ class GithubClientCore:
         # Unreachable - loop always returns or raises, but needed for type checker
         raise RuntimeError("Failed to fetch GitHub token")
 
+    def rate_limit_reset_wait(self, response: requests.Response) -> float:
+        reset_time = int(response.headers.get(RATE_LIMIT_RESET_HEADER, 0))
+        return max(reset_time - time.time(), 0) + 1
+
     def _handle_rate_limit(self, response: requests.Response) -> None:
-        """Check rate limits and sleep if necessary."""
+        """Wait for the rate-limit reset when the budget is low and the wait is within ours."""
         remaining = int(response.headers.get(RATE_LIMIT_REMAINING_HEADER, 100))
-        if remaining < MIN_RATE_LIMIT_REMAINING:
-            reset_time = int(response.headers.get(RATE_LIMIT_RESET_HEADER, 0))
-            sleep_time = max(reset_time - time.time(), 0) + 1
-            logger.warning(f"Rate limit low ({remaining}), sleeping for {sleep_time}s")
-            time.sleep(sleep_time)
+        if remaining >= MIN_RATE_LIMIT_REMAINING:
+            return
+        sleep_time = self.rate_limit_reset_wait(response)
+        if sleep_time > self.max_rate_limit_wait:
+            logger.warning(f"Rate limit low ({remaining}), reset in {sleep_time:.0f}s; not waiting")
+            return
+        logger.warning(f"Rate limit low ({remaining}), sleeping for {sleep_time:.0f}s")
+        time.sleep(sleep_time)
 
     def get_authenticated_user(self) -> dict[str, Any]:
         """Get information about the authenticated user."""

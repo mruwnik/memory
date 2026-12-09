@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { useBeeper, BeeperAccount, BeeperNetwork, BeeperServer, BeeperSetup as SetupState, BeeperSetupStep, BeeperVerification, BeeperVerificationAction } from '@/hooks/useBeeper'
 import { Button, Checkbox, Field, FormActions, Hint, Input, List, Modal, Notice, Row, Select, useSubmit } from '@/components/shared/ui'
 
@@ -20,6 +20,32 @@ const FINISHED = ['done', 'cancelled', 'error']
 type AvailableAction = 'accept' | 'cancel' | 'qr.confirmScanned' | 'sas.start' | 'sas.confirm'
 
 const can = (verification: BeeperVerification, action: AvailableAction) => verification.available_actions.includes(action)
+
+type Phase = 'idle' | 'waiting' | 'accept' | 'show' | 'emoji'
+
+const phaseOf = (verification: BeeperVerification | null): Phase => {
+  if (!verification || FINISHED.includes(verification.state) || verification.error_code) return 'idle'
+  if (verification.sas_emojis) return 'emoji'
+  if (can(verification, 'accept')) return 'accept'
+  if (can(verification, 'sas.start')) return 'show'
+  return 'waiting'
+}
+
+const otherDeviceOf = (verification: BeeperVerification | null) => verification?.other_device_name || 'your other Beeper device'
+
+// Verification moves on from polls, not from anything the user did here, so each change is spoken.
+const announcement = (step: Step, verification: BeeperVerification | null) => {
+  if (step === 'done') return 'Verified. This device can read your encrypted chats.'
+  if (step !== 'verify') return ''
+  const device = otherDeviceOf(verification)
+  return {
+    idle: '',
+    waiting: `Waiting for ${device} to accept the verification request.`,
+    accept: `${device} asked to verify this device.`,
+    show: `${device} accepted. Show the emoji to compare them.`,
+    emoji: 'Emoji are showing. Compare them with your Beeper app.',
+  }[phaseOf(verification)]
+}
 
 export const CloudNote = () => (
   <Notice tone="info">
@@ -72,6 +98,7 @@ export const BeeperSetup = ({ account: initial, onClose }: BeeperSetupProps) => 
     <Modal title={initial ? `Sign in to ${initial.name || initial.server_url}` : 'Add Beeper account'} onClose={onClose}>
       <div className="space-y-4">
         <Hint>Step {steps.indexOf(step) + 1} of {steps.length}: {STEPS[step]}</Hint>
+        <div role="status" className="sr-only">{announcement(step, verification)}</div>
         {action.error && <Notice tone="error">{action.error}</Notice>}
         {step === 'server' && <ServerStep busy={action.busy} onSubmit={handleCreate} onCancel={onClose} />}
         {step === 'email' && account && <EmailStep key={account.id} initial={account.email ?? ''} busy={action.busy} onSubmit={handleEmail} />}
@@ -97,19 +124,27 @@ const ServerStep = ({ busy, onSubmit, onCancel }: {
   const [name, setName] = useState('')
   const [collect, setCollect] = useState(true)
 
-  useEffect(() => {
+  const load = () => {
+    setServers(null)
     listServers()
       .then(list => {
         setServers(list)
         setServerUrl(list.find(s => !s.in_use)?.url ?? '')
       })
       .catch(e => setServers(e instanceof Error ? e : new Error(String(e))))
-  }, [listServers])
+  }
+  useEffect(load, [listServers])
 
   if (servers === null) return <Hint>Loading Beeper Servers...</Hint>
-  if (servers instanceof Error) return <Notice tone="error">{servers.message}</Notice>
-  if (servers.length === 0) {
-    return <Notice tone="warning">No Beeper Server is set up. Ask an admin to run one and add its URL to BEEPER_SERVER_URLS.</Notice>
+  if (servers instanceof Error || servers.length === 0) {
+    return (
+      <div className="space-y-4">
+        {servers instanceof Error
+          ? <Notice tone="error" onRetry={load}>{servers.message}</Notice>
+          : <Notice tone="warning" onRetry={load}>No Beeper Server is set up. Ask an admin to run one and add its URL to BEEPER_SERVER_URLS.</Notice>}
+        <FormActions><Button onClick={onCancel}>Cancel</Button></FormActions>
+      </div>
+    )
   }
 
   const submit = (e: React.FormEvent) => {
@@ -169,7 +204,7 @@ const CodeStep = ({ email, busy, onSubmit, onChangeEmail }: {
         <Input type="text" autoFocus autoComplete="one-time-code" value={code} onChange={e => setCode(e.target.value)} required />
       </Field>
       <FormActions>
-        <Button onClick={onChangeEmail} disabled={busy}>Send a new code</Button>
+        <Button onClick={onChangeEmail} disabled={busy}>Change email or resend</Button>
         <Button variant="primary" type="submit" disabled={busy}>{busy ? 'Signing in...' : 'Sign in'}</Button>
       </FormActions>
     </form>
@@ -187,30 +222,55 @@ const VerifyStep = ({ account, verification, onSetup }: {
   const [confirmed, setConfirmed] = useState(false)
   const [pollError, setPollError] = useState<string | null>(null)
   const action = useSubmit()
+  // Bumped around every action, so a poll asked before it can't put the older state back.
+  const actions = useRef(0)
+  const focusTarget = useRef<HTMLElement | null>(null)
+  const setFocusTarget = (el: HTMLElement | null) => { focusTarget.current = el }
+  const phase = phaseOf(verification)
+
+  // Each phase swaps out the button that had focus.
+  useEffect(() => {
+    if (!useKey) focusTarget.current?.focus()
+  }, [phase, useKey])
 
   // The other device answers in the Beeper app, so its moves only show up by asking the Server.
   useEffect(() => {
-    const poll = () => getSetup(account.id)
-      .then(setup => { setPollError(null); onSetup(setup) })
-      .catch(e => setPollError(e instanceof Error ? e.message : String(e)))
+    const poll = () => {
+      const asked = actions.current
+      return getSetup(account.id)
+        .then(setup => {
+          setPollError(null)
+          if (asked === actions.current) onSetup(setup)
+        })
+        .catch(e => setPollError(e instanceof Error ? e.message : String(e)))
+    }
     poll()
     const timer = setInterval(poll, POLL_MS)
     return () => clearInterval(timer)
     // onSetup only sets state, so a new identity each render needn't restart the poll.
   }, [account.id, getSetup])
 
+  const applyAction = async (request: Promise<SetupState>) => {
+    actions.current += 1
+    try {
+      onSetup(await request)
+    } finally {
+      actions.current += 1
+    }
+  }
+
   const act = (name: BeeperVerificationAction) => action.submit(async () => {
-    onSetup(await verificationAction(account.id, verification!.id, name))
+    await applyAction(verificationAction(account.id, verification!.id, name))
     if (name === 'sas-confirm') setConfirmed(true)
   })
   const start = () => action.submit(async () => {
     setConfirmed(false)
-    onSetup(await startVerification(account.id))
+    await applyAction(startVerification(account.id))
   })
   const submitKey = (e: React.FormEvent) => {
     e.preventDefault()
     action.submit(async () => {
-      onSetup(await sendRecoveryKey(account.id, recoveryKey.trim()))
+      await applyAction(sendRecoveryKey(account.id, recoveryKey.trim()))
       setRecoveryKey('')
     })
   }
@@ -235,11 +295,10 @@ const VerifyStep = ({ account, verification, onSetup }: {
     )
   }
 
-  const active = verification && !FINISHED.includes(verification.state) && !verification.error_code
   const keyLink = <Button variant="link" onClick={() => setUseKey(true)}>Use recovery key instead</Button>
-  const otherDevice = verification?.other_device_name || 'your other Beeper device'
+  const otherDevice = otherDeviceOf(verification)
 
-  if (!active) {
+  if (phase === 'idle' || !verification) {
     return (
       <div className="space-y-4">
         {errors}
@@ -250,27 +309,27 @@ const VerifyStep = ({ account, verification, onSetup }: {
         </p>
         <FormActions className="items-center justify-between">
           {keyLink}
-          <Button variant="primary" onClick={start} disabled={action.busy}>{action.busy ? 'Starting...' : 'Start verification'}</Button>
+          <Button ref={setFocusTarget} variant="primary" onClick={start} disabled={action.busy}>{action.busy ? 'Starting...' : 'Start verification'}</Button>
         </FormActions>
       </div>
     )
   }
 
-  if (verification.sas_emojis) {
-    const emojis = verification.sas_emojis.split(/\s+/).filter(Boolean)
+  if (phase === 'emoji') {
+    const emojis = (verification.sas_emojis ?? '').split(/\s+/).filter(Boolean)
     return (
       <div className="space-y-4">
         {errors}
         <ul aria-label="Verification emoji" className="flex flex-wrap justify-center gap-4 py-2">
           {emojis.map((emoji, i) => <li key={i} className="text-5xl leading-none">{emoji}</li>)}
         </ul>
-        <p className="text-base font-medium text-slate-800 text-center">
+        <p ref={setFocusTarget} tabIndex={-1} className="text-base font-medium text-slate-800 text-center outline-none">
           Check these match the emoji in your Beeper app, then tap “They match” there and here.
         </p>
         {confirmed && <Notice tone="info">Waiting for {otherDevice} to confirm too...</Notice>}
         <FormActions>
           <Button onClick={() => act('cancel')} disabled={action.busy}>Cancel</Button>
-          {can(verification, 'sas.confirm') && <Button variant="primary" onClick={() => act('sas-confirm')} disabled={action.busy || confirmed}>They match</Button>}
+          {can(verification, 'sas.confirm') && <Button ref={setFocusTarget} variant="primary" onClick={() => act('sas-confirm')} disabled={action.busy || confirmed}>They match</Button>}
         </FormActions>
       </div>
     )
@@ -279,17 +338,17 @@ const VerifyStep = ({ account, verification, onSetup }: {
   return (
     <div className="space-y-4">
       {errors}
-      {can(verification, 'accept')
+      {phase === 'accept'
         ? <p className="text-sm text-slate-700">{otherDevice} asked to verify this device. Accept to compare emoji.</p>
-        : can(verification, 'sas.start')
+        : phase === 'show'
           ? <p className="text-sm text-slate-700">{otherDevice} accepted. Show the emoji to compare them.</p>
-          : <p className="text-sm text-slate-700" role="status">Open Beeper on {otherDevice} and accept the verification request. This updates by itself.</p>}
+          : <p ref={setFocusTarget} tabIndex={-1} className="text-sm text-slate-700 outline-none">Open Beeper on {otherDevice} and accept the verification request. This updates by itself.</p>}
       <FormActions className="items-center justify-between">
         {keyLink}
         <div className="flex flex-wrap gap-2">
           <Button onClick={() => act('cancel')} disabled={action.busy}>Cancel</Button>
-          {can(verification, 'accept') && <Button variant="primary" onClick={() => act('accept')} disabled={action.busy}>Accept</Button>}
-          {can(verification, 'sas.start') && <Button variant="primary" onClick={() => act('sas-start')} disabled={action.busy}>Show emoji</Button>}
+          {phase === 'accept' && <Button ref={setFocusTarget} variant="primary" onClick={() => act('accept')} disabled={action.busy}>Accept</Button>}
+          {phase === 'show' && <Button ref={setFocusTarget} variant="primary" onClick={() => act('sas-start')} disabled={action.busy}>Show emoji</Button>}
         </div>
       </FormActions>
     </div>

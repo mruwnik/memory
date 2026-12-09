@@ -169,3 +169,21 @@ def regular_client(app_client, db_session, user):
 
     app.dependency_overrides.clear()
     app.dependency_overrides.update(saved)
+
+
+@pytest.fixture(autouse=True)
+def revoked_tokens():
+    """Provider tokens the API asked to have revoked, instead of calling out;
+    set .ok to False to have the provider refuse."""
+    revoked = []
+
+    class Revoke:
+        ok = True
+
+        def __call__(self, client_or_token):
+            revoked.append(getattr(client_or_token, "access_token", client_or_token))
+            return self.ok
+
+    revoke = Revoke()
+    with patch("memory.api.slack.revoke_slack_token", revoke), patch("memory.api.google_drive.revoke_google_token", revoke):
+        yield revoke, revoked

@@ -7,14 +7,18 @@ from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
 from memory.api.auth import (
-    assert_project_membership,
+    assert_can_place,
     get_interactive_user,
+    apply_set_fields,
+    delete_user_account,
     get_user_account,
-    resolve_user_filter,
+    list_user_accounts,
+    placement_checked,
 )
 from memory.api.llm_keys import LLMKeyInput, LLMKeyView, apply_llm_key, llm_key_view
 from memory.api.sync_status import SyncStatusResponse, sync_status_fields
 from memory.common.access_control import has_admin_scope
+from memory.common.calendar import MAX_SYNC_WINDOW_DAYS
 from memory.common.celery_app import SYNC_CALENDAR_ACCOUNT, app as celery_app
 from memory.common.db.connection import get_session
 from memory.common.db.models import User
@@ -106,8 +110,8 @@ class CalendarAccountCreate(BaseModel):
     calendar_ids: list[str] = []
     tags: list[str] = []
     check_interval: int = Field(15, ge=1, description="Minutes between syncs")
-    days_back: int = 30
-    sync_future_days: int = 90
+    days_back: int = Field(30, ge=0, le=MAX_SYNC_WINDOW_DAYS)
+    sync_future_days: int = Field(90, ge=0, le=MAX_SYNC_WINDOW_DAYS)
     # Access control
     project_id: int | None = None
     sensitivity: Literal["public", "basic", "internal", "confidential"] = "basic"
@@ -123,8 +127,8 @@ class CalendarAccountUpdate(BaseModel):
     calendar_ids: list[str] | None = None
     tags: list[str] | None = None
     check_interval: int | None = Field(None, ge=1)
-    days_back: int | None = None
-    sync_future_days: int | None = None
+    days_back: int | None = Field(None, ge=0, le=MAX_SYNC_WINDOW_DAYS)
+    sync_future_days: int | None = Field(None, ge=0, le=MAX_SYNC_WINDOW_DAYS)
     active: bool | None = None
     # Access control
     project_id: int | None = None
@@ -204,12 +208,7 @@ def list_accounts(
     db: Session = Depends(get_session),
 ) -> list[CalendarAccountResponse]:
     """List calendar accounts. Admins can view any user's accounts or all accounts."""
-    resolved_user_id = resolve_user_filter(user_id, user, db)
-    query = db.query(CalendarAccount)
-    if resolved_user_id is not None:
-        query = query.filter(CalendarAccount.user_id == resolved_user_id)
-
-    accounts = query.all()
+    accounts = list_user_accounts(db, CalendarAccount, user_id, user)
     return [account_to_response(account, db, user) for account in accounts]
 
 
@@ -246,8 +245,7 @@ def create_account(
         if not google_account or google_account.user_id != user.id:
             raise HTTPException(status_code=400, detail="Google account not found")
 
-    # Block non-admins from tagging accounts into projects they aren't in.
-    assert_project_membership(db, user, data.project_id)
+    assert_can_place(db, user, data.project_id, data.sensitivity)
 
     account = CalendarAccount(
         user_id=user.id,
@@ -294,17 +292,11 @@ def update_account(
     """Update a calendar account."""
     account = get_user_account(db, CalendarAccount, account_id, user)
 
-    if updates.name is not None:
-        account.name = updates.name
     if updates.caldav_url is not None:
         _validate_caldav_url(updates.caldav_url)
-        account.caldav_url = updates.caldav_url
-    if updates.caldav_username is not None:
-        _validate_caldav_credential(updates.caldav_username, "caldav_username")
-        account.caldav_username = updates.caldav_username
-    if updates.caldav_password is not None:
-        _validate_caldav_credential(updates.caldav_password, "caldav_password")
-        account.caldav_password = updates.caldav_password
+    for credential in ("caldav_username", "caldav_password"):
+        if (value := getattr(updates, credential)) is not None:
+            _validate_caldav_credential(value, credential)
     if updates.google_account_id is not None:
         # Verify the Google account exists AND belongs to the caller (or admin)
         google_account = db.get(GoogleAccount, updates.google_account_id)
@@ -314,23 +306,17 @@ def update_account(
         ):
             raise HTTPException(status_code=400, detail="Google account not found")
         account.google_account_id = updates.google_account_id
-    if updates.calendar_ids is not None:
-        account.calendar_ids = updates.calendar_ids
-    if updates.tags is not None:
-        account.tags = updates.tags
-    if updates.check_interval is not None:
-        account.check_interval = updates.check_interval
-    if updates.days_back is not None:
-        account.days_back = updates.days_back
-    if updates.sync_future_days is not None:
-        account.sync_future_days = updates.sync_future_days
-    if updates.active is not None:
-        account.active = updates.active
-    if updates.project_id is not None:
-        assert_project_membership(db, user, updates.project_id)
-        account.project_id = updates.project_id
-    if updates.sensitivity is not None:
-        account.sensitivity = updates.sensitivity
+    apply_set_fields(
+        account,
+        updates,
+        ("name", "caldav_url", "caldav_username", "caldav_password", "calendar_ids",
+         "tags", "check_interval", "days_back", "sync_future_days", "active"),
+    )
+    with placement_checked(db, user, [[account]]):
+        if "project_id" in updates.model_fields_set:
+            account.project_id = updates.project_id
+        if updates.sensitivity is not None:
+            account.sensitivity = updates.sensitivity
     apply_llm_key(db, user, account, updates.llm_key)
 
     db.commit()
@@ -346,12 +332,7 @@ def delete_account(
     db: Session = Depends(get_session),
 ) -> dict[str, str]:
     """Delete a calendar account."""
-    account = get_user_account(db, CalendarAccount, account_id, user)
-
-    db.delete(account)
-    db.commit()
-
-    return {"status": "deleted"}
+    return delete_user_account(db, CalendarAccount, account_id, user)
 
 
 @router.post("/{account_id}/sync")

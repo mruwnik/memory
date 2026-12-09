@@ -1,6 +1,8 @@
-import { useState, type ComponentProps, type RefObject } from 'react'
+import { useCallback, useEffect, useRef, useState, type ComponentProps, type RefObject } from 'react'
 import type { EmailAccountTestResult, PushHealth, SyncStatus } from '../../hooks/useSources'
 import { useModule } from '@/hooks/useModule'
+import { useProjects, type Project } from '@/hooks/useProjects'
+import { MCPError } from '@/hooks/useMCP'
 import { formatUserDate, formatUserDateTime } from '@/utils/timezones'
 import { Badge, Button, ConfirmButton, Field, FieldRow, FormActions, Input, Modal, Notice, Row, RowError, Select, Fieldset, NewTabLink } from '@/components/shared/ui'
 
@@ -108,23 +110,66 @@ export const PauseButton = ({ active, onClick, disabled }: { active: boolean; on
   <Button size="sm" onClick={onClick} disabled={disabled}>{active ? 'Pause' : 'Resume'}</Button>
 )
 
+const SETTLE_MS = 600
+
+/**
+ * A row setting saved from a native select once the user settles on it. Arrow keys on a closed
+ * select fire a change per option passed, and each save is an access change, so only the value
+ * left for SETTLE_MS, or held when focus leaves, is committed. A failed save shows the stored value again.
+ */
+const useSettled = <T,>(value: T, commit: (value: T) => unknown) => {
+  const [draft, setDraft] = useState(value)
+  const timer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined)
+  const latest = useRef({ draft: value, value, commit })
+  latest.current = { ...latest.current, value, commit }
+
+  useEffect(() => {
+    if (timer.current === undefined) setDraft(value)
+  }, [value])
+
+  const flush = () => {
+    if (timer.current === undefined) return
+    clearTimeout(timer.current)
+    timer.current = undefined
+    const { draft, value, commit } = latest.current
+    if (draft === value) return
+    // Callers report failure either by rejecting or, through useSubmit, by resolving false.
+    const reset = () => setDraft(latest.current.value)
+    Promise.resolve(commit(draft)).then(ok => { if (ok === false) reset() }, reset)
+  }
+  useEffect(() => flush, [])
+
+  const change = (next: T) => {
+    setDraft(next)
+    latest.current.draft = next
+    clearTimeout(timer.current)
+    timer.current = setTimeout(flush, SETTLE_MS)
+  }
+  return { draft, change, flush }
+}
+
 const COLLECT_CHOICES = { inherit: null, collect: true, skip: false } as const
 
 /** A chat channel's collection override: inherit the workspace/server setting, or force it on or off. */
-export const CollectSelect = ({ value, inherited, disabled, onChange }: {
+export const CollectSelect = ({ value, inherited, disabled, busy, onChange }: {
   value: boolean | null
   inherited: boolean
   disabled?: boolean
-  onChange: (value: boolean | null) => void
-}) => (
-  <Select className="w-auto py-1 text-xs" aria-label="Collect messages" title="Collect messages" disabled={disabled}
-    value={value === null ? 'inherit' : value ? 'collect' : 'skip'}
-    onChange={e => onChange(COLLECT_CHOICES[e.target.value as keyof typeof COLLECT_CHOICES])}>
-    <option value="inherit">Inherit ({inherited ? 'collect' : 'skip'})</option>
-    <option value="collect">Collect</option>
-    <option value="skip">Skip</option>
-  </Select>
-)
+  /** A save is in flight: the select stays usable, so a keyboard user's next step isn't dropped. */
+  busy?: boolean
+  onChange: (value: boolean | null) => unknown
+}) => {
+  const { draft, change, flush } = useSettled(value, onChange)
+  return (
+    <Select className="w-auto py-1 text-xs" aria-label="Collect messages" title="Collect messages" disabled={disabled} aria-busy={busy}
+      value={draft === null ? 'inherit' : draft ? 'collect' : 'skip'} onBlur={flush}
+      onChange={e => change(COLLECT_CHOICES[e.target.value as keyof typeof COLLECT_CHOICES])}>
+      <option value="inherit">Inherit ({inherited ? 'collect' : 'skip'})</option>
+      <option value="collect">Collect</option>
+      <option value="skip">Skip</option>
+    </Select>
+  )
+}
 
 /**
  * SubList `empty` and `footer` for a nested list loaded on expand: `items` is undefined while
@@ -269,13 +314,13 @@ export const TagsInput = ({ tags, onChange, placeholder = 'Add tag...', id, 'ari
     <div className="space-y-2">
       <div className="flex flex-wrap gap-1">
         {tags.map(tag => (
-          <span key={tag} className="bg-slate-100 text-slate-700 px-2 py-1 rounded text-sm flex items-center gap-1">
+          <span key={tag} className="bg-slate-100 text-slate-700 pl-2 rounded text-sm flex items-center gap-0.5">
             {tag}
             <button
               type="button"
               onClick={() => removeTag(tag)}
               aria-label={`Remove tag ${tag}`}
-              className="text-slate-500 hover:text-slate-600"
+              className="px-1.5 py-0.5 max-sm:px-2.5 max-sm:py-2 rounded leading-none text-slate-500 hover:text-slate-700 hover:bg-slate-200"
             >
               &times;
             </button>
@@ -433,6 +478,8 @@ interface SourceRowProps {
   onToggleActive?: () => void
   onEdit?: () => void
   onDelete?: () => void
+  /** What deleting takes with it and what stays, shown in the confirmation. */
+  deleteConsequence?: string
   onSync?: () => Promise<unknown>
   additionalActions?: React.ReactNode
   children?: React.ReactNode
@@ -450,6 +497,7 @@ export const SourceRow = ({
   onToggleActive,
   onEdit,
   onDelete,
+  deleteConsequence,
   onSync,
   additionalActions,
   children,
@@ -464,7 +512,7 @@ export const SourceRow = ({
       {onToggleActive && <PauseButton active={active} onClick={onToggleActive} />}
       {additionalActions}
       {onEdit && <Button size="sm" onClick={onEdit}>Edit</Button>}
-      {onDelete && <ConfirmButton confirm={`Are you sure you want to delete "${title}"?`} onConfirm={onDelete} />}
+      {onDelete && <ConfirmButton confirm={`Delete "${title}"?${deleteConsequence ? ` ${deleteConsequence}` : ''}`} onConfirm={onDelete} />}
     </>}
   >
     {sync && <SyncFailure status={sync} />}
@@ -489,6 +537,8 @@ export const ProjectSelect = ({ value, projects, onChange, ...props }: SelectPro
 }) => (
   <Select {...props} value={value || ''} onChange={e => onChange(e.target.value ? parseInt(e.target.value) : undefined)}>
     <option value="">No project</option>
+    {/* A project the list doesn't hold (not visible to this user) still shows, rather than reading as "No project" */}
+    {value && !projects.some(p => p.id === value) && <option value={value}>Project #{value}</option>}
     {projects.map(p => <option key={p.id} value={p.id}>{p.repo_path ? `${p.title} (${p.repo_path})` : p.title}</option>)}
   </Select>
 )
@@ -504,13 +554,33 @@ export const SensitivitySelect = <T extends string = Sensitivity>({ value, onCha
   </Select>
 )
 
+/** A panel's load error. Until the first load succeeds it replaces the panel; after that the list stays
+ * on screen and the failure goes in `reloadError`, so a refetch after an action doesn't hide its row. */
+export const useLoadError = () => {
+  const loaded = useRef(false)
+  const [error, setError] = useState<string | null>(null)
+  const [reloadError, setReloadError] = useState<string | null>(null)
+  const loadSucceeded = useCallback(() => {
+    loaded.current = true
+    setError(null)
+    setReloadError(null)
+  }, [])
+  const loadFailed = useCallback((e: unknown, fallback: string) => {
+    const message = e instanceof Error ? e.message : fallback
+    if (loaded.current) setReloadError(message)
+    else setError(message)
+  }, [])
+  return { error, reloadError, loadSucceeded, loadFailed }
+}
+
 /** Wraps an async action with a flag that is true while it runs, to disable the controls that started it. */
-export const useBusy = <A extends unknown[]>(action: (...args: A) => Promise<unknown>) => {
+export const useBusy = <A extends unknown[], R>(action: (...args: A) => Promise<R>) => {
   const [busy, setBusy] = useState(false)
-  const run = async (...args: A) => {
+  // The action's result passes through: a `false` from useActionNotice's run is how a failed save says so.
+  const run = async (...args: A): Promise<R> => {
     setBusy(true)
     try {
-      await action(...args)
+      return await action(...args)
     } finally {
       setBusy(false)
     }
@@ -522,24 +592,28 @@ export const useBusy = <A extends unknown[]>(action: (...args: A) => Promise<unk
  * Inline project and sensitivity pickers for a row; "No project" sends project_id: null.
  * With `inheritedSensitivity`, a null sensitivity shows as "Inherit (<it>)", and picking that sends sensitivity: null.
  */
-export const AccessSelects = <S extends Sensitivity | null = Sensitivity>({ projectId, sensitivity, inheritedSensitivity, projects, disabled, onChange }: {
+export const AccessSelects = <S extends Sensitivity | null = Sensitivity>({ projectId, sensitivity, inheritedSensitivity, projects, disabled, busy, onChange }: {
   projectId: number | null | undefined
   sensitivity: string | null
   inheritedSensitivity?: string
   projects: AccessProject[]
-  disabled: boolean
-  onChange: (updates: { project_id?: number | null; sensitivity?: S }) => void
+  disabled?: boolean
+  /** A save is in flight: the selects stay usable, so a keyboard user's next step isn't dropped. */
+  busy?: boolean
+  onChange: (updates: { project_id?: number | null; sensitivity?: S }) => unknown
 }) => {
   const teamsOn = useModule('teams')
+  const project = useSettled(projectId ?? null, id => onChange({ project_id: id }))
+  const level = useSettled(sensitivity ?? 'inherit', s => onChange({ sensitivity: (s === 'inherit' ? null : s) as S }))
   return (
   <>
     {teamsOn && (
-      <ProjectSelect className="w-auto py-1 text-xs" value={projectId} projects={projects} disabled={disabled} title="Project" aria-label="Project"
-        onChange={id => onChange({ project_id: id ?? null })} />
+      <ProjectSelect className="w-auto py-1 text-xs" value={project.draft} projects={projects} disabled={disabled} aria-busy={busy}
+        title="Project" aria-label="Project" onBlur={project.flush} onChange={id => project.change(id ?? null)} />
     )}
-    <SensitivitySelect<Sensitivity | 'inherit'> className="w-auto py-1 text-xs" value={(sensitivity ?? 'inherit') as Sensitivity | 'inherit'}
-      disabled={disabled} title="Sensitivity" aria-label="Sensitivity"
-      onChange={s => onChange({ sensitivity: (s === 'inherit' ? null : s) as S })}>
+    <SensitivitySelect<Sensitivity | 'inherit'> className="w-auto py-1 text-xs" value={level.draft as Sensitivity | 'inherit'}
+      disabled={disabled} aria-busy={busy} title="Sensitivity" aria-label="Sensitivity" onBlur={level.flush}
+      onChange={level.change}>
       {inheritedSensitivity !== undefined && <option value="inherit">Inherit ({capitalize(inheritedSensitivity)})</option>}
     </SensitivitySelect>
   </>
@@ -565,6 +639,35 @@ export const FileButton = ({ inputRef, label, busy, accept, multiple, onChange, 
   </>
 )
 
+/** Loads the projects a source can be filed under: none while the teams module is off, or
+ * when the caller may not list projects, so a missing `projects` scope never hides the panel. */
+export const useSourceProjects = () => {
+  const { listProjects } = useProjects()
+  const teamsOn = useModule('teams')
+  return useCallback(
+    (): Promise<Project[]> => (teamsOn ? listProjects().catch(e => {
+      if (e instanceof MCPError && e.denied) return []
+      throw e
+    }) : Promise.resolve([])),
+    [teamsOn, listProjects],
+  )
+}
+
 /** Project picker for an account form; absent while the teams module is off. */
 export const ProjectField = ({ hint, ...props }: ComponentProps<typeof ProjectSelect> & { hint: string }) =>
   useModule('teams') ? <Field label="Project" hint={hint}><ProjectSelect {...props} /></Field> : null
+
+/** Uploads each file in turn, carrying on past failures: how many went up, and each failure as "name (reason)". */
+export const uploadEach = async (files: File[], upload: (file: File) => Promise<unknown>) => {
+  let uploaded = 0
+  const failures: string[] = []
+  for (const file of files) {
+    try {
+      await upload(file)
+      uploaded++
+    } catch (e) {
+      failures.push(`${file.name} (${e instanceof Error ? e.message : 'Upload failed'})`)
+    }
+  }
+  return { uploaded, failed: failures.length ? `Not uploaded: ${failures.join('; ')}` : null }
+}

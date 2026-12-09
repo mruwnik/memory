@@ -108,33 +108,15 @@ def get_metrics_summary(
         }
 
 
-@router.get("/tasks")
-def get_task_metrics(
-    hours: int = Query(24, ge=1, le=720, description="Hours of data"),
-    name: str | None = Query(None, description="Filter by task name"),
-    limit: int = Query(100, ge=1, le=1000, description="Max events to return"),
-    _user: User = require_scope(SCOPE_ADMIN),
-) -> dict:
-    """
-    Get Celery task metrics.
-
-    Returns recent task executions with timing and status.
-    """
+def recent_events(metric_type: str, hours: int, name: str | None, limit: int) -> dict:
     since = datetime.now(timezone.utc) - timedelta(hours=hours)
-
     with make_session() as session:
-        query = (
-            session.query(MetricEvent)
-            .filter(MetricEvent.metric_type == "task")
-            .filter(MetricEvent.timestamp >= since)
-            .order_by(MetricEvent.timestamp.desc())
+        query = session.query(MetricEvent).filter(
+            MetricEvent.metric_type == metric_type, MetricEvent.timestamp >= since
         )
-
         if name:
             query = query.filter(MetricEvent.name == name)
-
-        events = query.limit(limit).all()
-
+        events = query.order_by(MetricEvent.timestamp.desc()).limit(limit).all()
         return {
             "period_hours": hours,
             "count": len(events),
@@ -150,6 +132,17 @@ def get_task_metrics(
                 for e in events
             ],
         }
+
+
+@router.get("/tasks")
+def get_task_metrics(
+    hours: int = Query(24, ge=1, le=720, description="Hours of data"),
+    name: str | None = Query(None, description="Filter by task name"),
+    limit: int = Query(100, ge=1, le=1000, description="Max events to return"),
+    _user: User = require_scope(SCOPE_ADMIN),
+) -> dict:
+    """Recent Celery task executions with timing and status."""
+    return recent_events("task", hours, name, limit)
 
 
 @router.get("/mcp")
@@ -159,41 +152,8 @@ def get_mcp_metrics(
     limit: int = Query(100, ge=1, le=1000, description="Max events to return"),
     _user: User = require_scope(SCOPE_ADMIN),
 ) -> dict:
-    """
-    Get MCP tool call metrics.
-
-    Returns recent MCP tool invocations with timing and status.
-    """
-    since = datetime.now(timezone.utc) - timedelta(hours=hours)
-
-    with make_session() as session:
-        query = (
-            session.query(MetricEvent)
-            .filter(MetricEvent.metric_type == "mcp_call")
-            .filter(MetricEvent.timestamp >= since)
-            .order_by(MetricEvent.timestamp.desc())
-        )
-
-        if name:
-            query = query.filter(MetricEvent.name == name)
-
-        events = query.limit(limit).all()
-
-        return {
-            "period_hours": hours,
-            "count": len(events),
-            "events": [
-                {
-                    "id": e.id,
-                    "timestamp": e.timestamp.isoformat(),
-                    "name": e.name,
-                    "duration_ms": e.duration_ms,
-                    "status": e.status,
-                    "labels": e.labels,
-                }
-                for e in events
-            ],
-        }
+    """Recent MCP tool invocations with timing and status."""
+    return recent_events("mcp_call", hours, name, limit)
 
 
 @router.get("/system")

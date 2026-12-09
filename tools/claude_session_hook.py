@@ -61,30 +61,31 @@ def send_batch(session_id, cwd, events):
 
 
 def normalize_event(raw):
-    """Normalize a transcript event for the API."""
+    """Normalize a transcript event, whose keys Claude Code writes in camelCase, for the API."""
     message = raw.get("message")
     if isinstance(message, str):
         message = {"text": message}
 
     return {
-        "uuid": raw.get("uuid", ""),
-        "parent_uuid": raw.get("parent_uuid"),
+        "uuid": raw["uuid"],
+        "parent_uuid": raw.get("parentUuid"),
         "timestamp": raw.get("timestamp", datetime.now(timezone.utc).isoformat()),
         "type": raw.get("type", "unknown"),
-        "user_type": raw.get("user_type"),
+        "user_type": raw.get("userType"),
         "message": message,
-        "is_meta": raw.get("is_meta", False),
-        "is_sidechain": raw.get("is_sidechain", False),
+        "is_meta": raw.get("isMeta", False),
+        "is_sidechain": raw.get("isSidechain", False),
         "cwd": raw.get("cwd"),
-        "session_id": raw.get("session_id"),
+        "session_id": raw.get("sessionId"),
         "version": raw.get("version"),
-        "git_branch": raw.get("git_branch"),
+        "git_branch": raw.get("gitBranch"),
     }
 
 
 def is_real_user_message(event):
     """Check if event is a real user message (not a tool_result)."""
-    if event.get("type") != "user":
+    # Meta events (caveats, skill bodies) are injected, not typed.
+    if event.get("type") != "user" or event.get("isMeta"):
         return False
 
     message = event.get("message", {})
@@ -140,7 +141,8 @@ def upload_current_turn(session_id, cwd, transcript_path):
 
     # Get current turn and normalize
     current_turn = find_current_turn(events)
-    normalized = [normalize_event(e) for e in current_turn]
+    # The server dedupes on uuid; bookkeeping lines (summaries) have none.
+    normalized = [normalize_event(e) for e in current_turn if e.get("uuid")]
 
     # Send as batch. This is fire-and-forget telemetry: a network timeout,
     # connection error, or malformed response must never break the session.

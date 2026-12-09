@@ -1,3 +1,4 @@
+import itertools
 import pathlib
 import shutil
 import subprocess
@@ -42,7 +43,7 @@ def clone(tmp_path, docker_bin):
     return clone
 
 
-def update(clone, *args, cwd=None, path="", lock_file=None, root=None):
+def update(clone, *args, cwd=None, path="", lock_file=None, root=None, **env):
     root = root or clone
     result = subprocess.run(
         ["bash", str(root / "tools" / "update.sh"), *args],
@@ -54,6 +55,7 @@ def update(clone, *args, cwd=None, path="", lock_file=None, root=None):
             "GIT_CONFIG_NOSYSTEM": "1",
             "STATE_DIR": str(clone.parent / "state"),
             "LOCK_FILE": lock_file or str(clone.parent / "nightly.lock"),
+            **env,
         },
         capture_output=True,
         text=True,
@@ -62,8 +64,8 @@ def update(clone, *args, cwd=None, path="", lock_file=None, root=None):
     return result.returncode, result.stdout + result.stderr
 
 
-def dry_run(clone, *args, cwd=None):
-    return update(clone, "--dry-run", *args, cwd=cwd)
+def dry_run(clone, *args, cwd=None, **env):
+    return update(clone, "--dry-run", *args, cwd=cwd, **env)
 
 
 def write_state(clone, target_sha):
@@ -88,12 +90,12 @@ def test_dry_run_plans_update_to_newest_tag_without_changing_anything(clone):
 
 def test_dry_run_stops_every_app_service_built_from_the_repo(clone):
     compose = yaml.safe_load((REPO_ROOT / "docker-compose.yaml").read_text())
-    # migrate is a one-shot `compose run`, not a running service; opt-in
-    # profile services (beeper) don't touch the database.
+    # migrate is a one-shot `compose run`, not a running service; qdrant is
+    # infrastructure; opt-in profile services (beeper) don't touch the database.
     app_services = {
         name
         for name, service in compose["services"].items()
-        if "build" in service and name != "migrate" and "profiles" not in service
+        if "build" in service and name not in {"migrate", "qdrant"} and "profiles" not in service
     }
 
     code, output = dry_run(clone)
@@ -217,6 +219,68 @@ def test_explicit_older_release_needs_allow_downgrade(clone, allowed, signed_tag
 
     assert (code == 0) is ok, output
     assert ("-> v0.0.8" in output) is ok
+
+
+# Echoes and dry-run prints like COMPOSE="echo compose", but reports
+# $FAKE_QDRANT_STORAGE as the state of Qdrant's storage.
+QDRANT_COMPOSE = """#!/bin/sh
+case "$*" in
+    *"--entrypoint bash qdrant -c cd /qdrant/storage"*) echo "$FAKE_QDRANT_STORAGE" ;;
+    *) echo compose "$@" ;;
+esac
+"""
+APP_STOP = "+ compose stop api"
+QDRANT_RM = "+ qdrant_exec rm qdrant -f /qdrant/storage/"
+
+
+def qdrant_after_app_stop(output):
+    """The Qdrant commands run right after the app services stop."""
+    after = output.split(APP_STOP, 1)[1:]
+    lines = "".join(after).splitlines()[1:]
+    return list(itertools.takewhile(lambda line: "qdrant" in line, lines))
+
+
+@pytest.mark.parametrize(
+    "storage, refusal, put_back",
+    [
+        ("unstepped", None, []),
+        ("empty", None, [f"{QDRANT_RM}.memory-past-qdrant-1.15"]),
+        ("step-started", None, ["+ compose stop qdrant", f"{QDRANT_RM}.memory-pre-1.15-copied"]),
+        ("copy", "use tools/ops/rollback.sh", []),
+        ("no-copy", "Qdrant 1.16 has opened its storage", []),
+    ],
+)
+def test_downgrade_to_a_release_running_qdrant_1_14_needs_qdrant_storage_it_can_read(
+    clone, allowed, signed_tag, storage, refusal, put_back
+):
+    (clone / "docker-compose.yaml").write_text(
+        "services:\n  qdrant:\n    image: qdrant/qdrant:v1.14.1\n"
+    )
+    git(clone, "commit", "--quiet", "-am", "qdrant 1.14")
+    signed_tag(clone, "v0.0.8", 100, "good")
+    git(clone, "checkout", "--quiet", "--detach", "v0.0.10")
+    (clone.parent / "qdrant-bin").mkdir()
+    compose = clone.parent / "qdrant-bin" / "compose"
+    compose.write_text(QDRANT_COMPOSE)
+    compose.chmod(0o755)
+
+    code, output = dry_run(
+        clone,
+        "--require-signed",
+        str(allowed),
+        "--min-age-hours",
+        "48",
+        "--allow-downgrade",
+        "v0.0.8",
+        path=f"{compose.parent}:",
+        COMPOSE="compose",
+        FAKE_QDRANT_STORAGE=storage,
+    )
+
+    assert (code == 0) is (refusal is None), output
+    assert (refusal or "-> v0.0.8") in output
+    assert qdrant_after_app_stop(output) == put_back
+    assert git(clone, "rev-parse", "HEAD") == git(clone, "rev-parse", "v0.0.10")
 
 
 def test_update_refuses_while_the_nightly_lock_is_held(clone, lock_bin, held_lock):

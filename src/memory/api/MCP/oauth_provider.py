@@ -9,7 +9,7 @@ from typing import Any, Optional, ParamSpec, TypeVar, cast
 from urllib.parse import parse_qs, urlencode, urlparse, urlunparse
 
 from fastmcp.server.auth import OAuthProvider
-from fastmcp.server.auth.auth import AccessToken as FastMCPAccessToken  # type: ignore[reportPrivateImportUsage]
+from fastmcp.server.auth.auth import AccessToken as FastMCPAccessToken
 from mcp.server.auth.provider import (
     AuthorizationCode,
     AuthorizationParams,
@@ -39,12 +39,13 @@ from memory.common.db.models.users import (
     utc_timestamp,
 )
 from memory.api.auth import (
+    client_redirects_refused,
     has_userinfo,
     is_expired,
-    is_web_ui_callback,
+    is_misplaced_on_web_ui_origin,
     lookup_principal,
-    on_web_ui_origin,
-    origin_of,
+    redirect_allowed,
+    redirect_refused,
     system_scopes,
 )
 from memory.common.scopes import (
@@ -67,46 +68,6 @@ def token_id(token: str) -> str:
     Returns first 8 chars of SHA256 hash - enough for correlation, not enough for brute-force.
     """
     return hash_token(token)[:8]
-
-
-# Per RFC 8252 §7.3, native-app OAuth clients (Claude Code, Claude Desktop,
-# mcp-inspector, …) bind a loopback HTTP listener on an OS-assigned ephemeral
-# port and use that port in the redirect_uri. The port is unknowable at
-# allowlist-config time, so we match loopback by (scheme, host) and ignore
-# the port. Non-loopback hosts retain strict (scheme, host, port) matching
-# so the localhost.evil.com / 127.0.0.1.evil.com lookalikes the original
-# fix targeted are still rejected.
-LOOPBACK_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
-
-
-def is_redirect_uri_allowed(
-    uri_origin: tuple[str, str, int | None],
-    allowed_origins: set[tuple[str, str, int | None]],
-) -> bool:
-    """Decide whether ``uri_origin`` matches any entry in ``allowed_origins``.
-
-    Loopback hosts (localhost, 127.0.0.1, ::1) match port-agnostically when
-    an allowlist entry exists for the same (scheme, host); all other origins
-    require an exact (scheme, host, port) tuple match.
-    """
-    if uri_origin in allowed_origins:
-        return True
-    scheme, host, _ = uri_origin
-    if host not in LOOPBACK_HOSTS:
-        return False
-    return any(
-        a_scheme == scheme and a_host == host
-        for (a_scheme, a_host, _) in allowed_origins
-    )
-
-
-def is_misplaced_on_web_ui_origin(uri: str) -> bool:
-    """Whether ``uri`` is on the web UI's origin but not its OAuth callback.
-
-    The rest of that origin serves pages users upload, which could pass on a
-    code sent there, and a redirect on it would pass for the web UI's own.
-    """
-    return on_web_ui_origin(uri) and not is_web_ui_callback(uri)
 
 
 class GrantError(Exception):
@@ -290,7 +251,7 @@ def validate_refresh_token(db_refresh_token: OAuthRefreshToken) -> None:
     """
     if is_expired(db_refresh_token.expires_at):
         logger.error(f"Refresh token expired: id={db_refresh_token.token_hash[:8]}")
-        db_refresh_token.revoked = True  # type: ignore
+        db_refresh_token.revoked = True
         raise GrantError("invalid_grant", "Refresh token expired")
 
 
@@ -394,12 +355,9 @@ class SimpleOAuthProvider(OAuthProvider):
         login session's are its user's plus ``read``/``write``, an API key's
         are its own capped by its user's), plus ``MCP_GATE_SCOPE`` when they
         include one of ``MCP_ENTRY_SCOPES``, which is what FastMCP's gate
-        checks. PR #76 briefly conflated the two by sourcing scopes from
-        ``OAuthState.scopes`` here, which silently dropped admin privileges
-        from any OAuth-authenticated user — the token would carry only what
-        the MCP client requested at registration (``[read, write]``), so
-        account-level admin (``user.scopes = ["*"]``) never reached the
-        visibility checker.
+        checks. Not ``OAuthState.scopes``: those are only what the MCP client
+        requested at registration, so account-level admin would never reach
+        the visibility checker.
 
         ``load_access_token`` separately uses the OAuth scopes (via
         ``resolve_session_scopes``), for the SDK's own token endpoints.
@@ -458,17 +416,11 @@ class SimpleOAuthProvider(OAuthProvider):
     def register_client(self, client_info: OAuthClientInformationFull):
         """Register a new OAuth client.
 
-        Validates that every redirect_uri's *origin* (scheme + host + port)
-        matches one in the allowlist exactly, to prevent authorization-code
-        phishing via open dynamic client registration. Comparing parsed
-        origins rather than string prefixes is load-bearing: a prefix
-        match would let an attacker register ``http://localhost.evil.com/cb``
-        against an ``http://localhost`` allowlist entry and harvest auth
-        codes.
-
-        Configure OAUTH_REDIRECT_URI_ALLOWLIST (comma-separated URIs) to
-        expand the default localhost-only allowlist.  ``*`` disables the
-        check entirely (logged at startup-time so leaks are visible).
+        Every redirect_uri must match OAUTH_REDIRECT_URI_ALLOWLIST (see
+        is_redirect_uri_allowed), so open dynamic registration can't send
+        authorization codes to a page an attacker picks. Origins are compared
+        parsed, never as string prefixes, so ``http://localhost.evil.com``
+        doesn't pass for ``http://localhost``. ``*`` disables the check.
         """
         with_userinfo = [str(uri) for uri in client_info.redirect_uris or [] if has_userinfo(str(uri))]
         if with_userinfo:
@@ -484,30 +436,19 @@ class SimpleOAuthProvider(OAuthProvider):
                 "registration accepts any redirect_uri. This is unsafe in "
                 "production."
             )
-        else:
-            allowed_origins = {origin_of(p) for p in allowlist}
-            for uri in client_info.redirect_uris or []:
-                uri_str = str(uri)
-                if not is_redirect_uri_allowed(
-                    origin_of(uri_str), allowed_origins
-                ):
-                    logger.warning(
-                        "Rejected OAuth client registration: redirect_uri %r "
-                        "origin not in allowlist %r",
-                        uri_str,
-                        allowlist,
-                    )
-                    # RFC 7591 §3.2.2: invalid_redirect_uri is a 400 with a
-                    # structured error body. The SDK's register handler
-                    # turns RegistrationError into the right response;
-                    # raising plain ValueError became an unhandled 500.
-                    raise RegistrationError(
-                        error="invalid_redirect_uri",
-                        error_description=(
-                            f"redirect_uri {uri_str!r} is not permitted. "
-                            "Set OAUTH_REDIRECT_URI_ALLOWLIST to allow additional URIs."
-                        ),
-                    )
+        refused = [str(uri) for uri in client_info.redirect_uris or [] if not redirect_allowed(str(uri))]
+        if refused:
+            logger.warning("Rejected OAuth client registration: redirect_uri not in allowlist")
+            # RFC 7591 §3.2.2: invalid_redirect_uri is a 400 with a
+            # structured error body. The SDK's register handler turns
+            # RegistrationError into that; a plain ValueError became a 500.
+            raise RegistrationError(
+                error="invalid_redirect_uri",
+                error_description=(
+                    f"redirect_uri {refused[0]!r} is not permitted. "
+                    "Set OAUTH_REDIRECT_URI_ALLOWLIST to allow additional URIs."
+                ),
+            )
 
         misplaced = [
             str(uri) for uri in client_info.redirect_uris or [] if is_misplaced_on_web_ui_origin(str(uri))
@@ -566,12 +507,10 @@ class SimpleOAuthProvider(OAuthProvider):
         redirect_uri_str = str(params.redirect_uri)
         registered_uris = [str(uri) for uri in getattr(client, "redirect_uris", [])]
         if redirect_uri_str not in registered_uris:
-            logger.error(
-                f"Redirect URI {redirect_uri_str} not in registered URIs: {registered_uris}"
-            )
+            logger.warning("authorize: redirect URI not registered for client %s", client.client_id)
             raise ValueError(f"Invalid redirect_uri: {redirect_uri_str}")
         # Registration refuses these; this catches clients stored before it did.
-        if has_userinfo(redirect_uri_str) or is_misplaced_on_web_ui_origin(redirect_uri_str):
+        if redirect_refused(redirect_uri_str):
             raise AuthorizeError(
                 error="unauthorized_client",
                 error_description="This client may not redirect to that page on this server.",
@@ -614,9 +553,7 @@ class SimpleOAuthProvider(OAuthProvider):
 
         if client_scopes and not requested_scopes_set.issubset(client_scopes_set):
             invalid_scopes = requested_scopes_set - client_scopes_set
-            logger.error(
-                f"❌ Client was not registered with scope(s): {invalid_scopes}"
-            )
+            logger.warning("authorize: client %s asked for scopes it was not registered with", client.client_id)
             raise ValueError(
                 f"Client was not registered with scope {', '.join(invalid_scopes)}"
             )
@@ -624,7 +561,8 @@ class SimpleOAuthProvider(OAuthProvider):
         # Store the authorization parameters in database
         with make_session() as session:
             oauth_state = OAuthState(
-                state=params.state or secrets.token_hex(16),
+                state=secrets.token_urlsafe(32),
+                client_state=params.state,
                 client_id=client.client_id,
                 redirect_uri=str(params.redirect_uri),
                 redirect_uri_provided_explicitly=str(
@@ -669,12 +607,13 @@ class SimpleOAuthProvider(OAuthProvider):
             now = now_naive_utc()
             if oauth_state.expires_at < now:
                 logger.error(f"State {token_id(state)} has expired")
-                oauth_state.stale = True  # type: ignore
+                oauth_state.stale = True
                 session.commit()
                 raise ValueError("State has expired")
 
-            oauth_state.code = f"code_{secrets.token_hex(16)}"  # type: ignore
-            oauth_state.stale = False  # type: ignore
+            code = f"code_{secrets.token_hex(16)}"
+            oauth_state.code = code
+            oauth_state.stale = False
             oauth_state.user_id = user_id
 
             session.add(oauth_state)
@@ -684,10 +623,9 @@ class SimpleOAuthProvider(OAuthProvider):
             query_params = {
                 k: ",".join(v) for k, v in parse_qs(parsed_uri.query).items()
             }
-            query_params |= {
-                "code": oauth_state.code,
-                "state": state,
-            }
+            query_params["code"] = code
+            if oauth_state.client_state is not None:
+                query_params["state"] = oauth_state.client_state
             return urlunparse(parsed_uri._replace(query=urlencode(query_params)))
 
     @off_event_loop
@@ -768,6 +706,10 @@ class SimpleOAuthProvider(OAuthProvider):
                 raise GrantError(
                     "invalid_grant", "Authorization code not issued to this client"
                 )
+
+            # authorize() checked this redirect, but the code may predate the current rules.
+            if client_redirects_refused(client):
+                raise GrantError("invalid_grant", "This client's redirect URIs are not permitted")
 
             if not auth_code.user:
                 logger.error(
@@ -976,6 +918,17 @@ class SimpleOAuthProvider(OAuthProvider):
                 logger.error(f"Refresh token not found: {token_id(refresh_token.token)}")
                 raise GrantError("invalid_grant", "Invalid refresh token")
 
+            # A client the current redirect rules refuse loses its existing grants too.
+            if client_redirects_refused(client):
+                logger.warning("Refresh refused: client %s has a refused redirect URI", client.client_id)
+                revoke_refresh_token_family(
+                    session,
+                    user_id=cast(int, db_refresh_token.user_id),
+                    client_id=cast(str, db_refresh_token.client_id),
+                )
+                session.commit()
+                raise GrantError("invalid_grant", "This client's redirect URIs are not permitted")
+
             # Replay detection (RFC 6819 §5.2.2.3): a revoked refresh token
             # presented again is treated as compromise — revoke the whole
             # family so any in-flight attacker copy is dead too.
@@ -1004,9 +957,7 @@ class SimpleOAuthProvider(OAuthProvider):
             requested_scopes = set(scopes) if scopes else original_scopes
 
             if not requested_scopes.issubset(original_scopes):
-                logger.error(
-                    f"Requested scopes {requested_scopes} exceed original scopes {original_scopes}"
-                )
+                logger.warning("refresh: requested scopes exceed the original authorization")
                 raise GrantError(
                     "invalid_scope", "Requested scopes exceed original authorization"
                 )

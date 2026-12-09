@@ -348,6 +348,6 @@ def profile(
                     labels=labels,
                 )
 
-        return async_wrapper if is_async else sync_wrapper  # type: ignore
+        return async_wrapper if is_async else sync_wrapper  # pyright: ignore[reportReturnType]
 
     return decorator

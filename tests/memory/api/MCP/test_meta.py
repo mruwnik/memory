@@ -17,11 +17,15 @@ from memory.api.MCP.servers.meta import (
     search_filters,
 )
 from memory.api.MCP.servers.forecast import (
+    clear_cache,
     get_forecasts,
+    get_watchlist,
     history,
     get_market_depth,
     compare_forecasts,
     resolved,
+    unwatch_market,
+    watch_market,
 )
 from memory.common.markets import (
     format_manifold_market,
@@ -35,8 +39,9 @@ from memory.common.markets import (
     _history_cache,
     _depth_cache,
 )
-from memory.api.search.filters import FILTER_REGISTRY, QdrantUnsupported
+from memory.api.search.filters import FILTER_REGISTRY
 from memory.common.collections import ALL_COLLECTIONS
+from memory.api.MCP.servers import meta as meta_module
 from memory.common.db.models import SourceItem
 from tests.conftest import make_source_item, mcp_auth_context
 
@@ -105,7 +110,8 @@ COMMON_FILTERS = {
 @pytest.mark.parametrize(
     "collection, specific",
     [
-        ("mail", {"sender", "recipients", "folder", "min_sent_at", "max_sent_at"}),
+        ("mail", {"sender", "recipients", "folder", "subject", "min_sent_at", "max_sent_at", "account"}),
+        ("message", {"network", "chat"}),
         ("blog", {"domain", "author", "authors", "min_published", "max_published"}),
         ("doc", {"folder_path"}),
         ("book", {"author", "authors"}),
@@ -126,7 +132,6 @@ async def test_get_metadata_schemas_lists_search_filters(mock_qdrant, collection
 REGISTRY_FILTERS_BY_COLLECTION = [
     (spec.key, collection)
     for spec in FILTER_REGISTRY.values()
-    if not isinstance(spec.qdrant_op, QdrantUnsupported)
     for target in spec.targets
     for collection in (target.model.get_collections() if target.model else ["text"])
 ]
@@ -237,6 +242,22 @@ async def test_get_tags_respects_access(db_session, user_session, admin_user):
 
 
 # ====== get_current_time tests ======
+
+
+@pytest.mark.asyncio
+async def test_get_current_time_gives_the_users_local_time(db_session, admin_user, admin_session, monkeypatch):
+    admin_user.timezone = "America/Los_Angeles"
+    db_session.commit()
+    monkeypatch.setattr(meta_module, "now_utc", lambda: datetime(2026, 12, 9, 1, tzinfo=timezone.utc))
+
+    with mcp_auth_context(admin_session.token):
+        result = await get_current_time.fn()
+
+    assert result == {
+        "current_time": "2026-12-09T01:00:00+00:00",
+        "local_time": "2026-12-08T17:00:00-08:00",
+        "timezone": "America/Los_Angeles",
+    }
 
 
 @pytest.mark.asyncio
@@ -618,7 +639,7 @@ def test_from_annotation_handles_insufficient_args():
 
     # Annotation with only one argument (needs 2)
     try:
-        _ = Annotated[str]  # type: ignore[misc]  # Intentionally invalid for testing
+        _ = Annotated[str]  # Intentionally invalid for testing
     except TypeError:
         # Can't create Annotated with just one arg, so test with get_args returning empty
         pass
@@ -984,6 +1005,26 @@ async def test_search_markets_handles_source_errors(mock_manifold, mock_polymark
     assert sources == {"manifold", "kalshi"}
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "tool, kwargs, scope",
+    [
+        (get_forecasts, {"term": "x"}, "forecast"),
+        (clear_cache, {}, "forecast:write"),
+        (history, {"market_id": "m", "source": "kalshi"}, "forecast"),
+        (get_market_depth, {"market_id": "m"}, "forecast"),
+        (compare_forecasts, {"term": "x"}, "forecast"),
+        (resolved, {}, "forecast"),
+        (watch_market, {"market_id": "m", "source": "kalshi"}, "forecast:write"),
+        (get_watchlist, {}, "forecast"),
+        (unwatch_market, {"market_id": "m", "source": "kalshi"}, "forecast:write"),
+    ],
+)
+async def test_forecast_tools_refuse_a_caller_without_the_scope(tool, kwargs, scope):
+    with pytest.raises(PermissionError, match=f"^Missing '{scope}' scope$"):
+        await tool.fn(**kwargs)
+
+
 # ====== get_forecasts with sources tests ======
 
 
@@ -1108,7 +1149,7 @@ async def test_history_kalshi(mock_scope, mock_aiohttp_session):
             "memory.api.MCP.servers.forecast.get_kalshi_history", mock_kalshi_history
         ),
         patch(
-            "memory.api.MCP.servers.forecast.aiohttp.ClientSession",
+            "memory.common.markets.aiohttp.ClientSession",
             return_value=mock_session_cm,
         ),
     ):
@@ -1120,38 +1161,50 @@ async def test_history_kalshi(mock_scope, mock_aiohttp_session):
     assert result["history"][0]["probability"] == 0.55
 
 
+@pytest.fixture
+def kalshi_market_title(mock_aiohttp_session):
+    _history_cache.clear()
+    mock_session_cm, mock_response = mock_aiohttp_session
+    mock_response.status = 200
+    mock_response.json = AsyncMock(return_value={"market": {"title": "Cached Test"}})
+    with patch("memory.common.markets.aiohttp.ClientSession", return_value=mock_session_cm):
+        yield
+
+
 @pytest.mark.asyncio
 @patch("memory.api.MCP.servers.forecast._check_forecast_scope", return_value=True)
-async def test_history_caches_results(mock_scope, mock_aiohttp_session):
-    """history caches results."""
+async def test_history_caches_results(mock_scope, kalshi_market_title):
+    fetch = AsyncMock(return_value=[{"timestamp": "2025-01-01T00:00:00Z", "probability": 0.5, "volume": 1}])
 
-    mock_session_cm, mock_response = mock_aiohttp_session
-    _history_cache.clear()
-
-    mock_response.json = AsyncMock(return_value={
-        "market": {"title": "Cached Test", "ticker": "CACHE"},
-        "candlesticks": [],
-    })
-
-    call_count = 0
-    original_get = mock_session_cm.__aenter__
-
-    async def counting_get(*args, **kwargs):
-        nonlocal call_count
-        call_count += 1
-        return await original_get(*args, **kwargs)
-
-    with patch("memory.common.markets.aiohttp.ClientSession", return_value=mock_session_cm):
-        # First call
+    with patch("memory.api.MCP.servers.forecast.get_kalshi_history", fetch):
         await history.fn(market_id="CACHE", source="kalshi", period="7d")
-        # Second call - should use cache
         await history.fn(market_id="CACHE", source="kalshi", period="7d")
 
-    # Cache key should be found for second call
-    assert len(_history_cache) >= 1
+    assert fetch.await_count == 1
+
+
+@pytest.mark.asyncio
+@patch("memory.api.MCP.servers.forecast._check_forecast_scope", return_value=True)
+async def test_no_history_is_an_uncached_error(mock_scope, kalshi_market_title):
+    fetch = AsyncMock(return_value=[])
+
+    with patch("memory.api.MCP.servers.forecast.get_kalshi_history", fetch):
+        for _ in range(2):
+            with pytest.raises(LookupError, match="No price history for kalshi:CACHE"):
+                await history.fn(market_id="CACHE", source="kalshi", period="7d")
+
+    assert fetch.await_count == 2
 
 
 # ====== get_market_depth tests ======
+
+
+def kalshi_answers(status: int, body: dict) -> MagicMock:
+    """An aiohttp ClientSession whose every GET answers `status` with `body`."""
+    response = MagicMock(status=status, json=AsyncMock(return_value=body))
+    get_cm = MagicMock(__aenter__=AsyncMock(return_value=response), __aexit__=AsyncMock(return_value=None))
+    session = MagicMock(get=MagicMock(return_value=get_cm))
+    return MagicMock(__aenter__=AsyncMock(return_value=session), __aexit__=AsyncMock(return_value=None))
 
 
 @pytest.mark.asyncio
@@ -1160,29 +1213,9 @@ async def test_get_market_depth_kalshi(mock_scope):
     """get_market_depth fetches Kalshi order book."""
 
     _depth_cache.clear()
+    orderbook = {"orderbook": {"yes": [[50, 100], [49, 200]], "no": [[48, 150], [47, 100]]}}
 
-    # Create mock for aiohttp session
-    mock_response = MagicMock()
-    mock_response.status = 200
-    mock_response.json = AsyncMock(return_value={
-        "orderbook": {
-            "yes": [[50, 100], [49, 200]],  # price, quantity
-            "no": [[48, 150], [47, 100]],
-        }
-    })
-
-    mock_get_cm = MagicMock()
-    mock_get_cm.__aenter__ = AsyncMock(return_value=mock_response)
-    mock_get_cm.__aexit__ = AsyncMock(return_value=None)
-
-    mock_session = MagicMock()
-    mock_session.get = MagicMock(return_value=mock_get_cm)
-
-    mock_session_cm = MagicMock()
-    mock_session_cm.__aenter__ = AsyncMock(return_value=mock_session)
-    mock_session_cm.__aexit__ = AsyncMock(return_value=None)
-
-    with patch("memory.common.markets.aiohttp.ClientSession", return_value=mock_session_cm):
+    with patch("memory.common.markets.aiohttp.ClientSession", return_value=kalshi_answers(200, orderbook)):
         result = await get_market_depth.fn(market_id="TEST", source="kalshi")
 
     assert result["market_id"] == "TEST"
@@ -1196,13 +1229,23 @@ async def test_get_market_depth_kalshi(mock_scope):
 
 @pytest.mark.asyncio
 @patch("memory.api.MCP.servers.forecast._check_forecast_scope", return_value=True)
+async def test_get_market_depth_refuses_when_kalshi_does(mock_scope):
+    _depth_cache.clear()
+
+    with (
+        patch("memory.common.markets.aiohttp.ClientSession", return_value=kalshi_answers(503, {})),
+        pytest.raises(LookupError, match="Could not fetch the order book for TEST: HTTP 503"),
+    ):
+        await get_market_depth.fn(market_id="TEST", source="kalshi")
+
+
+@pytest.mark.asyncio
+@patch("memory.api.MCP.servers.forecast._check_forecast_scope", return_value=True)
 async def test_get_market_depth_unsupported_source(mock_scope):
     """get_market_depth returns error for unsupported sources."""
 
-    result = await get_market_depth.fn(market_id="test", source="manifold")
-
-    assert "error" in result
-    assert "not available" in result["error"]
+    with pytest.raises(ValueError, match="not available"):
+        await get_market_depth.fn(market_id="test", source="manifold")
 
 
 # ====== compare_forecasts tests ======
@@ -1304,11 +1347,50 @@ async def test_resolved_manifold(mock_scope):
     with patch("memory.api.MCP.servers.forecast.get_manifold_resolved", mock_manifold_resolved):
         result = await resolved.fn(term="test", sources=["manifold"])
 
-    assert len(result) == 1
-    assert result[0]["market_id"] == "m1"
-    assert result[0]["resolution"] == "YES"
-    assert result[0]["final_probability"] == 0.85
-    assert result[0]["was_correct"] is True
+    assert (len(result["markets"]), result["errors"]) == (1, {})
+    market = result["markets"][0]
+    assert (market["market_id"], market["resolution"], market["final_probability"], market["was_correct"]) == (
+        "m1",
+        "YES",
+        0.85,
+        True,
+    )
+
+
+@pytest.mark.asyncio
+@patch("memory.api.MCP.servers.forecast._check_forecast_scope", return_value=True)
+async def test_resolved_reports_a_source_that_failed(mock_scope):
+    found = [{"market_id": "m1", "source": "manifold"}]
+    with (
+        patch("memory.api.MCP.servers.forecast.get_manifold_resolved", AsyncMock(return_value=found)),
+        patch("memory.api.MCP.servers.forecast.get_kalshi_resolved", AsyncMock(side_effect=OSError("unreachable"))),
+    ):
+        result = await resolved.fn()
+
+    assert (result["markets"], list(result["errors"])) == (found, ["kalshi"])
+
+
+@pytest.mark.asyncio
+@patch("memory.api.MCP.servers.forecast._check_forecast_scope", return_value=True)
+async def test_resolved_passes_a_bare_since_date_as_utc(mock_scope):
+    manifold, kalshi = AsyncMock(return_value=[]), AsyncMock(return_value=[])
+    with (
+        patch("memory.api.MCP.servers.forecast.get_manifold_resolved", manifold),
+        patch("memory.api.MCP.servers.forecast.get_kalshi_resolved", kalshi),
+    ):
+        await resolved.fn(since="2026-06-01")
+
+    # The sources compare it with aware resolution times; a naive one raised there.
+    expected = datetime(2026, 6, 1, tzinfo=timezone.utc)
+    manifold.assert_awaited_once_with(None, expected)
+    kalshi.assert_awaited_once_with(None, expected)
+
+
+@pytest.mark.asyncio
+@patch("memory.api.MCP.servers.forecast._check_forecast_scope", return_value=True)
+async def test_resolved_refuses_a_since_that_is_not_a_date(mock_scope):
+    with pytest.raises(ValueError, match="since must be an ISO date"):
+        await resolved.fn(since="last week")
 
 
 # ====== Polymarket search enhancements ======
@@ -1473,10 +1555,8 @@ async def test_watch_market_unauthenticated(mock_scope):
         mock_make_session.return_value.__enter__ = MagicMock(return_value=mock_session)
         mock_make_session.return_value.__exit__ = MagicMock(return_value=None)
         with patch("memory.api.MCP.servers.forecast._get_user_session_from_token", return_value=None):
-            result = await watch_market.fn(market_id="m1", source="manifold")
-
-    assert "error" in result
-    assert result["error"] == "Not authenticated"
+            with pytest.raises(PermissionError, match="^Not authenticated$"):
+                await watch_market.fn(market_id="m1", source="manifold")
 
 
 @pytest.mark.asyncio
@@ -1559,10 +1639,8 @@ async def test_unwatch_market_unauthenticated(mock_scope):
         mock_make_session.return_value.__enter__ = MagicMock(return_value=mock_session)
         mock_make_session.return_value.__exit__ = MagicMock(return_value=None)
         with patch("memory.api.MCP.servers.forecast._get_user_session_from_token", return_value=None):
-            result = await unwatch_market.fn(market_id="m1", source="manifold")
-
-    assert "error" in result
-    assert result["error"] == "Not authenticated"
+            with pytest.raises(PermissionError, match="^Not authenticated$"):
+                await unwatch_market.fn(market_id="m1", source="manifold")
 
 
 @pytest.mark.asyncio

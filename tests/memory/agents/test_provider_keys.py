@@ -13,7 +13,8 @@ from memory.agents.provider_keys import KeyUnavailable, choose_key
 from memory.agents.spec import AgentSpec
 from memory.api.MCP.servers import agent
 from memory.api.MCP.visibility import get_call_checker, get_visibility_checker
-from memory.common.db.models import AgentDefinition, AgentRun, LLMProviderKey
+from memory.common import settings
+from memory.common.db.models import AgentDefinition, AgentRun, APIKey, LLMProviderKey
 from tests.conftest import mcp_auth_context
 
 MODEL = "anthropic/claude-sonnet-5-5"
@@ -133,7 +134,10 @@ async def test_a_saved_key_is_checked_with_its_provider_and_never_returned(
     [request] = provider_api.requests
     assert (str(request.url), request.headers[header]) == (url, value)
     assert (saved["key_hint"], saved["is_default"], saved["status"]) == ("1234", True, "ok")
-    assert listed["providers"][provider] == [saved]
+    assert listed == {
+        "providers": listed["providers"] | {provider: [saved]},
+        "default_daily_cost_usd": str(settings.AGENT_DEFAULT_USER_KEY_DAILY_COST_USD),
+    }
     assert SECRET not in dumped(saved, listed, catalog)
     db_session.expire_all()
     assert db_session.get(LLMProviderKey, saved["id"]).key == SECRET
@@ -414,7 +418,7 @@ async def test_names_are_unique_across_providers(
 ):
     add_key(db_session, regular_user, "personal", provider="anthropic")
 
-    with mcp_auth_context(user_session.token, scopes=["teams"]):
+    with mcp_auth_context(user_session.token):
         with pytest.raises(ValueError, match="you already have a key named 'personal'"):
             await agent.key_upsert.fn(provider="openai", label="personal", key="sk-openai")
 
@@ -438,6 +442,50 @@ async def test_key_tools_need_write_scope(tool, scopes, allowed):
     for checker in (get_visibility_checker(tool), get_call_checker(tool)):
         assert checker is not None
         assert await checker(user_info, None) is allowed
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "change",
+    [
+        lambda ref: agent.key_upsert.fn(key_ref=ref, max_cost_usd_per_day=""),
+        lambda ref: agent.key_upsert.fn(key_ref=ref, key="sk-ant-someone-elses"),
+        lambda ref: agent.key_upsert.fn(key_ref=ref, is_default=False),
+        lambda ref: agent.key_delete.fn(key_ref=ref),
+    ],
+    ids=["uncap", "swap", "undefault", "delete"],
+)
+async def test_a_narrowed_api_key_cannot_change_provider_keys(db_session, regular_user, provider_api, change):
+    """Provider keys are a stored credential and the spend cap: a key handed
+    out with only some scopes mustn't swap, uncap or delete them."""
+    row = add_key(db_session, regular_user, max_cost_usd_per_day=5, is_default=True)
+    api_key = APIKey.create(user_id=regular_user.id, name="narrow", scopes=["read", "write"])
+    db_session.add(api_key)
+    db_session.commit()
+
+    with mcp_auth_context(api_key.key, scopes=["read", "write"]):
+        with pytest.raises(ValueError, match="all your account's scopes"):
+            await change(row.id)
+
+    db_session.expire_all()
+    kept = db_session.get(LLMProviderKey, row.id)
+    assert kept is not None
+    assert (kept.key, kept.max_cost_usd_per_day, kept.is_default) == (SECRET, 5, True)
+    assert provider_api.requests == []
+
+
+@pytest.mark.asyncio
+async def test_a_full_api_key_can_change_provider_keys(db_session, regular_user, provider_api):
+    row = add_key(db_session, regular_user)
+    api_key = APIKey.create(user_id=regular_user.id, name="full")
+    db_session.add(api_key)
+    db_session.commit()
+
+    with mcp_auth_context(api_key.key):
+        saved = await agent.key_upsert.fn(key_ref=row.id, max_cost_usd_per_day="3")
+        deleted = await agent.key_delete.fn(key_ref=row.id)
+
+    assert (float(saved["max_cost_usd_per_day"]), deleted["deleted"]) == (3, row.id)
 
 
 @pytest.mark.asyncio

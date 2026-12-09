@@ -2,6 +2,7 @@
 
 import html
 import json
+import logging
 import os
 import secrets
 from typing import cast
@@ -18,20 +19,24 @@ from pydantic import BaseModel, Field
 from memory.common import settings
 from memory.common.celery_app import SYNC_GOOGLE_FOLDER, app as celery_app
 from memory.common.db.connection import DBSession, get_session, make_session
+from memory.common.db.upsert import add_or_find
 from memory.common.identity import link_proven_person
 from memory.common.db.models import User
 from memory.common.redis_pool import get_redis
 from memory.common.db.models.sources import (
+    EmailAccount,
     GoogleAccount,
     GoogleFolder,
     GoogleOAuthConfig,
 )
-from memory.common.scopes import SCOPE_ADMIN
+from memory.common.scopes import SCOPE_ADMIN, SensitivityLevelLiteral, StorableSensitivityLiteral
 from memory.api.auth import (
-    assert_project_membership,
+    apply_set_fields,
+    assert_can_place,
     get_interactive_user,
     get_session_user,
     get_user_account,
+    placement_checked,
     require_scope,
     resolve_user_filter,
 )
@@ -42,7 +47,10 @@ from memory.parsers.google_drive import (
     SHARED_WITH_ME_NAME,
     children_query,
     refresh_credentials,
+    revoke_google_token,
 )
+
+logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/google-drive", tags=["google-drive"])
 
@@ -81,7 +89,7 @@ class FolderCreate(BaseModel):
     check_interval: int = Field(60, ge=1, description="Minutes between syncs")
     # Access control
     project_id: int | None = None
-    sensitivity: str = "basic"
+    sensitivity: SensitivityLevelLiteral = "basic"
     llm_key: LLMKeyInput | None = None
 
 
@@ -95,7 +103,7 @@ class FolderUpdate(BaseModel):
     exclude_folder_ids: list[str] | None = None
     # Access control: an explicit null project_id clears it, an omitted one is unchanged
     project_id: int | None = None
-    sensitivity: str | None = None
+    sensitivity: StorableSensitivityLiteral | None = None
     llm_key: LLMKeyInput | None = None
 
 
@@ -339,6 +347,13 @@ BASE_GOOGLE_SCOPES = [
 ]
 
 
+
+def requested_google_scopes(keys: list[str] | None) -> list[str]:
+    """The base scopes plus the chosen ones (unknown keys ignored), or every scope if none are chosen."""
+    chosen = [k for k in keys if k in AVAILABLE_GOOGLE_SCOPES] if keys else list(AVAILABLE_GOOGLE_SCOPES)
+    return BASE_GOOGLE_SCOPES + [AVAILABLE_GOOGLE_SCOPES[k]["scope"] for k in chosen]
+
+
 @router.get("/available-scopes")
 def get_available_scopes(
     user: User = Depends(get_interactive_user),
@@ -370,17 +385,7 @@ def google_authorize(
         else settings.GOOGLE_REDIRECT_URI
     )
 
-    # Build scope list from user selection
-    if scopes:
-        requested_scopes = BASE_GOOGLE_SCOPES.copy()
-        for scope_key in scopes:
-            if scope_key in AVAILABLE_GOOGLE_SCOPES:
-                requested_scopes.append(AVAILABLE_GOOGLE_SCOPES[scope_key]["scope"])
-    else:
-        # Default to all available scopes
-        requested_scopes = BASE_GOOGLE_SCOPES + [
-            s["scope"] for s in AVAILABLE_GOOGLE_SCOPES.values()
-        ]
+    requested_scopes = requested_google_scopes(scopes)
 
     flow = Flow.from_client_config(
         oauth_config.to_client_config(),
@@ -509,24 +514,20 @@ def google_callback(
         credentials, user_info = exchange_google_code(session, code)
 
         # google_accounts.email is unique across users
-        account = (
-            session.query(GoogleAccount)
-            .filter(GoogleAccount.email == user_info["email"])
-            .first()
-        )
-        if account and account.user_id != user_id:
+        def find_account() -> GoogleAccount | None:
+            return session.query(GoogleAccount).filter(GoogleAccount.email == user_info["email"]).first()
+
+        account = find_account() or add_or_find(
+            session,
+            GoogleAccount(user_id=user_id, name=user_info.get("name", user_info["email"]), email=user_info["email"]),
+            find_account,
+        )[0]
+        if account.user_id != user_id:
             return callback_page(
                 "Account already connected",
                 "This Google account is connected to another memory user.",
                 409,
             )
-        if not account:
-            account = GoogleAccount(
-                user_id=user_id,
-                name=user_info.get("name", user_info["email"]),
-                email=user_info["email"],
-            )
-            session.add(account)
 
         # oauth2 v2 userinfo says verified_email; OpenID Connect's says email_verified.
         account.email_verified = user_info.get("verified_email") is True or user_info.get("email_verified") is True
@@ -641,7 +642,8 @@ def browse_folder(
             .execute()
         )
     except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Failed to list folder: {e}")
+        logger.exception("listing Google Drive folder failed for account %s", account.id)
+        raise HTTPException(status_code=502, detail="Google Drive couldn't list that folder") from e
 
     # Convert to response items
     items = []
@@ -703,8 +705,7 @@ def add_folder(
     if existing:
         raise HTTPException(status_code=400, detail="Folder already added")
 
-    # Block non-admins from tagging folders into projects they aren't in.
-    assert_project_membership(db, user, folder.project_id)
+    assert_can_place(db, user, folder.project_id, folder.sensitivity)
 
     new_folder = GoogleFolder(
         account=account,
@@ -725,6 +726,17 @@ def add_folder(
     return folder_to_response(new_folder, db, user)
 
 
+def get_folder(db: DBSession, account_id: int, folder_id: int, user: User) -> GoogleFolder:
+    """One of the account's folders, 404 unless `user` owns the account (or is admin)."""
+    get_user_account(db, GoogleAccount, account_id, user)
+    folder = db.query(GoogleFolder).filter(
+        GoogleFolder.account_id == account_id, GoogleFolder.id == folder_id
+    ).first()
+    if not folder:
+        raise HTTPException(status_code=404, detail="Folder not found")
+    return folder
+
+
 @router.patch("/accounts/{account_id}/folders/{folder_id}")
 def update_folder(
     account_id: int,
@@ -734,40 +746,19 @@ def update_folder(
     db: DBSession = Depends(get_session),
 ) -> FolderResponse:
     """Update a folder's configuration."""
-    get_user_account(db, GoogleAccount, account_id, user)  # Verify ownership
-    folder = (
-        db.query(GoogleFolder)
-        .filter(
-            GoogleFolder.account_id == account_id,
-            GoogleFolder.id == folder_id,
-        )
-        .first()
+    folder = get_folder(db, account_id, folder_id, user)
+
+    apply_set_fields(
+        folder,
+        updates,
+        ("folder_name", "recursive", "include_shared", "tags", "check_interval", "active", "exclude_folder_ids"),
     )
 
-    if not folder:
-        raise HTTPException(status_code=404, detail="Folder not found")
-
-    if updates.folder_name is not None:
-        folder.folder_name = updates.folder_name
-    if updates.recursive is not None:
-        folder.recursive = updates.recursive
-    if updates.include_shared is not None:
-        folder.include_shared = updates.include_shared
-    if updates.tags is not None:
-        folder.tags = updates.tags
-    if updates.check_interval is not None:
-        folder.check_interval = updates.check_interval
-    if updates.active is not None:
-        folder.active = updates.active
-    if updates.exclude_folder_ids is not None:
-        folder.exclude_folder_ids = updates.exclude_folder_ids
-
-    if "project_id" in updates.model_fields_set:
-        if updates.project_id is not None:
-            assert_project_membership(db, user, updates.project_id)
-        folder.project_id = updates.project_id
-    if updates.sensitivity is not None:
-        folder.sensitivity = updates.sensitivity
+    with placement_checked(db, user, [[folder]]):
+        if "project_id" in updates.model_fields_set:
+            folder.project_id = updates.project_id
+        if updates.sensitivity is not None:
+            folder.sensitivity = updates.sensitivity
     apply_llm_key(db, user, folder, updates.llm_key)
 
     db.commit()
@@ -784,18 +775,7 @@ def remove_folder(
     db: DBSession = Depends(get_session),
 ):
     """Remove a folder from sync."""
-    get_user_account(db, GoogleAccount, account_id, user)  # Verify ownership
-    folder = (
-        db.query(GoogleFolder)
-        .filter(
-            GoogleFolder.account_id == account_id,
-            GoogleFolder.id == folder_id,
-        )
-        .first()
-    )
-
-    if not folder:
-        raise HTTPException(status_code=404, detail="Folder not found")
+    folder = get_folder(db, account_id, folder_id, user)
 
     db.delete(folder)
     db.commit()
@@ -812,18 +792,7 @@ def trigger_sync(
     db: DBSession = Depends(get_session),
 ):
     """Manually trigger a sync for a folder."""
-    get_user_account(db, GoogleAccount, account_id, user)  # Verify ownership
-    folder = (
-        db.query(GoogleFolder)
-        .filter(
-            GoogleFolder.account_id == account_id,
-            GoogleFolder.id == folder_id,
-        )
-        .first()
-    )
-
-    if not folder:
-        raise HTTPException(status_code=404, detail="Folder not found")
+    folder = get_folder(db, account_id, folder_id, user)
 
     task = celery_app.send_task(
         SYNC_GOOGLE_FOLDER,
@@ -840,13 +809,25 @@ def disconnect_account(
     user: User = Depends(get_interactive_user),
     db: DBSession = Depends(get_session),
 ):
-    """Disconnect a Google account (removes account and all folders)."""
+    """Disconnect a Google account: revoke its grant at Google, best effort, and
+    remove the account and all its folders. token_revoked says whether Google
+    confirmed the revoke."""
     account = get_user_account(db, GoogleAccount, account_id, user)
+    token = account.refresh_token or account.access_token
+    # The user decides what happens to the mail it syncs, by removing those accounts first.
+    using = [name for (name,) in db.query(EmailAccount.name).filter(EmailAccount.google_account_id == account.id)]
+    if using:
+        raise HTTPException(
+            status_code=409,
+            detail=f"Gmail email accounts use this Google account: {', '.join(using)}. Remove them first.",
+        )
 
     db.delete(account)
     db.commit()
+    # After the commit: a failed delete must not leave an account whose grant is dead.
+    token_revoked = revoke_google_token(token) if token else True
 
-    return {"status": "disconnected"}
+    return {"status": "disconnected", "token_revoked": token_revoked}
 
 
 class ReauthorizeRequest(BaseModel):
@@ -881,18 +862,7 @@ def reauthorize_account(
         else settings.GOOGLE_REDIRECT_URI
     )
 
-    # Build scope list from user selection
-    scopes = request.scopes if request else None
-    if scopes:
-        requested_scopes = BASE_GOOGLE_SCOPES.copy()
-        for scope_key in scopes:
-            if scope_key in AVAILABLE_GOOGLE_SCOPES:
-                requested_scopes.append(AVAILABLE_GOOGLE_SCOPES[scope_key]["scope"])
-    else:
-        # Default to all available scopes
-        requested_scopes = BASE_GOOGLE_SCOPES + [
-            s["scope"] for s in AVAILABLE_GOOGLE_SCOPES.values()
-        ]
+    requested_scopes = requested_google_scopes(request.scopes if request else None)
 
     flow = Flow.from_client_config(
         oauth_config.to_client_config(),

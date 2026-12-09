@@ -5,8 +5,6 @@ implementations need the API package (fastmcp, the MCP server, enqueue_run), whi
 only the agents-worker image installs, while every worker autodiscovers this module.
 """
 
-import asyncio
-
 from memory.common import module_settings, settings
 from memory.common.celery_app import (
     FIRE_SUBSCRIPTION,
@@ -40,8 +38,9 @@ def run_agent(run_id: str) -> None:
     """Run one agent. A redelivery finds the run no longer pending and does nothing."""
     follow_module_flags()
     from memory.agents.runner import execute_run
+    from memory.common.mcp_oauth import run_to_end
 
-    asyncio.run(execute_run(run_id))
+    run_to_end(execute_run(run_id))
 
 
 @app.task(name=FIRE_SUBSCRIPTION)

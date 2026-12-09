@@ -20,14 +20,23 @@ export const TaskPeopleField = ({ createTasks, people, owner, ownerIsYou, onChan
   const { listPeople } = usePeople()
   const [query, setQuery] = useState('')
   const [found, setFound] = useState<PersonRef[]>([])
+  const [searchError, setSearchError] = useState<string | null>(null)
 
   useEffect(() => {
     let live = true
     const timer = setTimeout(() => {
       listPeople({ search: query.trim() || undefined, limit: 20 })
-        .then(results => live && setFound(results.map(p => ({ id: p.id, display_name: p.display_name }))))
-        // Without the people scope the search fails; "Only me" still works.
-        .catch(() => live && setFound([]))
+        .then(results => {
+          if (!live) return
+          setFound(results.map(p => ({ id: p.id, display_name: p.display_name })))
+          setSearchError(null)
+        })
+        // Without the people scope the search fails; "Only me" still works, so say why no one else shows.
+        .catch(e => {
+          if (!live) return
+          setFound([])
+          setSearchError(e instanceof Error ? e.message : String(e))
+        })
     }, SEARCH_DELAY_MS)
     return () => { live = false; clearTimeout(timer) }
   }, [listPeople, query])
@@ -50,6 +59,7 @@ export const TaskPeopleField = ({ createTasks, people, owner, ownerIsYou, onChan
       {createTasks && (
         <Field
           label="Only for these people"
+          error={searchError && `People search isn't available: ${searchError}`}
           hint="Leave empty to make a task for every action item. Once anyone is picked, action items assigned to someone else or to nobody make no task. An assignee matches by full name, alias or email, so add the name you go by in meetings as an alias."
         >
           <MultiSelect

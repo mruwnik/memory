@@ -209,6 +209,26 @@ step first: it records the rollback target and backup.
 
 Restoring the dump is the supported downgrade path, not `alembic downgrade`.
 
+Rolling back to v0.5.12 or older, which run Qdrant v1.14, also needs Qdrant's
+storage from before the update: v1.14 reads storage that v1.16 has opened
+without an error, and returns wrong filtered results. The first start of the
+newer release kept a copy in the `qdrant_snapshots` volume, and
+`tools/ops/rollback.sh` puts it back. By hand, run this before the
+`git checkout` above:
+
+```bash
+docker compose stop qdrant && \
+docker compose run --rm --no-deps -T --entrypoint bash qdrant -c \
+  'cd /qdrant/storage && test -d ../snapshots/pre-1.15-storage && touch .memory-putback-incomplete && find . -mindepth 1 ! -name .memory-putback-incomplete -delete && cp -a ../snapshots/pre-1.15-storage/. . && rm .memory-putback-incomplete'
+```
+
+If it stops part-way, Qdrant refuses to start until it is run again.
+
+If there is no copy (`rollback.sh` refuses, or `/qdrant/snapshots/pre-1.15-storage`
+is missing because the disk was short), finish the update instead: wait for
+Qdrant and re-run `tools/update.sh`. Going back anyway means emptying Qdrant's
+volume after the rollback and reingesting everything.
+
 After a rollback, items ingested after the backup may still have vectors in
 Qdrant even though their Postgres rows are gone. The periodic
 `clean-all-collections` maintenance task deletes those orphaned vectors. To

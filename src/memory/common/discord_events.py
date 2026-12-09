@@ -258,8 +258,12 @@ def verify_disowned(bot_id: int | None, item_ids: Sequence[int]) -> None:
     holds them: their text is only what another owner pushed."""
     if bot_id is None:
         return
+    queue_verification(app, bot_id, item_ids)
+
+
+def queue_verification(celery_app, bot_id: int, item_ids: Sequence[int]) -> None:
     for start in range(0, len(item_ids), VERIFY_CHUNK):
-        app.send_task(VERIFY_DISCORD_MESSAGES, args=[bot_id, list(item_ids[start:start + VERIFY_CHUNK])])
+        celery_app.send_task(VERIFY_DISCORD_MESSAGES, args=[bot_id, list(item_ids[start:start + VERIFY_CHUNK])])
 
 
 def hand_off_server(session: DBSession, server: DiscordServer, leaving: DiscordBot) -> None:

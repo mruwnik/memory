@@ -16,6 +16,7 @@ from memory.parsers.lesswrong import (
 )
 from memory.common.db.connection import make_session
 from memory.common.db.models import ForumComment, ForumPost, ForumSyncConfig
+from memory.common.one_line_logs import log_url
 from memory.common.db.models.sources import LESSWRONG
 from memory.common.celery_app import (
     app,
@@ -87,7 +88,7 @@ def sync_lesswrong_post(
     tags: list[str] | None = None,
 ):
     tags = tags or []
-    logger.info(f"Syncing LessWrong post {post['url']}")
+    logger.info(f"Syncing LessWrong post {log_url(post['url'])}")
     sha256 = create_content_hash(post["content"])
 
     post["tags"] = list(set(post["tags"] + tags))
@@ -105,7 +106,7 @@ def sync_lesswrong_post(
             session, ForumPost, url=post_obj.url, sha256=sha256
         )
         if existing_post:
-            logger.info(f"LessWrong post already exists: {existing_post.title}")
+            logger.info(f"LessWrong post already exists: {existing_post.id}")
             return create_task_result(existing_post, "already_exists", url=post_obj.url)
 
         return process_content_item(post_obj, session)

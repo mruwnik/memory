@@ -1,15 +1,18 @@
 import { useState, useEffect, useCallback, useRef } from 'react'
 import { useBooks, Book } from '@/hooks/useBooks'
-import { Badge, EmptyState, ErrorState, List, LoadingState, Notice, Row, Section } from '@/components/shared/ui'
+import { Badge, EmptyState, ErrorState, List, LoadingState, Notice, Pager, RefreshButton, Row, Section } from '@/components/shared/ui'
 import { useSourcesContext } from '../context'
-import { FileButton } from '../shared'
+import { FileButton, uploadEach, useLoadError } from '../shared'
 import { fileUrl } from '@/utils/files'
+
+const PAGE_SIZE = 50
 
 export const BooksPanel = () => {
   const { listBooks, uploadBook } = useBooks()
   const [books, setBooks] = useState<Book[]>([])
+  const [page, setPage] = useState(0)
   const [loading, setLoading] = useState(true)
-  const [error, setError] = useState<string | null>(null)
+  const { error, reloadError, loadSucceeded, loadFailed } = useLoadError()
   const [uploading, setUploading] = useState(false)
   const [uploadError, setUploadError] = useState<string | null>(null)
   const [uploadSuccess, setUploadSuccess] = useState<string | null>(null)
@@ -18,16 +21,16 @@ export const BooksPanel = () => {
   const { refreshCounts } = useSourcesContext()
   const loadBooks = useCallback(async () => {
     try {
-      const data = await listBooks()
+      const data = await listBooks({ limit: PAGE_SIZE, offset: page * PAGE_SIZE })
       setBooks(data)
-      setError(null)
+      loadSucceeded()
     } catch (e) {
-      setError(e instanceof Error ? e.message : 'Failed to load books')
+      loadFailed(e, 'Failed to load books')
     } finally {
       setLoading(false)
       refreshCounts()
     }
-  }, [listBooks, refreshCounts])
+  }, [listBooks, refreshCounts, page, loadSucceeded, loadFailed])
 
   useEffect(() => { loadBooks() }, [loadBooks])
 
@@ -40,14 +43,11 @@ export const BooksPanel = () => {
     setUploadSuccess(null)
 
     try {
-      for (const file of Array.from(files)) {
-        await uploadBook(file)
-      }
-      setUploadSuccess(`${files.length} book(s) uploaded and queued for processing`)
-      loadBooks()
-    } catch (e) {
-      setUploadError(e instanceof Error ? e.message : 'Upload failed')
+      const { uploaded, failed } = await uploadEach(Array.from(files), uploadBook)
+      if (uploaded) setUploadSuccess(`${uploaded} book(s) uploaded and queued for processing`)
+      setUploadError(failed)
     } finally {
+      loadBooks()
       setUploading(false)
       if (fileInputRef.current) {
         fileInputRef.current.value = ''
@@ -61,16 +61,18 @@ export const BooksPanel = () => {
   return (
     <Section
       title="Books"
-      description={`${books.length} books`}
-      actions={
+      description="Ebooks by title"
+      actions={<>
+        <RefreshButton onClick={loadBooks} />
         <FileButton inputRef={fileInputRef} label="Upload books" busy={uploading}
           accept=".epub,.pdf,.mobi,.azw,.azw3" multiple onChange={handleUpload} />
-      }
+      </>}
     >
+      {reloadError && <Notice tone="error" onRetry={loadBooks}>Couldn't refresh the books: {reloadError}</Notice>}
       {uploadError && <Notice tone="error">{uploadError}</Notice>}
       {uploadSuccess && <Notice tone="success">{uploadSuccess}</Notice>}
 
-      {books.length === 0 ? (
+      {books.length === 0 && page === 0 ? (
         <EmptyState message="No books indexed yet" actionLabel="Upload books" onAction={() => fileInputRef.current?.click()} />
       ) : (
         <List>
@@ -91,6 +93,9 @@ export const BooksPanel = () => {
             />
           ))}
         </List>
+      )}
+      {(page > 0 || books.length === PAGE_SIZE) && (
+        <Pager page={page} hasMore={books.length === PAGE_SIZE} onPage={setPage} />
       )}
     </Section>
   )

@@ -1,9 +1,8 @@
 import { useState, useEffect, useCallback, useRef } from 'react'
 import { useSources, TranscriptAccount, LLMKeyChoice } from '@/hooks/useSources'
-import { useModule } from '@/hooks/useModule'
 import { useAuth } from '@/hooks/useAuth'
-import { useProjects, Project } from '@/hooks/useProjects'
-import { ProjectField, PUSH_CAUSES, PushBadge, SensitivitySelect, SourceRow, TagsInput } from '../shared'
+import { Project } from '@/hooks/useProjects'
+import { ProjectField, PUSH_CAUSES, PushBadge, SensitivitySelect, SourceRow, TagsInput, useSourceProjects } from '../shared'
 import { RowError, Button, ConfirmButton, DetailList, EmptyState, ErrorState, Field, FieldRow, FormActions, Input, List, LoadingState, Modal, Notice, Section, Select, useActionNotice, CopyButton, NewTabLink } from '@/components/shared/ui'
 import { useSourcesContext } from '../context'
 import { LLMKeyField, llmKeyLabel } from '../LLMKeyField'
@@ -19,8 +18,7 @@ export const TranscriptsPanel = () => {
     rescanTranscriptAccount,
     listTranscriptProviders,
   } = useSources()
-  const { listProjects } = useProjects()
-  const teamsOn = useModule('teams')
+  const listProjects = useSourceProjects()
   const { userId, refreshCounts } = useSourcesContext()
   const [accounts, setAccounts] = useState<TranscriptAccount[]>([])
   const [providers, setProviders] = useState<string[]>([])
@@ -31,14 +29,14 @@ export const TranscriptsPanel = () => {
   const [showForm, setShowForm] = useState(false)
   const [editingAccount, setEditingAccount] = useState<TranscriptAccount | null>(null)
   const [pushAccount, setPushAccount] = useState<TranscriptAccount | null>(null)
-  const { run, notice } = useActionNotice()
+  const { run, notice } = useActionNotice({ floating: true })
 
   const loadAccounts = useCallback(async () => {
     try {
       const [accountData, providerData, projectData] = await Promise.all([
         listTranscriptAccounts(userId),
         listTranscriptProviders(),
-        (teamsOn ? listProjects() : Promise.resolve<Project[]>([])),
+        listProjects(),
       ])
       setAccounts(accountData)
       setProviders(providerData.providers)
@@ -51,7 +49,7 @@ export const TranscriptsPanel = () => {
       setLoading(false)
       refreshCounts()
     }
-  }, [listTranscriptAccounts, listTranscriptProviders, listProjects, teamsOn, userId, refreshCounts])
+  }, [listTranscriptAccounts, listTranscriptProviders, listProjects, userId, refreshCounts])
 
   useEffect(() => { loadAccounts() }, [loadAccounts])
 
@@ -109,6 +107,7 @@ export const TranscriptsPanel = () => {
               key={account.id}
               title={account.name}
               subtitle={account.provider}
+              deleteConsequence="Transcripts already collected stay."
               active={account.active}
               lastSyncAt={account.last_sync_at}
               sync={account}
@@ -215,7 +214,7 @@ const TranscriptForm = ({ account, providers, pushOnly, projects, onSubmit, onCa
       const data: any = {
         name: formData.name,
         tags: formData.tags,
-        project_id: formData.project_id,
+        project_id: formData.project_id ?? null,
         sensitivity: formData.sensitivity,
         create_tasks: formData.create_tasks,
         task_person_ids: formData.task_people.map(p => p.id),
@@ -361,7 +360,7 @@ const PushModal = ({ account, onClose }: PushModalProps) => {
   const [secret, setSecret] = useState<string | null>(null)
   // An account without a secret gets one on open, so the setup step never shows "not set".
   const [generating, setGenerating] = useState(!account.webhook_secret_hint)
-  const { run, notice } = useActionNotice()
+  const { run, notice } = useActionNotice({ floating: true })
   const fireflies = account.provider === 'fireflies'
 
   const generate = () => run(async () => {

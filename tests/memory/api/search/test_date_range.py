@@ -1,11 +1,15 @@
 from datetime import date, datetime, timezone
 
 import pytest
-from sqlalchemy import update
+from sqlalchemy import DateTime, update
 
-from memory.api.search.date_range import date_bounds, source_ids_in_range
+from memory.api.search.date_range import EVENT_TIMES, date_bounds, source_ids_in_range
+from memory.api.search.scope_filters import apply_scope_filters
 from memory.common.access_control import AccessFilter
 from memory.common.db.models import (
+    BeeperChat,
+    BeeperMessage,
+    BeeperNetwork,
     CalendarEvent,
     GithubPR,
     MailMessage,
@@ -40,10 +44,12 @@ def test_date_bounds_cover_whole_days_with_timezone_slack(start, end, expected):
 
 
 @pytest.fixture
-def items(db_session):
+def items(db_session, beeper_account):
     workspace = SlackWorkspace(id="T1", name="WS")
     channel = SlackChannel(id="C1", workspace_id="T1", name="general", channel_type="channel")
-    db_session.add_all([workspace, channel])
+    network = BeeperNetwork(account=beeper_account, network_account_id="wa.1", network="WhatsApp", display_name="WA")
+    chat = BeeperChat(network=network, chat_id="!c:wa", title="c", chat_type="group")
+    db_session.add_all([workspace, channel, network, chat])
     db_session.flush()
 
     def sha(name: str) -> bytes:
@@ -66,6 +72,11 @@ def items(db_session):
         ),
         "event_future": CalendarEvent(
             sha256=sha("event_future"), event_title="sync", start_time=at(28), inserted_at=LONG_AGO,
+        ),
+        # Beeper history is backfilled: months of messages share one inserted_at.
+        "beeper_in": BeeperMessage(
+            sha256=sha("beeper_in"), modality="message", chat_id=chat.id, message_id="m1",
+            sent_at=at(20), inserted_at=LONG_AGO,
         ),
         "meeting_in": Meeting(sha256=sha("meeting_in"), modality="test", meeting_date=at(20), inserted_at=LONG_AGO),
         "task_due_in": Task(sha256=sha("task_due_in"), modality="test", task_title="t", due_date=at(20), inserted_at=at(25)),
@@ -93,6 +104,7 @@ def items(db_session):
                 "mail_in",
                 "mail_unsent_in",
                 "slack_in",
+                "beeper_in",
                 "meeting_in",
                 "task_due_in",
                 "task_created_in",
@@ -109,6 +121,29 @@ def test_source_ids_in_range_uses_each_types_event_time(db_session, items, start
     assert found == {items[name] for name in expected}
 
 
+def test_every_type_with_a_timestamp_of_its_own_has_an_event_time():
+    dated = {mapper.class_ for model in EVENT_TIMES for mapper in model.__mapper__.self_and_descendants}
+    timestamped = {
+        mapper.class_
+        for mapper in SourceItem.__mapper__.self_and_descendants
+        if mapper.local_table is not SourceItem.__table__
+        and any(isinstance(column.type, DateTime) for column in mapper.local_table.c)
+    }
+
+    assert timestamped - dated == set()
+
+
+@pytest.mark.parametrize("start, end", [(at(19, 0), at(21, 0)), (at(27, 0), None), (None, at(2, 0))])
+def test_list_and_count_date_items_as_search_does(db_session, items, start, end):
+    query = apply_scope_filters(
+        db_session.query(SourceItem.id).filter(SourceItem.id.in_(items.values())),
+        since=start and start.isoformat(),
+        until=end and end.isoformat(),
+    )
+
+    assert {row.id for row in query} == set(source_ids_in_range(db_session, start, end, None))
+
+
 def test_source_ids_in_range_includes_untyped_items(db_session, items):
     db_session.execute(
         update(SourceItem).where(SourceItem.id == items["note_in"]).values(type=None)
@@ -121,7 +156,7 @@ def test_source_ids_in_range_includes_untyped_items(db_session, items):
 def test_source_ids_in_range_keeps_only_the_searched_modalities(db_session, items):
     found = source_ids_in_range(db_session, at(19, 0), at(21, 0), None, {"message"})
 
-    assert found == [items["slack_in"]]
+    assert sorted(found) == sorted([items["slack_in"], items["beeper_in"]])
 
 
 def test_source_ids_in_range_requires_a_bound(db_session):

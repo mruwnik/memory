@@ -339,6 +339,16 @@ def test_summaries_use_the_session_owners_key(db_session, llm_key, scripted_llm)
     assert scripted_llm.requests[0]["api_key"] == "sk-test-default"
 
 
+def test_conversation_text_stops_reading_once_it_has_enough(sessions_dir):
+    events = make_events(2000, words_per_message=100)
+    write_transcript(sessions_dir / "1/long.jsonl", events)
+
+    text = sessions_tasks.extract_conversation_text("1/long.jsonl")
+
+    assert text.startswith("User: message 0: ")
+    assert sessions_tasks.MAX_CONVERSATION_LENGTH < len(text) < sessions_tasks.MAX_CONVERSATION_LENGTH + 600
+
+
 def queued_by_stale_sweep(coding_session, sessions_dir, monkeypatch) -> tuple[list, dict]:
     write_transcript(sessions_dir / coding_session.transcript_path, make_events(4))
     queued = []
@@ -375,6 +385,27 @@ def test_summarize_session_stores_the_summary(
     assert result == {"status": "success", "summary": "Fixed the login loop."}
     assert coding_session.summary == "Fixed the login loop."
     assert coding_session.summary_updated_at is not None
+
+
+@pytest.mark.parametrize(
+    "events, answer",
+    [
+        ([make_event("system", "hook ran", "2026-07-01T12:00:00Z")], "unused"),
+        (make_events(4), "  "),
+    ],
+)
+def test_a_session_that_yields_no_summary_is_not_retried_until_it_changes(
+    indexing_env, coding_session, sessions_dir, llm_key, scripted_llm, monkeypatch, events, answer
+):
+    write_transcript(sessions_dir / coding_session.transcript_path, events)
+    scripted_llm.script = [reply(answer)]
+    sessions_tasks.summarize_session(str(coding_session.id))
+    queued = []
+    monkeypatch.setattr(sessions_tasks.summarize_session, "delay", queued.append)
+
+    sessions_tasks.summarize_stale_sessions()
+
+    assert (queued, coding_session.summary) == ([], None)
 
 
 def test_summarizing_a_session_without_a_key_is_skipped(

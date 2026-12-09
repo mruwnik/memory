@@ -21,8 +21,6 @@ from memory.common.project.errors import (
     GithubSyncError,
     InvalidRepoPathError,
     LinkedItemsError,
-    MilestoneCreationFailedError,
-    MilestoneNotFoundOnGithubError,
     ProjectAlreadyAttachedError,
     ProjectStateInconsistentError,
     RepoCreationFailedError,
@@ -180,21 +178,9 @@ def handle_promote_to_milestone(
             "Cannot promote to milestone: project has no repo."
         )
 
-    if create_milestone:
-        ms_data, _ = client.ensure_milestone(repo.owner, repo.name, milestone_title)
-    else:
-        ms_data = None
-        for ms in client.fetch_milestones(repo.owner, repo.name):
-            if ms["title"] == milestone_title:
-                ms_data = ms
-                break
-        if ms_data is None:
-            raise MilestoneNotFoundOnGithubError(
-                milestone_title, repo.owner, repo.name
-            )
-
-    if not ms_data:
-        raise MilestoneCreationFailedError(milestone_title)
+    ms_data, _ = _client.milestone_on_github(
+        client, repo.owner, repo.name, milestone_title, create_milestone
+    )
 
     project.github_id = ms_data["github_id"]
     project.number = ms_data["number"]

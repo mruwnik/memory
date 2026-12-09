@@ -376,6 +376,28 @@ def test_items_with_a_key_get_a_summary_chunk_paid_with_it(db_session, regular_u
     assert scripted_llm.requests[0]["api_key"] == "sk-test-default"
 
 
+def test_an_inline_summary_runs_with_no_transaction_open(
+    db_session, regular_user, llm_key, scripted_llm, monkeypatch
+):
+    # A summary can outlast Postgres' idle_in_transaction timeout as well as
+    # an embed can. Production sessions keep attributes across a commit.
+    db_session.expire_on_commit = False
+    scripted_llm.script = [submitted({"summary": "short", "tags": ["t"]})]
+    note = note_by(db_session, regular_user.id)
+    open_during_summary = []
+    summarise = embedding.run_agent_sync
+
+    def recording(*args, **kwargs):
+        open_during_summary.append(db_session.in_transaction())
+        return summarise(*args, **kwargs)
+
+    monkeypatch.setattr(embedding, "run_agent_sync", recording)
+
+    embedding.embed_source_item(note, db_session.commit)
+
+    assert open_during_summary == [False]
+
+
 def test_items_without_a_key_are_embedded_without_a_summary(db_session, regular_user, scripted_llm):
     note = note_by(db_session, regular_user.id)
 

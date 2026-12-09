@@ -150,7 +150,8 @@ class PersonRef:
 
 
 class UserProxy:
-    """Minimal detached user for access control: id, scopes and person.
+    """Minimal detached user for access control: id, scopes and person, and the
+    timezone tools read days in.
 
     ``person`` carries only the id, which is all the access rules read, so the
     proxy gets the Person override and team roles a full ``User`` would.
@@ -165,6 +166,7 @@ class UserProxy:
         self.scopes: list[str] = [str(s) for s in raw_scopes]
         person_id = user_dict.get("person_id")
         self.person = PersonRef(person_id) if person_id is not None else None
+        self.timezone: str = user_dict.get("timezone") or "UTC"
 
     @classmethod
     def from_user(cls, user: "User", scopes: list[str] | None = None) -> "UserProxy":
@@ -174,6 +176,7 @@ class UserProxy:
                 "id": user.id,
                 "scopes": list(user.scopes or []) if scopes is None else scopes,
                 "person_id": user.person.id if user.person else None,
+                "timezone": user.timezone,
             }
         )
 
@@ -409,11 +412,12 @@ def get_accessible_source_item_by_filename(
 
     Only item types that keep files on disk count, and only for a path inside
     that type's storage dir; hidden (dot-prefixed) segments are never served.
+    A book's file counts only when every one of its sections is readable.
 
     Raises:
-        FileNotFoundError: if no SourceItem owns this filename.
-        PermissionError:   if the SourceItem exists but the caller cannot
-                           read it.
+        FileNotFoundError: if no SourceItem the caller can read owns this
+            filename. An unreadable item answers the same, so callers can't
+            probe which names other users hold.
 
     Returns:
         The SourceItem.
@@ -436,9 +440,19 @@ def get_accessible_source_item_by_filename(
 
     # user_can_access applies the "hidden" tombstone to everyone, admins included.
     project_roles = {} if has_admin_scope(user) else get_user_project_roles(session, user)
-    readable = next((item for item in items if user_can_access(user, item, project_roles)), None)
+    denied = [item for item in items if not user_can_access(user, item, project_roles)]
+    # A book's file holds every section: reading one of them isn't reading the book.
+    partly_denied_books = {getattr(item, "book_id") for item in denied if item.type == "book_section"}
+    readable = next(
+        (
+            item
+            for item in items
+            if item not in denied and getattr(item, "book_id", None) not in partly_denied_books
+        ),
+        None,
+    )
     if readable is None:
-        raise PermissionError(filename)
+        raise FileNotFoundError(filename)
     return readable
 
 
@@ -805,45 +819,14 @@ def user_can_access_team(
 def filter_projects_query(
     db: "Session | scoped_session[Session]", user: UserLike, query: Query[Project]
 ) -> Query[Project]:
-    """Filter a project query to only include projects the user can access.
-
-    Admins see all projects. Regular users only see projects they have
-    team membership access to.
-
-    Usage:
-        query = db.query(Project)
-        query = filter_projects_query(db, user, query)
-
-    Returns the filtered query.
-    """
-    accessible_ids = get_accessible_project_ids(db, user)
-    if accessible_ids is None:
-        return query  # Admins see all
-
-    if not accessible_ids:
-        # Return query that matches nothing
-        return query.filter(literal(False))
-    return query.filter(Project.id.in_(accessible_ids))
+    """Only the projects `user` reaches through a team; admins see all."""
+    ids = get_accessible_project_ids(db, user)
+    return query if ids is None else query.filter(Project.id.in_(ids))
 
 
 def filter_teams_query(
     db: "Session | scoped_session[Session]", user: UserLike, query: Query[Team]
 ) -> Query[Team]:
-    """Filter a team query to only include teams the user can access.
-
-    Admins see all teams. Regular users only see teams they are members of.
-
-    Usage:
-        query = db.query(Team)
-        query = filter_teams_query(db, user, query)
-
-    Returns the filtered query.
-    """
-    accessible_ids = get_accessible_team_ids(db, user)
-    if accessible_ids is None:
-        return query  # Admins see all
-
-    if not accessible_ids:
-        # Return query that matches nothing
-        return query.filter(literal(False))
-    return query.filter(Team.id.in_(accessible_ids))
+    """Only the teams `user` belongs to; admins see all."""
+    ids = get_accessible_team_ids(db, user)
+    return query if ids is None else query.filter(Team.id.in_(ids))

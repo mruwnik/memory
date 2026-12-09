@@ -73,12 +73,6 @@ describe('useTasks.getTask', () => {
     const { getTask } = setup()
     expect(await getTask(1)).toBeNull()
   })
-
-  it('throws when the response carries an error', async () => {
-    mockFetchRoutes({ organizer_fetch: mcpResult({ error: 'not found' }) })
-    const { getTask } = setup()
-    await expect(getTask(99)).rejects.toThrow('not found')
-  })
 })
 
 describe('useTasks.createTask', () => {

@@ -6,23 +6,22 @@ OR of per-type id subqueries. The subqueries never correlate with the outer
 query, so they compose with any joins the caller already made.
 """
 
-from datetime import datetime, timedelta, timezone
-from typing import Callable
+import typing
+from datetime import date, datetime, timedelta, timezone
 
-from sqlalchemy import Float, Text, and_, cast, func, or_, select
+from sqlalchemy import Text, cast, func, or_, select
 
+from memory.api.search.date_range import event_time_clause
 from memory.api.search.filters import beeper_chat_ids, escape_like
+from memory.api.search.types import MCPSearchFilters
 from memory.common.db.models import (
     BeeperMessage,
     BlogPost,
-    CalendarEvent,
     ChatMessage,
     Comic,
     DiscordChannel,
     DiscordMessage,
     DiscordUser,
-    EmailAttachment,
-    ForumComment,
     ForumPost,
     GitCommit,
     GithubItem,
@@ -31,24 +30,6 @@ from memory.common.db.models import (
     SlackMessage,
     SourceItem,
 )
-
-# When each type's content happened; types not listed fall back to inserted_at.
-CONTENT_DATES = [
-    (MailMessage, MailMessage.sent_at),
-    (DiscordMessage, DiscordMessage.sent_at),
-    (BeeperMessage, BeeperMessage.sent_at),
-    (ChatMessage, ChatMessage.sent_at),
-    (SlackMessage, func.to_timestamp(cast(SlackMessage.message_ts, Float))),
-    (GitCommit, GitCommit.author_date),
-    (GithubItem, GithubItem.created_at),
-    (BlogPost, BlogPost.published),
-    (ForumPost, ForumPost.published_at),
-    (ForumComment, ForumComment.posted_at),
-    (Comic, Comic.published),
-    (EmailAttachment, EmailAttachment.created_at),
-    (CalendarEvent, CalendarEvent.start_time),
-]
-
 
 def ids_of(model, *conditions):
     return SourceItem.id.in_(select(model.id).where(*conditions).correlate(None))
@@ -62,21 +43,29 @@ def parse_bound(name: str, value: str) -> datetime:
     return parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)
 
 
-def content_date_clause(compare: Callable):
-    dated = [
-        ids_of(model, compare(func.coalesce(column, model.inserted_at)))
-        for model, column in CONTENT_DATES
-    ]
-    identities = [
-        mapper.polymorphic_identity
-        for model, _ in CONTENT_DATES
-        for mapper in model.__mapper__.self_and_descendants
-    ]
-    undated = and_(
-        or_(SourceItem.type.is_(None), SourceItem.type.notin_(identities)),
-        compare(SourceItem.inserted_at),
-    )
-    return or_(*dated, undated)
+def end_bound(name: str, value: str) -> datetime:
+    """An inclusive upper bound; a bare date means through the end of that day."""
+    end = parse_bound(name, value)
+    try:
+        date.fromisoformat(value)
+    except ValueError:
+        return end
+    return end + timedelta(days=1) - timedelta(microseconds=1)
+
+
+# Content date filters both search arms compare as given, so they are parsed
+# once here: a value Qdrant can't read as a datetime would empty the vector arm.
+START_DATE_FILTERS = ("min_sent_at", "min_published")
+END_DATE_FILTERS = ("max_sent_at", "max_published")
+
+
+def with_parsed_dates(filters: MCPSearchFilters) -> MCPSearchFilters:
+    """``filters`` with its content date bounds as full ISO datetimes. Raises ValueError."""
+    parsed = {
+        **{k: parse_bound(k, v).isoformat() for k in START_DATE_FILTERS if (v := filters.get(k))},
+        **{k: end_bound(k, v).isoformat() for k in END_DATE_FILTERS if (v := filters.get(k))},
+    }
+    return typing.cast(MCPSearchFilters, filters | parsed)
 
 
 def channel_clause(channel: str):
@@ -172,13 +161,10 @@ def apply_scope_filters(
 ):
     if since:
         start = parse_bound("since", since)
-        query = query.filter(content_date_clause(lambda column: column >= start))
+        query = query.filter(event_time_clause(lambda column: column >= start))
     if until:
-        end = parse_bound("until", until)
-        # A bare date means through the end of that day.
-        if len(until) == len("YYYY-MM-DD"):
-            end += timedelta(days=1) - timedelta(microseconds=1)
-        query = query.filter(content_date_clause(lambda column: column <= end))
+        end = end_bound("until", until)
+        query = query.filter(event_time_clause(lambda column: column <= end))
     if channel:
         query = query.filter(channel_clause(channel))
     if author:

@@ -1,9 +1,9 @@
 import hashlib
 from datetime import datetime, timedelta, timezone
-from unittest.mock import MagicMock, Mock, patch
+from unittest.mock import MagicMock, Mock, PropertyMock, patch
 
 import pytest
-from memory.common import settings
+from memory.common import content_processing, settings
 
 from memory.common.db.models import (
     AgentObservation,
@@ -14,6 +14,7 @@ from memory.common.db.models import (
     ForumPost,
     MailMessage,
     SourceItem,
+    SummaryRequest,
 )
 from memory.common.embedding import EmbeddingError, EmbeddingsNotConfigured
 from memory.common.content_processing import (
@@ -535,6 +536,108 @@ def test_clear_item_chunks_deletes_vectors_from_each_chunks_collection(
     left = [p.id for name in collections for p in qdrant.retrieve(name, ids=chunk_ids)]
     assert left == []
     assert db_session.query(Chunk).filter(Chunk.source_id == observation.id).count() == 0
+
+
+def test_clear_item_chunks_keeps_the_rows_when_qdrant_refuses(db_session, monkeypatch):
+    observation = AgentObservation(
+        sha256=b"keep_obs" + bytes(24),
+        content="User prefers tea",
+        subject="drinks",
+        observation_type="preference",
+        agent_model="test",
+        modality="observation",
+    )
+    db_session.add(observation)
+    db_session.flush()
+    embed_source_item(observation)
+    db_session.flush()
+    count = len(observation.chunks)
+
+    def refuse(chunks):
+        raise IOError("qdrant down")
+
+    monkeypatch.setattr(content_processing, "delete_chunk_vectors", refuse)
+
+    # Dropping the rows anyway would orphan their vectors as duplicate search results.
+    with pytest.raises(IOError):
+        clear_item_chunks(observation, db_session)
+    assert db_session.query(Chunk).filter(Chunk.source_id == observation.id).count() == count
+
+
+def test_reprocessing_an_edited_item_drops_its_old_vectors(db_session, qdrant):
+    observation = AgentObservation(
+        sha256=b"edit_obs" + bytes(24),
+        content="User prefers tea",
+        subject="drinks",
+        observation_type="preference",
+        agent_model="test",
+        modality="observation",
+    )
+    process_content_item(observation, db_session)
+    old = [(c.collection_name, str(c.id)) for c in observation.chunks]
+
+    observation.content = "User prefers coffee"
+    process_content_item(observation, db_session, changes=["edited"])
+
+    assert [p.id for name, chunk_id in old for p in qdrant.retrieve(name, ids=[chunk_id])] == []
+    assert observation.chunks
+
+
+def make_observation(content: str) -> AgentObservation:
+    return AgentObservation(
+        sha256=hashlib.sha256(content.encode()).digest(),
+        content=content,
+        subject="drinks",
+        observation_type="preference",
+        agent_model="test",
+        modality="observation",
+    )
+
+
+@pytest.mark.parametrize(
+    "target, failure",
+    [
+        ("memory.common.embedding.embed_by_model", {"side_effect": EmbeddingError("voyage 5xx")}),
+        ("memory.common.embedding.embed_by_model", {"side_effect": EmbeddingsNotConfigured()}),
+        ("memory.common.db.models.AgentObservation.data_chunks", {"side_effect": RuntimeError("summariser")}),
+        ("memory.common.db.models.AgentObservation.data_chunks", {"return_value": []}),
+    ],
+    ids=["embedding error", "not configured", "chunking error", "no chunks"],
+)
+def test_an_edited_item_whose_reembed_fails_keeps_its_old_vectors(db_session, qdrant, target, failure):
+    observation = make_observation("User prefers tea")
+    process_content_item(observation, db_session)
+    old = sorted((c.collection_name, str(c.id)) for c in observation.chunks)
+
+    observation.content = "User prefers coffee"
+    with patch(target, **failure):
+        process_content_item(observation, db_session, changes=["edited"])
+
+    db_session.expire_all()
+    assert sorted((c.collection_name, str(c.id)) for c in observation.chunks) == old
+    assert [str(p.id) for name, chunk_id in old for p in qdrant.retrieve(name, ids=[chunk_id])] == [
+        chunk_id for _, chunk_id in old
+    ]
+
+
+def test_an_edited_item_too_short_to_embed_drops_its_old_vectors(db_session, qdrant, llm_key):
+    # The edit may have removed text the user wants gone, so neither the old chunks nor a
+    # summary of the old text still in a batch may keep it searchable.
+    observation = make_observation("User prefers tea")
+    process_content_item(observation, db_session)
+    old = [(c.collection_name, str(c.id)) for c in observation.chunks]
+    db_session.add(SummaryRequest(source_id=observation.id, prompt="old text", provider_key_id=llm_key.id))
+    db_session.commit()
+
+    observation.content = "tea"
+    with patch.object(AgentObservation, "should_embed", new_callable=PropertyMock, return_value=False):
+        result = process_content_item(observation, db_session, changes=["edited"])
+
+    db_session.expire_all()
+    assert result["status"] == "skipped"
+    assert observation.chunks == []
+    assert [p.id for name, chunk_id in old for p in qdrant.retrieve(name, ids=[chunk_id])] == []
+    assert db_session.query(SummaryRequest).filter_by(source_id=observation.id).all() == []
 
 
 def test_create_task_result_no_title():

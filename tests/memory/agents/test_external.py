@@ -24,6 +24,7 @@ from memory.agents.external import (
 from memory.common import mcp_oauth, settings
 from memory.common.db.models import ExternalMCPServer
 from memory.common.mcp_oauth import (
+    run_to_end,
     UNREACHABLE,
     MCPServerError,
     ReauthRequired,
@@ -31,6 +32,7 @@ from memory.common.mcp_oauth import (
     check_metadata,
     describe,
     refresh_locked,
+    revoke,
 )
 from tests.memory.agents.fake_mcp import (
     MANUAL_CLIENT_ID,
@@ -218,6 +220,34 @@ async def test_concurrent_refreshes_make_one_token_request(
 
 
 @pytest.mark.asyncio
+async def test_a_caller_giving_up_mid_refresh_keeps_the_rotated_token(db_session, regular_user, fake_mcp):
+    server = await connect_oauth(db_session, regular_user, fake_mcp)
+    stale = server.access_token
+    exchange = fake_mcp.provider.exchange_refresh_token
+    answered = asyncio.Event()
+
+    async def slow_after_rotating(*args, **kwargs):
+        token = await exchange(*args, **kwargs)
+        await asyncio.sleep(0.3)
+        answered.set()
+        return token
+
+    fake_mcp.provider.exchange_refresh_token = slow_after_rotating
+
+    async def give_up():
+        with pytest.raises(TimeoutError):
+            await asyncio.wait_for(refresh_locked(server.id, stale), 0.1)
+
+    # The worker's own loop, which asyncio.run ends as soon as the caller returns.
+    await asyncio.to_thread(run_to_end, give_up())
+
+    assert answered.is_set()
+    server = reload(db_session, server.id)
+    assert server.access_token != stale
+    assert server.refresh_token in fake_mcp.provider.refresh_tokens
+
+
+@pytest.mark.asyncio
 async def test_a_revoked_refresh_token_needs_reauthorization(
     db_session, regular_user, fake_mcp
 ):
@@ -231,6 +261,24 @@ async def test_a_revoked_refresh_token_needs_reauthorization(
     assert server.status == "needs_reauth"
     assert server.access_token is None
     assert server.refresh_token is None
+
+
+@pytest.mark.parametrize(
+    "endpoint, revoked",
+    [
+        ("{own}", True),
+        ("{url}/no-such-endpoint", False),
+        ("http://127.0.0.1:1/revoke", False),
+    ],
+)
+@pytest.mark.asyncio
+async def test_revoke_says_whether_the_server_accepted_every_token(
+    db_session, regular_user, fake_mcp, endpoint, revoked
+):
+    server = await connect_oauth(db_session, regular_user, fake_mcp)
+    server.revocation_endpoint = endpoint.format(own=server.revocation_endpoint, url=fake_mcp.url)
+
+    assert await revoke(server) is revoked
 
 
 @pytest.mark.asyncio

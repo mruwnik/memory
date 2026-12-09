@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState, lazy, Suspense, type ReactNode } from 'react'
-import { createBrowserRouter, RouterProvider, Routes, Route, Navigate, useNavigate, useLocation } from 'react-router-dom'
+import { createBrowserRouter, RouterProvider, Routes, Route, Navigate, Outlet, useNavigate, useLocation } from 'react-router-dom'
 
 import { useAuth } from '@/hooks/useAuth'
 import { useOAuth } from '@/hooks/useOAuth'
@@ -18,9 +18,8 @@ import IngestionOverview from '@/components/IngestionOverview'
 import IngestedItems from '@/components/ingestion/IngestedItems'
 import Projects from '@/components/projects/Projects'
 import Teams from '@/components/teams/Teams'
-import { AppShell } from '@/components/shared/AppShell'
-import { ModuleOff } from '@/components/shared/ModuleOff'
-import { isVisible } from '@/components/shared/nav'
+import { AppShell, Main } from '@/components/shared/AppShell'
+import { ModuleOff, NoAccess, NotFound } from '@/components/shared/ModuleOff'
 import { LoadingState } from '@/components/shared/ui'
 
 // Lazy load heavy components (recharts ~300KB)
@@ -28,6 +27,16 @@ const Metrics = lazy(() => import('@/components/metrics/Metrics'))
 const Usage = lazy(() => import('@/components/usage/Usage'))
 
 // AuthWrapper handles redirects based on auth state
+const RETURN_TO_KEY = 'memory:return-to'
+
+// Only a same-origin path: anything else would make the sign-in an open redirect.
+const returnTo = (): string => {
+  const path = sessionStorage.getItem(RETURN_TO_KEY)
+  if (!path?.startsWith('/') || path.startsWith('//') || path.startsWith('/\\')) return '/dashboard'
+  const pathname = path.split(/[?#]/)[0]
+  return pathname === '/login' || pathname === '/logout' ? '/dashboard' : path
+}
+
 const AuthWrapper = () => {
   const { isAuthenticated, isLoading, logout, checkAuth, user, hasScope } = useAuth()
   const modules = useMemo<ReadonlySet<string>>(() => new Set(user?.modules), [user])
@@ -39,16 +48,9 @@ const AuthWrapper = () => {
   useEffect(() => {
     const urlParams = new URLSearchParams(window.location.search)
     if (urlParams.get('code')) {
-      handleCallback().then(success => {
-        if (success) {
-          checkAuth().then(() => {
-            // Redirect to dashboard after successful OAuth
-            navigate('/dashboard', { replace: true })
-          })
-        }
-      })
+      handleCallback().then(success => success && checkAuth())
     }
-  }, [handleCallback, checkAuth, navigate])
+  }, [handleCallback, checkAuth])
 
   // Handle redirects based on auth state changes
   useEffect(() => {
@@ -57,9 +59,12 @@ const AuthWrapper = () => {
         logout()
         navigate('/login', { replace: true })
       } else if (isAuthenticated) {
-        // If authenticated and on login page, redirect to dashboard
+        // The only place that leaves sign-in. The key is cleared once the destination is
+        // reached, as StrictMode or a re-render can run this again before the navigation lands.
         if (location.pathname === '/login' || location.pathname === '/') {
-          navigate('/dashboard', { replace: true })
+          navigate(returnTo(), { replace: true })
+        } else {
+          sessionStorage.removeItem(RETURN_TO_KEY)
         }
       } else {
         // If not authenticated and on protected route, redirect to login
@@ -72,11 +77,14 @@ const AuthWrapper = () => {
           location.pathname.startsWith('/polls/respond/') ||
           location.pathname.startsWith('/polls/results/')
         if (!isPublicRoute) {
+          if (location.pathname !== '/') {
+            sessionStorage.setItem(RETURN_TO_KEY, location.pathname + location.search)
+          }
           navigate('/login', { replace: true })
         }
       }
     }
-  }, [isAuthenticated, isLoading, location.pathname, navigate])
+  }, [isAuthenticated, isLoading, location.pathname, location.search, navigate])
 
   // A server with no account yet has nobody to log in as, so its first visitor goes to setup.
   useEffect(() => {
@@ -139,31 +147,37 @@ const AuthWrapper = () => {
     { path: '/polls/new', element: <PollCreate /> },
     { path: '/polls/edit/:slug', element: <PollEdit /> },
   ]
-  const home = <Navigate to={isAuthenticated ? '/dashboard' : '/login'} replace />
+  // Signed in, the redirect effect picks where to go.
+  const home = isAuthenticated ? null : <Navigate to="/login" replace />
   // Results are public, but a signed-in owner reaches them from Polls and should keep the app chrome.
   const pollResults = <Route path="/polls/results/:slug" element={<PollResults />} />
 
   return (
     <ModulesContext.Provider value={modules}>
       <Routes>
-        <Route path="/login" element={isAuthenticated ? home : <LoginPrompt onLogin={startOAuth} />} />
-        <Route path="/forgot-password" element={<ForgotPassword />} />
-        <Route path="/reset-password" element={<ResetPassword />} />
-        <Route path="/setup" element={<SetupWizard isAuthenticated={isAuthenticated} user={user} checkAuth={checkAuth} />} />
+        <Route element={<Main><Outlet /></Main>}>
+          <Route path="/login" element={isAuthenticated ? home : <LoginPrompt onLogin={startOAuth} />} />
+          <Route path="/forgot-password" element={<ForgotPassword />} />
+          <Route path="/reset-password" element={<ResetPassword />} />
+          <Route path="/setup" element={<SetupWizard isAuthenticated={isAuthenticated} user={user} checkAuth={checkAuth} />} />
+          {/* Poll respond/results are public (no auth required) */}
+          <Route path="/polls/respond/:slug" element={<PollRespond />} />
+          {!isAuthenticated && pollResults}
+        </Route>
 
         <Route element={<AppShell user={user} onLogout={logout} hasScope={hasScope} />}>
           {routes.map(({ path, element, scope, module }) => {
-            const allowed = isAuthenticated && isVisible({ scope }, hasScope, modules)
-            const page = module && !modules.has(module) ? <ModuleOff path={path} module={module} isAdmin={hasScope('admin')} /> : element
-            return <Route key={path} path={path} element={allowed ? page : home} />
+            const page = scope && !hasScope(scope) ? <NoAccess path={path} scope={scope} />
+              : module && !modules.has(module) ? <ModuleOff path={path} module={module} isAdmin={hasScope('admin')} />
+              : element
+            return <Route key={path} path={path} element={isAuthenticated ? page : home} />
           })}
           {isAuthenticated && pollResults}
+          {isAuthenticated && <Route path="*" element={<NotFound />} />}
         </Route>
 
-        {/* Poll respond/results are public (no auth required) */}
-        <Route path="/polls/respond/:slug" element={<PollRespond />} />
-        {!isAuthenticated && pollResults}
-
+        <Route path="/" element={home} />
+        <Route path="/logout" element={home} />
         <Route path="*" element={home} />
       </Routes>
     </ModulesContext.Provider>

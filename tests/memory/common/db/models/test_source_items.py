@@ -1,4 +1,3 @@
-import hashlib
 import pathlib
 from sqlalchemy import text
 from sqlalchemy.orm import Session
@@ -6,7 +5,7 @@ from unittest.mock import patch, Mock, PropertyMock
 from typing import Any, cast
 import pytest
 from PIL import Image
-from datetime import datetime
+from datetime import datetime, timezone
 import uuid
 from memory.common import settings, chunker, extract
 from memory.common.db.models.sources import Book
@@ -25,6 +24,7 @@ from memory.common.db.models.source_items import (
     Comic,
     Task,
     CalendarEvent,
+    Report,
 )
 from memory.common.collections import ALL_COLLECTIONS
 from memory.common.db.models.source_item import SourceItem, truncate_preview
@@ -33,6 +33,7 @@ from memory.common.content_processing import embed_source_item
 from memory.common.embedding import estimated_tokens
 from tests.conftest import discord_image_name, unique_sha256
 from tests.data.contents import SAMPLE_MARKDOWN
+from tests.data.mime import nested
 
 
 @pytest.fixture
@@ -53,24 +54,6 @@ def default_chunk_size():
 
 
 @pytest.mark.parametrize(
-    "modality,expected_modality",
-    [
-        (None, "email"),  # Default case
-        ("custom", "custom"),  # Override case
-    ],
-)
-def test_mail_message_modality(modality, expected_modality):
-    """Test MailMessage modality setting"""
-    kwargs = {"sha256": b"test", "content": "test"}
-    if modality is not None:
-        kwargs["modality"] = modality
-
-    mail_message = MailMessage(**kwargs)
-    # The __init__ method should set the correct modality
-    assert hasattr(mail_message, "modality")
-
-
-@pytest.mark.parametrize(
     "sender,folder,expected_path",
     [
         ("user@example.com", "INBOX", "user_example_com/INBOX"),
@@ -85,16 +68,21 @@ def test_mail_message_attachments_path(sender, folder, expected_path):
         sha256=b"test",
         content="test",
         message_id="<a@example.com>",
+        email_account_id=7,
         sender=sender,
         folder=folder,
     )
 
-    message_dir = hashlib.sha256(b"<a@example.com>").hexdigest()[:16]
-    result = mail_message.attachments_path
-    assert (
-        str(result)
-        == f"{settings.FILE_STORAGE_DIR}/emails/{expected_path}/{message_dir}"
-    )
+    assert mail_message.attachments_path.parent == settings.FILE_STORAGE_DIR / "emails" / expected_path
+
+
+def test_the_same_message_id_in_two_accounts_gets_two_attachment_dirs():
+    """Else a mail forged with another account's Message-ID overwrites its attachments."""
+    paths = {
+        MailMessage(message_id="<a@example.com>", email_account_id=account, sender="s@example.com").attachments_path
+        for account in (1, 2)
+    }
+    assert len(paths) == 2
 
 
 @pytest.mark.parametrize(
@@ -113,16 +101,12 @@ def test_mail_message_safe_filename(tmp_path, filename, expected):
         sha256=b"test",
         content="test",
         message_id="<a@example.com>",
+        email_account_id=7,
         sender="user@example.com",
         folder="INBOX",
     )
 
-    message_dir = hashlib.sha256(b"<a@example.com>").hexdigest()[:16]
-    expected = (
-        settings.FILE_STORAGE_DIR
-        / f"emails/user_example_com/INBOX/{message_dir}/{expected}"
-    )
-    assert mail_message.safe_filename(filename) == expected
+    assert mail_message.safe_filename(filename) == mail_message.attachments_path / expected
 
 
 @pytest.mark.parametrize(
@@ -1044,6 +1028,12 @@ def test_git_commit_preview_text_none_both():
 # ====== MailMessage.preview_text tests ======
 
 
+def test_mail_message_too_deeply_nested_to_parse_reads_as_subject_only():
+    msg = MailMessage(sha256=b"deep", content=nested(3000), subject="Deep")
+
+    assert (msg.body, msg.preview_text) == ("", "Deep")
+
+
 def test_mail_message_preview_text_falls_back_to_subject_when_no_body():
     msg = MailMessage(sha256=b"mm2", content="valid", subject="My Subject")
     with patch.object(MailMessage, "body", new_callable=PropertyMock, return_value=""):
@@ -1099,6 +1089,27 @@ def test_email_attachment_preview_text_returns_filename():
 def test_email_attachment_preview_text_none_when_no_filename():
     attachment = EmailAttachment(sha256=b"ea2", modality="email_attachment", filename=None)
     assert attachment.preview_text is None
+
+
+def test_an_attachments_metadata_is_its_own_with_its_mails_headers():
+    mail = MailMessage(
+        sha256=b"mail", modality="mail", mime_type="message/rfc822",
+        size=90000, tags=["inbox"], subject="Invoice", sender="a@b.c", recipients=["me@b.c"],
+        sent_at=datetime(2024, 5, 1, 9, 0, tzinfo=timezone.utc),
+    )
+    attachment = EmailAttachment(
+        sha256=b"att", modality="doc", filename="attachments/invoice.pdf",
+        mime_type="application/pdf", size=1024, tags=["finance"], mail_message=mail,
+    )
+
+    shown = attachment.display_contents
+
+    assert {k: shown[k] for k in ("filename", "mime_type", "size", "tags")} == {
+        "filename": "attachments/invoice.pdf", "mime_type": "application/pdf", "size": 1024, "tags": ["finance"],
+    }
+    assert {k: shown[k] for k in ("subject", "sender", "recipients", "date")} == {
+        "subject": "Invoice", "sender": "a@b.c", "recipients": ["me@b.c"], "date": "2024-05-01T09:00:00+00:00",
+    }
 
 
 # ====== DiscordMessage.preview_text tests ======
@@ -1411,12 +1422,18 @@ def test_comic_preview_text_no_title_no_filename():
         Task(sha256=b"t1", task_title="Send the quarterly report", content=None),
         Task(sha256=b"t2", task_title="Book flights", content="For the offsite", due_date=datetime(2026, 5, 1)),
         CalendarEvent(sha256=b"c1", event_title="Standup", start_time=datetime(2026, 5, 1)),
+        Report(
+            sha256=b"r1", modality="doc", report_title="Q3", report_format="html",
+            content="<h1>Q3</h1><p>Revenue grew in every region this quarter.</p>",
+        ),
     ],
 )
 def test_data_chunks_target_an_embeddable_collection(item):
+    """Each chunk lands in a collection its type searches, or a search by type never finds it."""
     item.people = []
     chunks = item.data_chunks()
 
     assert chunks
     assert all(c.collection_name in ALL_COLLECTIONS for c in chunks)
+    assert all(c.collection_name in type(item).get_collections() for c in chunks)
     assert all(c.embedding_model == settings.TEXT_EMBEDDING_MODEL for c in chunks)

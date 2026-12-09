@@ -58,11 +58,10 @@ def sync_misc_doc(
         result = process_content_item(doc, session)
         if result.get("status") == "skipped" or not result.get("chunks_count"):
             logger.warning(
-                "MiscDoc %s (%s, mime=%s) produced no chunks; it is stored "
+                "MiscDoc %s (mime=%s) produced no chunks; it is stored "
                 "but will not appear in semantic search (no extractor for this "
                 "MIME type, or extraction/embedding yielded nothing).",
                 doc.id,
-                doc.filename,
                 mime_type,
             )
         return result

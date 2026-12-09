@@ -90,7 +90,7 @@ const Jobs = () => {
       if (statusFilter !== 'all') filters.status = statusFilter
       if (jobTypeFilter !== 'all') filters.job_type = jobTypeFilter
       if (effectiveSourceFilter !== 'all') filters.source = effectiveSourceFilter
-      if (createdAfter) filters.created_after = new Date(createdAfter).toISOString()
+      if (createdAfter) filters.created_after = new Date(createdAfter + 'T00:00:00').toISOString()
       if (createdBefore) filters.created_before = new Date(createdBefore + 'T23:59:59').toISOString()
       const { status: _status, ...countFilters } = filters
       const [data, jobCounts] = await Promise.all([
@@ -242,12 +242,12 @@ const Jobs = () => {
                     job.result_type && job.result_id && `${job.result_type} #${job.result_id}`,
                   ]}
                   actions={<>
-                    {job.status === 'failed' && (
+                    {job.status === 'failed' && !job.params._partial && (
                       <Button size="sm" onClick={() => handleRetry(job.id)} disabled={busy} title="Retry failed job">
                         {retryingId === job.id ? 'Retrying...' : 'Retry'}
                       </Button>
                     )}
-                    {(job.status === 'complete' || job.status === 'failed') && (
+                    {(job.status === 'complete' || job.status === 'failed') && !job.params._partial && (
                       <Button size="sm" onClick={() => handleReingest(job.id)} disabled={busy} title="Re-run this job">
                         {reingestingId === job.id ? 'Reingesting...' : 'Reingest'}
                       </Button>

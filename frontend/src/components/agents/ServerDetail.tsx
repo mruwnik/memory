@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useState } from 'react'
 import { useNavigate, useParams, useSearchParams } from 'react-router-dom'
 import { useAgents, type ExternalServer, type ToolDiff } from '@/hooks/useAgents'
-import { formatRelativeTime } from '@/components/sources/shared'
+import { PopupBlockedNotice, formatRelativeTime, openPopup } from '@/components/sources/shared'
 import { ServerForm } from './ServerForm'
 import { ServerStatusBadge } from './ServerStatusBadge'
 import { Badge, Button, ConfirmButton, DetailList, Disclosure, EmptyState, List, Modal, Notice, Page, Row, Section } from '@/components/shared/ui'
@@ -25,6 +25,9 @@ export default function ServerDetail() {
   const [message, setMessage] = useState<string | null>(null)
   const [diff, setDiff] = useState<ToolDiff | null>(null)
   const [error, setError] = useState<string | null>(null)
+  const [authorizing, setAuthorizing] = useState(false)
+  const [returned, setReturned] = useState(false)
+  const [blockedUrl, setBlockedUrl] = useState<string | null>(null)
 
   const load = useCallback(() => {
     setError(null)
@@ -33,6 +36,18 @@ export default function ServerDetail() {
       .catch(e => setError(e.message))
   }, [listServers, serverId])
   useEffect(load, [load])
+
+  // Authorization finishes in another tab; coming back to this one is when its result can show.
+  useEffect(() => {
+    if (!authorizing) return
+    const onFocus = () => {
+      setAuthorizing(false)
+      setReturned(true)
+      load()
+    }
+    window.addEventListener('focus', onFocus)
+    return () => window.removeEventListener('focus', onFocus)
+  }, [authorizing, load])
 
   const act = async (work: () => Promise<void>) => {
     setBusy(true)
@@ -58,8 +73,10 @@ export default function ServerDetail() {
   if (server === undefined) return <Page back={back} title="MCP server" loading="Loading server..." error={error} onRetry={load} />
 
   const reauthorize = () => act(async () => {
-    window.open(await authorizeServer(server.id), '_blank', 'noopener,noreferrer')
-    setMessage('Finish authorizing in the tab that just opened, then reload this page.')
+    setReturned(false)
+    const { blockedUrl } = await openPopup(() => authorizeServer(server.id), '', false)
+    setBlockedUrl(blockedUrl)
+    setAuthorizing(true)
   })
   const refresh = () => act(async () => {
     const result = await refreshServerTools(server.id)
@@ -78,6 +95,7 @@ export default function ServerDetail() {
     <Page
       back={back}
       title={<>{server.name} <ServerStatusBadge status={server.status} /></>}
+      documentTitle={server.name}
       actions={<>
         <Button disabled={busy} onClick={refresh}>Refresh tools</Button>
         {server.auth_type === 'oauth' && <Button disabled={busy} onClick={reauthorize}>Re-authorize</Button>}
@@ -88,10 +106,12 @@ export default function ServerDetail() {
           </ConfirmButton>
         )}
         <Button disabled={busy} onClick={() => setEditing(true)}>Edit</Button>
-        <ConfirmButton size="md" disabled={busy} confirm={`Delete MCP server "${server.name}"?`} onConfirm={remove} />
+        <ConfirmButton size="md" disabled={busy} confirm={`Delete MCP server "${server.name}"? Its sign-in is revoked and its tools can no longer be given to agents. Agents that still use it must drop it first.`} onConfirm={remove} />
       </>}
     >
-    {params.get('connected') && server.status === 'connected' && <Notice tone="success">Connected.</Notice>}
+    {(params.get('connected') || returned) && server.status === 'connected' && <Notice tone="success">Connected.</Notice>}
+    {authorizing && !blockedUrl && <Notice tone="info">Finish authorizing in the tab that just opened. This page updates when you come back to it.</Notice>}
+    <PopupBlockedNotice url={authorizing ? blockedUrl : null} label="Open the authorization page" onDismiss={() => setBlockedUrl(null)} />
     {server.status_detail && server.status !== 'connected' && <Notice tone="warning">{server.status_detail}</Notice>}
     {error && <Notice tone="error">{error}</Notice>}
     {message && <Notice tone="info">{message}</Notice>}

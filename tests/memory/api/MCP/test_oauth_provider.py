@@ -5,14 +5,23 @@ import time
 import pytest
 from datetime import datetime, timedelta, timezone
 from typing import cast
+from urllib.parse import parse_qs, urlparse
 from unittest.mock import MagicMock, patch
 
-from mcp.server.auth.provider import TokenError
+from mcp.server.auth.provider import (
+    AuthorizationCode,
+    AuthorizationParams,
+    RefreshToken,
+    RegistrationError,
+    TokenError,
+)
 from mcp.shared.auth import OAuthClientInformationFull
 from sqlalchemy.pool import QueuePool
+from pydantic import AnyUrl
 from starlette.requests import Request
 
 from memory.api import auth
+from memory.api.MCP import oauth_provider as op
 from memory.api.users import revoke_user_credentials
 from memory.common.access_control import credential_scopes
 from memory.api.MCP.oauth_provider import (
@@ -24,6 +33,7 @@ from memory.api.MCP.oauth_provider import (
 )
 from memory.common import settings as common_settings
 from memory.common.settings import build_redirect_allowlist
+from memory.common.db.connection import get_engine, get_session_factory, make_session
 from memory.common.db.models.users import (
     APIKey,
     APIKeyType,
@@ -171,6 +181,117 @@ def test_make_token_from_refresh_token_does_not_set_oauth_state_id(db_session):
     assert session is not None
     assert session.oauth_state_id is None
     assert session.user_id == user.id
+
+
+# --- complete_authorization ---
+
+
+def pending_state(db_session, expires_in: timedelta, redirect_uri="https://client.example/cb?tenant=a"):
+    create_oauth_client(db_session)
+    oauth_state = OAuthState(
+        state="pending-state",
+        client_state="clients-own-state",
+        client_id="test-client",
+        redirect_uri=redirect_uri,
+        redirect_uri_provided_explicitly=True,
+        code_challenge="challenge",
+        scopes=["read"],
+        expires_at=now_naive_utc() + expires_in,
+    )
+    db_session.add(oauth_state)
+    db_session.commit()
+    return oauth_state
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "params, expires_in, error",
+    [
+        ({}, timedelta(minutes=5), "Missing state parameter"),
+        ({"state": "someone-elses-state"}, timedelta(minutes=5), "Invalid state parameter"),
+        ({"state": "pending-state"}, timedelta(minutes=-1), "State has expired"),
+    ],
+)
+async def test_complete_authorization_refuses_bad_states_without_issuing_a_code(
+    db_session, params, expires_in, error
+):
+    user = create_test_user(db_session)
+    oauth_state = pending_state(db_session, expires_in)
+
+    with pytest.raises(ValueError, match=error):
+        await SimpleOAuthProvider().complete_authorization(params, user.id)
+
+    db_session.refresh(oauth_state)
+    assert (oauth_state.code, oauth_state.user_id) == (None, None)
+
+
+@pytest.mark.asyncio
+async def test_complete_authorization_marks_an_expired_state_stale(db_session):
+    user = create_test_user(db_session)
+    oauth_state = pending_state(db_session, timedelta(minutes=-1))
+
+    with pytest.raises(ValueError):
+        await SimpleOAuthProvider().complete_authorization({"state": "pending-state"}, user.id)
+
+    db_session.refresh(oauth_state)
+    assert oauth_state.stale is True
+
+
+@pytest.mark.asyncio
+async def test_complete_authorization_binds_the_code_to_the_logged_in_user(db_session):
+    create_test_user(db_session, email="other@example.com")
+    user = create_test_user(db_session)
+    oauth_state = pending_state(db_session, timedelta(minutes=5))
+
+    redirect = await SimpleOAuthProvider().complete_authorization(
+        {"state": "pending-state"}, user.id
+    )
+
+    db_session.refresh(oauth_state)
+    parsed = urlparse(redirect)
+    assert (oauth_state.user_id, oauth_state.stale) == (user.id, False)
+    assert (oauth_state.code or "").startswith("code_")
+    assert parsed._replace(query="").geturl() == "https://client.example/cb"
+    assert parse_qs(parsed.query) == {
+        "tenant": ["a"], "code": [oauth_state.code], "state": ["clients-own-state"]
+    }
+
+
+def full_client(client_id: str, redirect_uri: str) -> OAuthClientInformationFull:
+    return OAuthClientInformationFull(
+        client_id=client_id, redirect_uris=cast(list, [redirect_uri]), scope="read write"
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_reused_client_state_completes_only_its_own_authorization(db_session):
+    user = create_test_user(db_session)
+    create_oauth_client(db_session)
+    create_oauth_client(db_session, client_id="other-client")
+    provider = SimpleOAuthProvider()
+    login_urls = [
+        await provider.authorize(
+            full_client(client_id, redirect),
+            AuthorizationParams(
+                state="predictable",
+                scopes=["read"],
+                code_challenge="challenge",
+                redirect_uri=AnyUrl(redirect),
+                redirect_uri_provided_explicitly=True,
+            ),
+        )
+        for client_id, redirect in [
+            ("other-client", "http://localhost/callback"),
+            ("test-client", "http://localhost/callback?mine=1"),
+        ]
+    ]
+    login_states = [parse_qs(urlparse(url).query)["state"][0] for url in login_urls]
+
+    redirect = await provider.complete_authorization({"state": login_states[1]}, user.id)
+
+    assert "predictable" not in login_states
+    assert parse_qs(urlparse(redirect).query)["mine"] == ["1"]
+    assert parse_qs(urlparse(redirect).query)["state"] == ["predictable"]
 
 
 # --- verify_token tests ---
@@ -507,8 +628,6 @@ async def test_verify_and_load_share_lookup_principal(monkeypatch):
     The lookup runs off the event loop: every MCP request makes it, and a pool
     checkout there blocks the loop while the pool is exhausted.
     """
-    from memory.api.MCP import oauth_provider as op
-
     calls: list[tuple[str, bool]] = []
 
     def fake_lookup(token, session):
@@ -552,8 +671,6 @@ async def test_verify_token_handles_tz_aware_expires_at(db_session):
     ``is_expired``, which converts naive→aware safely. A future-aware
     ``expires_at`` must compare correctly (i.e. the session must NOT be
     expired)."""
-    from datetime import timezone
-
     user = create_test_user(db_session)
     aware_future = datetime.now(timezone.utc) + timedelta(hours=1)
     user_session = UserSession(
@@ -769,8 +886,6 @@ async def test_verify_token_does_not_leak_connections_under_load(db_session):
     were read after the commit. With expire_on_commit=True (the old
     default), that read auto-began a new transaction that could leak.
     """
-    from memory.common.db.connection import get_engine
-
     user = create_test_user(db_session, scopes=["read", "write"])
 
     api_key = APIKey.create(
@@ -806,8 +921,6 @@ async def test_verify_token_session_path_does_not_leak(db_session):
     Same regression as above, but for the OAuth session token flow rather
     than the API key flow.
     """
-    from memory.common.db.connection import get_engine
-
     user = create_test_user(db_session, scopes=["read"])
     session = UserSession(
         user_id=user.id,
@@ -838,8 +951,6 @@ def test_session_factory_uses_expire_on_commit_false():
     surrounding code returns/raises before the session's own
     commit/close. See issue #72.
     """
-    from memory.common.db.connection import get_session_factory
-
     factory = get_session_factory()
     # sessionmaker stashes constructor kwargs on .kw
     assert factory.kw.get("expire_on_commit") is False
@@ -854,9 +965,6 @@ async def test_register_client_rejects_duplicate_client_id():
     overwrite an existing client's secret, scope, or redirect_uris by
     submitting a colliding client_id. Reject with ValueError instead.
     """
-    from memory.api.MCP.oauth_provider import SimpleOAuthProvider
-    from mcp.shared.auth import OAuthClientInformationFull
-
     provider = SimpleOAuthProvider()
 
     payload = OAuthClientInformationFull(
@@ -884,9 +992,6 @@ async def test_register_client_rejects_duplicate_client_id():
 @pytest.mark.asyncio
 async def test_register_client_inserts_when_client_id_is_new():
     """Happy path: a fresh client_id passes through to a normal insert."""
-    from memory.api.MCP.oauth_provider import SimpleOAuthProvider
-    from mcp.shared.auth import OAuthClientInformationFull
-
     provider = SimpleOAuthProvider()
 
     payload = OAuthClientInformationFull(
@@ -944,10 +1049,6 @@ async def test_register_client_accepts_loopback_with_any_port(redirect_uri):
     listener and use it as the redirect URI; the port is unknowable at
     allowlist-config time. Treat loopback as port-agnostic to support them.
     """
-    from memory.api.MCP.oauth_provider import SimpleOAuthProvider
-    from mcp.shared.auth import OAuthClientInformationFull
-    from memory.common import settings as common_settings
-
     provider = SimpleOAuthProvider()
     payload = OAuthClientInformationFull(
         client_id="loopback-client",
@@ -992,11 +1093,6 @@ async def test_register_client_rejects_non_loopback_or_lookalikes(redirect_uri):
     ``http://app.example.com:443``. Any URI whose origin doesn't exactly
     match (post-loopback-relaxation) must still be rejected.
     """
-    from memory.api.MCP.oauth_provider import SimpleOAuthProvider
-    from mcp.shared.auth import OAuthClientInformationFull
-    from mcp.server.auth.provider import RegistrationError
-    from memory.common import settings as common_settings
-
     provider = SimpleOAuthProvider()
     payload = OAuthClientInformationFull(
         client_id="bad-client",
@@ -1060,12 +1156,6 @@ async def test_register_client_web_origin_config_still_allows_loopback():
 @pytest.mark.asyncio
 async def test_load_authorization_code_expired_returns_none_hermetic():
     """Expiry-on-load enforcement, exercised without a real Postgres."""
-    from memory.api.MCP.oauth_provider import (
-        SimpleOAuthProvider,
-        now_naive_utc,
-    )
-    from mcp.shared.auth import OAuthClientInformationFull
-
     provider = SimpleOAuthProvider()
     client = OAuthClientInformationFull(
         client_id="c",
@@ -1090,14 +1180,6 @@ async def test_load_authorization_code_expired_returns_none_hermetic():
 @pytest.mark.asyncio
 async def test_exchange_authorization_code_rejects_expired_hermetic():
     """Expiry-on-exchange enforcement, exercised without a real Postgres."""
-    from memory.api.MCP.oauth_provider import (
-        SimpleOAuthProvider,
-        now_naive_utc,
-    )
-    from mcp.shared.auth import OAuthClientInformationFull
-    from mcp.server.auth.provider import AuthorizationCode
-    from pydantic import AnyUrl
-
     provider = SimpleOAuthProvider()
     client = OAuthClientInformationFull(
         client_id="c",
@@ -1135,14 +1217,6 @@ async def test_exchange_authorization_code_rejects_expired_hermetic():
 @pytest.mark.asyncio
 async def test_exchange_authorization_code_race_loser_rejected_hermetic():
     """Atomic UPDATE … RETURNING — race-loser sees no row and is rejected."""
-    from memory.api.MCP.oauth_provider import (
-        SimpleOAuthProvider,
-        now_naive_utc,
-    )
-    from mcp.shared.auth import OAuthClientInformationFull
-    from mcp.server.auth.provider import AuthorizationCode
-    from pydantic import AnyUrl
-
     provider = SimpleOAuthProvider()
     client = OAuthClientInformationFull(
         client_id="c",
@@ -1231,10 +1305,6 @@ async def test_load_authorization_code_returns_none_for_unusable_code(
 @pytest.mark.asyncio
 async def test_exchange_authorization_code_rejects_expired_code(db_session):
     """Exchange path also enforces RFC 6749 §4.1.2."""
-    from memory.api.MCP.oauth_provider import SimpleOAuthProvider, now_naive_utc
-    from mcp.shared.auth import OAuthClientInformationFull
-    from mcp.server.auth.provider import AuthorizationCode
-
     user = create_test_user(db_session)
     create_oauth_client(db_session)
 
@@ -1258,7 +1328,6 @@ async def test_exchange_authorization_code_rejects_expired_code(db_session):
         client_secret="test-secret",
         redirect_uris=cast(list, ["http://localhost/callback"]),
     )
-    from pydantic import AnyUrl
     auth_code = AuthorizationCode(
         code="code_expired_abc",
         client_id="test-client",
@@ -1277,10 +1346,6 @@ async def test_exchange_authorization_code_rejects_expired_code(db_session):
 @pytest.mark.asyncio
 async def test_exchange_authorization_code_atomic_single_use(db_session):
     """Two concurrent exchanges of the same code: only one wins (CWE-367)."""
-    from memory.api.MCP.oauth_provider import SimpleOAuthProvider, now_naive_utc
-    from mcp.shared.auth import OAuthClientInformationFull
-    from mcp.server.auth.provider import AuthorizationCode
-
     user = create_test_user(db_session)
     create_oauth_client(db_session)
 
@@ -1304,7 +1369,6 @@ async def test_exchange_authorization_code_atomic_single_use(db_session):
         client_secret="test-secret",
         redirect_uris=cast(list, ["http://localhost/callback"]),
     )
-    from pydantic import AnyUrl
     auth_code = AuthorizationCode(
         code="code_single_use_42",
         client_id="test-client",
@@ -1332,11 +1396,6 @@ async def test_exchange_authorization_code_atomic_single_use(db_session):
 @pytest.mark.asyncio
 async def test_authorize_rejects_empty_code_challenge():
     """RFC 7636 / OAuth 2.1: authorize() must require non-empty PKCE challenge."""
-    from memory.api.MCP.oauth_provider import SimpleOAuthProvider
-    from mcp.shared.auth import OAuthClientInformationFull
-    from mcp.server.auth.provider import AuthorizationParams
-    from pydantic import AnyUrl
-
     provider = SimpleOAuthProvider()
     client = OAuthClientInformationFull(
         client_id="test-client",
@@ -1378,11 +1437,6 @@ async def test_exchange_authorization_code_rejects_empty_code_challenge(db_sessi
     output is never empty), so any code arriving with empty challenge is
     suspect — fail closed regardless of upstream.
     """
-    from memory.api.MCP.oauth_provider import SimpleOAuthProvider, now_naive_utc
-    from mcp.shared.auth import OAuthClientInformationFull
-    from mcp.server.auth.provider import AuthorizationCode
-    from pydantic import AnyUrl
-
     user = create_test_user(db_session)
     create_oauth_client(db_session)
 
@@ -1429,11 +1483,6 @@ async def test_exchange_authorization_code_clears_code_challenge_on_consume(db_s
     PKCE oracle for a forged code, we'd be exposed. Clearing it on consume
     eliminates that surface.
     """
-    from memory.api.MCP.oauth_provider import SimpleOAuthProvider, now_naive_utc
-    from mcp.shared.auth import OAuthClientInformationFull
-    from mcp.server.auth.provider import AuthorizationCode
-    from pydantic import AnyUrl
-
     user = create_test_user(db_session)
     create_oauth_client(db_session)
 
@@ -1486,10 +1535,6 @@ async def test_exchange_authorization_code_clears_code_challenge_on_consume(db_s
 @pytest.mark.asyncio
 async def test_exchange_refresh_token_rotates_and_revokes_old(db_session):
     """Successful rotation: old refresh token + paired session die, new pair issued."""
-    from memory.api.MCP.oauth_provider import SimpleOAuthProvider, now_naive_utc
-    from mcp.shared.auth import OAuthClientInformationFull
-    from mcp.server.auth.provider import RefreshToken
-
     user = create_test_user(db_session)
     create_oauth_client(db_session)
 
@@ -1556,10 +1601,6 @@ async def test_exchange_refresh_token_rotates_and_revokes_old(db_session):
 @pytest.mark.asyncio
 async def test_exchange_refresh_token_replay_revokes_family(db_session):
     """Re-using a revoked refresh token revokes ALL refresh tokens for that (user, client)."""
-    from memory.api.MCP.oauth_provider import SimpleOAuthProvider, now_naive_utc
-    from mcp.shared.auth import OAuthClientInformationFull
-    from mcp.server.auth.provider import RefreshToken
-
     user = create_test_user(db_session)
     create_oauth_client(db_session)
 
@@ -1638,10 +1679,6 @@ async def test_exchange_refresh_token_replay_revokes_family(db_session):
 @pytest.mark.asyncio
 async def test_exchange_refresh_token_rejects_unknown_token(db_session):
     """A genuinely-bad token still returns "Invalid refresh token" without family revocation."""
-    from memory.api.MCP.oauth_provider import SimpleOAuthProvider, now_naive_utc
-    from mcp.shared.auth import OAuthClientInformationFull
-    from mcp.server.auth.provider import RefreshToken
-
     user = create_test_user(db_session)
     create_oauth_client(db_session)
 
@@ -1685,10 +1722,6 @@ async def test_exchange_refresh_token_rejects_unknown_token(db_session):
 @pytest.mark.asyncio
 async def test_exchange_refresh_token_rejects_scope_escalation(db_session):
     """Requesting scopes that exceed the original grant must fail."""
-    from memory.api.MCP.oauth_provider import SimpleOAuthProvider, now_naive_utc
-    from mcp.shared.auth import OAuthClientInformationFull
-    from mcp.server.auth.provider import RefreshToken
-
     user = create_test_user(db_session)
     create_oauth_client(db_session)
 
@@ -1740,8 +1773,6 @@ def test_attribute_read_after_commit_does_not_autobegin(db_session):
     be committed by make_session's exit but only after returning the
     object — which is enough time to leak under load/cancellation.
     """
-    from memory.common.db.connection import make_session
-
     user = create_test_user(db_session)
     user_id = user.id
 
@@ -1820,3 +1851,135 @@ async def test_refresh_token_expiry_is_its_utc_instant_on_any_host(db_session, h
 
     assert loaded is not None
     assert loaded.expires_at == pytest.approx(time.time() + 86400, abs=5)
+
+
+@pytest.mark.parametrize(
+    "redirect_uri",
+    ["https://evil.example/cb", "http://user@localhost/callback"],
+)
+@pytest.mark.asyncio
+async def test_exchange_refresh_token_refuses_client_with_a_now_refused_redirect(
+    db_session, redirect_uri
+):
+
+    user = create_test_user(db_session)
+    create_oauth_client(db_session)
+    rt = OAuthRefreshToken(
+        token="rt_stale_client",
+        client_id="test-client",
+        user_id=user.id,
+        scopes=["read"],
+        expires_at=now_naive_utc() + timedelta(days=30),
+    )
+    db_session.add(rt)
+    db_session.commit()
+    client = OAuthClientInformationFull(
+        client_id="test-client",
+        client_secret="test-secret",
+        redirect_uris=cast(list, ["http://localhost/callback", redirect_uri]),
+    )
+    refresh_token = RefreshToken(
+        token="rt_stale_client",
+        client_id="test-client",
+        scopes=["read"],
+        expires_at=int((now_naive_utc() + timedelta(days=30)).timestamp()),
+    )
+
+    with patch.object(common_settings, "OAUTH_REDIRECT_URI_ALLOWLIST", ["http://localhost"]):
+        with pytest.raises(TokenError) as exc_info:
+            await SimpleOAuthProvider().exchange_refresh_token(client, refresh_token, ["read"])
+
+    assert exc_info.value.error == "invalid_grant"
+    db_session.expire_all()
+    assert db_session.get(OAuthRefreshToken, rt.id).revoked is True
+
+
+@pytest.mark.asyncio
+async def test_exchange_authorization_code_refuses_client_with_a_now_refused_redirect(db_session):
+    user = create_test_user(db_session)
+    create_oauth_client(db_session)
+    db_session.add(OAuthState(
+        state="stale-client",
+        client_id="test-client",
+        redirect_uri="http://localhost/callback",
+        redirect_uri_provided_explicitly=True,
+        code_challenge="ch_test",
+        scopes=["read"],
+        expires_at=now_naive_utc() + timedelta(minutes=5),
+        code="code_stale_client",
+        user_id=user.id,
+    ))
+    db_session.commit()
+    client = OAuthClientInformationFull(
+        client_id="test-client",
+        client_secret="test-secret",
+        redirect_uris=cast(list, ["http://localhost/callback", "https://evil.example/cb"]),
+    )
+    auth_code = AuthorizationCode(
+        code="code_stale_client",
+        client_id="test-client",
+        redirect_uri=AnyUrl("http://localhost/callback"),
+        redirect_uri_provided_explicitly=True,
+        scopes=["read"],
+        code_challenge="ch_test",
+        expires_at=(now_naive_utc() + timedelta(minutes=5)).timestamp(),
+    )
+
+    with patch.object(common_settings, "OAUTH_REDIRECT_URI_ALLOWLIST", ["http://localhost"]):
+        with pytest.raises(TokenError) as exc_info:
+            await SimpleOAuthProvider().exchange_authorization_code(client, auth_code)
+
+    assert exc_info.value.error == "invalid_grant"
+
+
+def code_exchange_token(db_session, user) -> str:
+    """An access token as a code exchange issues it: tied to its OAuthState."""
+    state = OAuthState(
+        state="state-code",
+        client_id="test-client",
+        redirect_uri="http://localhost/callback",
+        redirect_uri_provided_explicitly=True,
+        code_challenge="ch_test",
+        scopes=["read"],
+        expires_at=now_naive_utc() + timedelta(minutes=5),
+        user_id=user.id,
+    )
+    db_session.add(state)
+    db_session.commit()
+    return make_token_from_data(db_session, state.id, user.id, "test-client", ["read"]).access_token
+
+
+def refresh_exchange_token(db_session, user) -> str:
+    """An access token as a refresh exchange issues it: with no OAuthState."""
+    return make_token_from_data(db_session, None, user.id, "test-client", ["read"]).access_token
+
+
+@pytest.mark.parametrize("issue_token", [code_exchange_token, refresh_exchange_token])
+@pytest.mark.parametrize(
+    "redirect_uris, refused",
+    [
+        (["http://localhost/callback"], False),
+        (["http://localhost:8000/"], False),
+        (["http://localhost/callback", "https://evil.example/cb"], True),
+        (["http://user@localhost/callback"], True),
+    ],
+)
+@pytest.mark.asyncio
+async def test_access_tokens_of_a_client_with_a_refused_redirect_stop_working(
+    db_session, issue_token, redirect_uris, refused
+):
+    user = create_test_user(db_session)
+    create_oauth_client(db_session).redirect_uris = redirect_uris
+    db_session.commit()
+    token = issue_token(db_session, user)
+    request = Request({"type": "http", "headers": [(b"authorization", f"Bearer {token}".encode())]})
+
+    allowlist = build_redirect_allowlist("", "http://localhost:8000")
+    with patch.object(common_settings, "OAUTH_REDIRECT_URI_ALLOWLIST", allowlist):
+        results = [
+            await SimpleOAuthProvider().verify_token(token),
+            await SimpleOAuthProvider().load_access_token(token),
+            auth.get_user_session(request, db_session),
+        ]
+
+    assert [r is None for r in results] == [refused] * 3

@@ -41,8 +41,26 @@ DENY = {
 def test_pages_and_api_refuse_framing(client: TestClient, spa, path, accept):
     response = client.get(path, headers={"accept": accept})
 
+    # The UI's own pages carry a fuller CSP; every response must forbid framing.
+    headers = headers_of(response)
+    csp = headers.pop("content-security-policy") or ""
     assert response.status_code < 500, response.text
-    assert headers_of(response) == DENY
+    assert headers | {"content-security-policy": "frame-ancestors 'none'"} == DENY
+    assert "frame-ancestors 'none'" in [d.strip() for d in csp.split(";")]
+
+
+@pytest.mark.parametrize(
+    "server_url, hsts",
+    [("https://memory.example.com", "max-age=31536000"), ("http://localhost:8000", None)],
+)
+@pytest.mark.parametrize("path", ["/oauth/login?state=whatever", "/auth/me", "/reports/x.html"])
+def test_https_deployments_pin_browsers_to_https(client: TestClient, spa, monkeypatch, server_url, hsts, path):
+    """Without it an on-path attacker can answer the first plain-HTTP visit and serve the login form."""
+    monkeypatch.setattr(settings, "SERVER_URL", server_url)
+
+    response = client.get(path, headers={"accept": PAGE})
+
+    assert response.headers.get("strict-transport-security") == hsts
 
 
 def test_rate_limited_response_carries_headers(client: TestClient, monkeypatch):

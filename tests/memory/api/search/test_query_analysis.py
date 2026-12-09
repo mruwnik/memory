@@ -2,37 +2,26 @@
 
 import asyncio
 import logging
-import threading
-import time
 from datetime import date, datetime, timedelta, timezone
-from unittest.mock import patch
 
 import pytest
 
 from memory.agents.call import LLMError
 from memory.agents.provider_keys import credential
 from memory.api.search import query_analysis
-from memory.common.db.models import BlogPost
-from tests.conftest import unique_sha256
 from tests.memory.agents.fakes import reply, submitted
 
 NOW = datetime(2026, 10, 22, 3, 30, tzinfo=timezone.utc)
 
 ANSWER = {
-    "modalities": ["forum", "made-up"], "sources": [], "cleaned_query": "bottom line",
+    "cleaned_query": "bottom line",
     "query_variants": ["v"], "recalled_content": ["The Bottom Line"],
     "start_date": None, "end_date": None,
 }
 
-load_modalities = query_analysis._get_available_modalities
-
-
 @pytest.fixture(autouse=True)
 def no_cached_analyses(monkeypatch):
     monkeypatch.setattr(query_analysis, "_analysis_cache", {})
-    monkeypatch.setattr(query_analysis, "_modality_cache", frozenset())
-    monkeypatch.setattr(query_analysis, "_cache_timestamp", 0)
-    monkeypatch.setattr(query_analysis, "_get_available_modalities", lambda: frozenset())
 
 
 async def slow():
@@ -49,50 +38,18 @@ async def model_refused():
 
 
 @pytest.mark.asyncio
-async def test_analysis_keeps_only_known_modalities(db_session, llm_key, scripted_llm, monkeypatch):
-    monkeypatch.setattr(query_analysis, "_get_available_modalities", lambda: frozenset({"forum"}))
+async def test_analysis_returns_the_cleaned_query_variants_and_recalled_titles(db_session, llm_key, scripted_llm):
     scripted_llm.script = [submitted(ANSWER)]
 
     result = await query_analysis.analyze_query("that thing about the bottom line", NOW, credential(llm_key, None))
 
-    assert (result.success, result.modalities, result.cleaned_query) == (True, {"forum"}, "bottom line")
-
-
-def test_the_prompt_carries_the_clock_and_the_indexed_modalities():
-    prompt = query_analysis.analysis_prompt("q", NOW, {"mail", "forum"})
-
-    assert "Current date/time: " in prompt
-    assert "  - forum\n  - mail\n" in prompt
-    assert prompt.endswith("Query: q")
-
-
-def test_the_prompt_says_when_nothing_is_indexed():
-    assert "(no content indexed yet)" in query_analysis.analysis_prompt("q", NOW, set())
-
-
-@pytest.mark.asyncio
-async def test_the_prompt_names_content_types_but_nothing_about_other_users_content(
-    db_session, admin_user, llm_key, scripted_llm, monkeypatch
-):
-    db_session.add(
-        BlogPost(
-            modality="blog",
-            sha256=unique_sha256("secret"),
-            url="https://admins-private-diary.example.org/entry",
-            content="x",
-            creator_id=admin_user.id,
-        )
+    assert (result.success, result.cleaned_query, result.query_variants, result.recalled_content) == (
+        True, "bottom line", ["v"], ["The Bottom Line"]
     )
-    db_session.commit()
-    monkeypatch.setattr(query_analysis, "_get_available_modalities", load_modalities)
-    scripted_llm.script = [submitted(ANSWER)]
 
-    await query_analysis.analyze_query("q", NOW, credential(llm_key, None))
 
-    prompt = scripted_llm.requests[0]["messages"][0].content[0].text
-    assert "  - blog\n" in prompt
-    assert "admins-private-diary" not in prompt
-    assert "1 item" not in prompt
+def test_the_prompt_carries_the_clock_and_the_query():
+    assert query_analysis.analysis_prompt("q", NOW) == "Current date/time: Thursday 2026-10-22 03:30 UTC\nQuery: q"
 
 
 @pytest.mark.asyncio
@@ -175,41 +132,6 @@ async def test_the_analysis_cache_is_per_day(db_session, llm_key, scripted_llm):
     await query_analysis.analyze_query("what happened today", NOW + timedelta(days=1), key)
 
     assert len(scripted_llm.requests) == 2
-
-
-@pytest.mark.asyncio
-async def test_analysis_loads_modalities_off_the_event_loop(db_session, llm_key, scripted_llm, monkeypatch):
-    load_threads = []
-
-    def record_thread():
-        load_threads.append(threading.get_ident())
-        return frozenset()
-
-    monkeypatch.setattr(query_analysis, "_get_available_modalities", record_thread)
-    scripted_llm.script = [submitted(ANSWER)]
-
-    await query_analysis.analyze_query("anything", NOW, credential(llm_key, None))
-
-    assert len(load_threads) == 1
-    assert threading.get_ident() not in load_threads
-
-
-@pytest.mark.parametrize(
-    "cache, age, refreshes",
-    [
-        (frozenset({"mail"}), 0, False),
-        (frozenset({"mail"}), 7200, True),
-        (frozenset(), 0, True),
-    ],
-)
-def test_modality_cache_refreshes_when_stale_or_empty(monkeypatch, cache, age, refreshes):
-    monkeypatch.setattr(query_analysis, "_modality_cache", cache)
-    monkeypatch.setattr(query_analysis, "_cache_timestamp", time.time() - age)
-
-    with patch.object(query_analysis, "_refresh_modality_cache") as refresh:
-        load_modalities()
-
-    assert refresh.called == refreshes
 
 
 @pytest.mark.parametrize(

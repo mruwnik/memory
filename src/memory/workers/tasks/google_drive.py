@@ -5,6 +5,9 @@ from datetime import datetime, timezone
 from itertools import batched
 from typing import Any, cast
 
+from sqlalchemy import select
+from sqlalchemy.orm import load_only
+
 from memory.common import settings
 from memory.common.celery_app import SYNC_GOOGLE_DOC, SYNC_GOOGLE_FOLDER, app
 from memory.common.db.connection import make_session
@@ -20,8 +23,8 @@ from memory.parsers.google_drive import (
     _get_oauth_config,
 )
 from memory.common.content_processing import (
+    clear_item_chunks,
     create_content_hash,
-    delete_chunk_vectors,
     create_task_result,
     process_content_item,
 )
@@ -60,18 +63,17 @@ def _needs_reindex(existing: GoogleDoc, new_data: GoogleFileData) -> bool:
     return False
 
 
+def doc_tags(folder: GoogleFolder) -> list[str]:
+    """The source and folder name, for filtering, then the folder's own tags."""
+    folder_name = cast(str | None, folder.folder_name)
+    return ["gdrive", *([folder_name] if folder_name else []), *(cast(list[str], folder.tags) or [])]
+
+
 def _create_google_doc(
     folder: GoogleFolder,
     file_data: GoogleFileData,
 ) -> GoogleDoc:
     """Create a GoogleDoc from parsed file data."""
-    folder_tags = cast(list[str], folder.tags) or []
-
-    # Auto-add source and folder tags for filtering
-    auto_tags = ["gdrive"]
-    if folder_name := cast(str | None, folder.folder_name):
-        auto_tags.append(folder_name)
-
     return GoogleDoc(
         modality="doc",
         sha256=create_content_hash(file_data["content"]),
@@ -86,7 +88,7 @@ def _create_google_doc(
         google_modified_at=file_data["modified_at"],
         word_count=file_data["word_count"],
         content_hash=file_data["content_hash"],
-        tags=auto_tags + folder_tags,
+        tags=doc_tags(folder),
         size=file_data["size"],
         mime_type=file_data["mime_type"],
     )
@@ -102,24 +104,9 @@ def _update_existing_doc(
     if not _needs_reindex(existing, file_data):
         return create_task_result(existing, "unchanged")
 
-    logger.info(f"Content changed for {file_data['title']}, reindexing")
+    logger.info(f"Content changed for Google doc {existing.id}, reindexing")
 
-    # Delete old chunks from Qdrant
-    existing_chunks = existing.chunks or []
-    if existing_chunks:
-        try:
-            delete_chunk_vectors(existing_chunks)
-        except IOError:
-            # Re-raise to fail the task - leaving stale vectors causes duplicate results
-            logger.exception("Error deleting chunks from Qdrant")
-            raise
-
-    # Delete chunks from database (clear before delete to avoid SQLAlchemy issues)
-    chunks_to_delete = list(existing_chunks)
-    if existing.chunks is not None:
-        existing.chunks.clear()
-    for chunk in chunks_to_delete:
-        session.delete(chunk)
+    clear_item_chunks(existing, session)
 
     # Update the existing item
     existing.content = file_data["content"]
@@ -131,10 +118,7 @@ def _update_existing_doc(
     existing.content_hash = file_data["content_hash"]
     existing.size = file_data["size"]
     existing.folder_path = file_data["folder_path"]
-
-    # Update tags
-    folder_tags = cast(list[str], folder.tags) or []
-    existing.tags = folder_tags
+    existing.tags = doc_tags(folder)
 
     session.flush()
 
@@ -193,6 +177,26 @@ def sync_google_doc(
         return process_content_item(google_doc, session)
 
 
+def adopt_orphans(session: Any, folder: GoogleFolder, file_ids: list[str]) -> None:
+    """Re-attach the owner's listed docs that lost their folder when it was removed
+    from sync. Their new updated_at has reconcile_access_control apply this
+    folder's project and sensitivity to them."""
+    now = datetime.now(timezone.utc)
+    for batch in batched(file_ids, 1000):
+        orphans = session.scalars(
+            select(GoogleDoc)
+            .options(load_only(GoogleDoc.id))
+            .where(
+                GoogleDoc.google_file_id.in_(batch),
+                GoogleDoc.folder_id.is_(None),
+                GoogleDoc.creator_id == folder.account.user_id,
+            )
+        )
+        for doc in orphans:
+            doc.folder_id = folder.id
+            doc.updated_at = now
+
+
 def stored_versions(session: Any, file_ids: list[str]) -> dict[str, datetime | None]:
     """google_modified_at of the stored docs among file_ids."""
     return {
@@ -208,6 +212,34 @@ def is_stored(stored: dict[str, datetime | None], meta: dict[str, Any]) -> bool:
     stored_at = stored.get(meta["id"])
     listed_at = parse_google_date(meta.get("modifiedTime"))
     return bool(stored_at and listed_at and listed_at <= stored_at)
+
+
+# One listing that wrongly comes back short must not remove anything.
+MISSED_LISTINGS_BEFORE_REMOVAL = 2
+
+
+def remove_unlisted_docs(session: Any, folder_id: int, listed_ids: set[str]) -> int:
+    """Count a miss for each of the folder's docs a complete listing left out, and
+    remove those missed MISSED_LISTINGS_BEFORE_REMOVAL listings running.
+
+    A doc is gone from the folder once it is deleted, trashed, moved out, unshared
+    or excluded, and must stop being readable through the folder's project.
+    Returns how many were removed.
+    """
+    docs = session.query(GoogleDoc).filter(GoogleDoc.folder_id == folder_id).all()
+    removed = 0
+    for doc in docs:
+        if doc.google_file_id in listed_ids:
+            doc.verification_failures = 0
+            continue
+        doc.verification_failures = (doc.verification_failures or 0) + 1
+        if doc.verification_failures >= MISSED_LISTINGS_BEFORE_REMOVAL:
+            clear_item_chunks(doc, session)
+            session.delete(doc)
+            removed += 1
+    if removed:
+        logger.info("Removed %d Drive docs no longer in folder %s", removed, folder_id)
+    return removed
 
 
 def is_too_large(meta: dict[str, Any]) -> bool:
@@ -310,11 +342,18 @@ def sync_google_folder(folder_id: int, force_full: bool = False) -> dict[str, An
                     folder.id,
                     too_large,
                 )
+            adopt_orphans(session, folder, [meta["id"] for meta, _ in files])
             stored = {} if force_full else stored_versions(session, [meta["id"] for meta, _ in files])
             docs_synced = sum(
                 queue_doc_sync(session, folder.id, meta, path, force_full)
                 for meta, path in files
                 if not is_too_large(meta) and not is_stored(stored, meta)
+            )
+
+            docs_removed = (
+                0
+                if client.listing_cut_short
+                else remove_unlisted_docs(session, folder.id, {meta["id"] for meta, _ in files})
             )
 
             folder.last_sync_at = now
@@ -337,6 +376,7 @@ def sync_google_folder(folder_id: int, force_full: bool = False) -> dict[str, An
             "folder_id": folder_id,
             "folder_name": folder.folder_name,
             "docs_synced": docs_synced,
+            "docs_removed": docs_removed,
             "too_large": len(too_large),
             "is_single_doc": is_single_doc,
         }

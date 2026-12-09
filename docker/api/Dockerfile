@@ -17,14 +17,17 @@ COPY requirements ./requirements/
 RUN mkdir src
 COPY setup.py ./
 # Do an initial install to get the dependencies cached
-RUN pip install -e ".[api]"
+RUN pip install --require-hashes --no-deps -r requirements/lock/build.txt && \
+    pip install --require-hashes --no-deps --no-build-isolation --only-binary :all: --no-binary ebooklib -r requirements/lock/api.txt && \
+    pip install --no-index --no-build-isolation -e ".[api]" && \
+    pip check
 
 # Frontend build stage
 FROM node:22-alpine AS frontend-builder
 
 WORKDIR /frontend
 COPY frontend/package*.json ./
-RUN npm install
+RUN npm ci
 COPY frontend/ ./
 
 # Set Vite environment variables for build from build args
@@ -38,7 +41,7 @@ FROM backend-base
 
 # Install the package with Python source code
 COPY src/ ./src/
-RUN pip install -e ".[api]"
+RUN pip install --no-index --no-build-isolation -e ".[api]"
 
 # Remove build dependencies to reduce image size
 RUN apt-get purge -y gcc g++ python3-dev && \
@@ -58,10 +61,10 @@ ENV PYTHONPATH="/app"
 # External MCP servers must never reach the stack's own container networks.
 ENV MCP_BLOCK_CONTAINER_NETWORKS=1
 
-# Create user and set permissions
+# Code and static assets stay root-owned: kb writes only where it must.
 RUN useradd -m kb
 RUN mkdir -p /var/cache/fontconfig /home/kb/.cache/fontconfig && \
-    chown -R kb:kb /var/cache/fontconfig /home/kb/.cache/fontconfig /app
+    chown -R kb:kb /var/cache/fontconfig /home/kb/.cache/fontconfig /app/memory_files
 
 USER kb
 

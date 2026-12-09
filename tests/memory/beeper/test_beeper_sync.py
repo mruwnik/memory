@@ -1,18 +1,23 @@
 import io
 from datetime import datetime, timezone
+from typing import cast
 
 import pytest
 import redis
+from celery import Task
+from celery.exceptions import Retry
 from PIL import Image
 
 from memory.beeper import state
 from memory.common import settings
+from memory.common.beeper import BeeperError
 from memory.common.celery_app import SYNC_BEEPER_ACCOUNT, SYNC_BEEPER_CHAT
 from memory.common.db.models import beeper as beeper_models
 from memory.common.db.models import BeeperAccount, BeeperChat, BeeperNetwork, BeeperParticipant
 from memory.common.db.models.events import Event
 from memory.common.db.models.source_items import BeeperMessage
 from memory.common.db.models.sources import Project
+from memory.common.redis_lock import distributed_lock
 from memory.workers.tasks import beeper as tasks
 from tests.memory.fake_beeper import FakeBeeperServer, event as server_event
 
@@ -88,6 +93,7 @@ def test_unverified_or_paused_accounts_are_not_synced(db_session, fake_beeper, b
     assert db_session.query(BeeperChat).count() == 0
 
 
+@pytest.mark.stores_items("beeper_message")
 def test_a_chat_is_backfilled_to_the_start_of_its_history(db_session, fake_beeper, beeper_account, qdrant):
     fake_beeper.add_chat(CHAT)
     for i in range(5):
@@ -167,7 +173,8 @@ def test_a_backfill_stuck_on_empty_pages_stops_at_its_stall_limit(
     assert [run["done"] for run in runs] == [False, False, True]
     assert len(dispatched(no_celery_dispatch, SYNC_BEEPER_CHAT)) == 2
     assert again["done"] is True
-    assert len([p for p in fake_beeper.paths if p.endswith("/messages")]) == 1
+    # The newest page, re-read for missed edits, and the newer one
+    assert len([p for p in fake_beeper.paths if p.endswith("/messages")]) == 2
     db_session.refresh(chat)
     assert (chat.backfill_done, chat.backfill_stopped) == (False, True)
 
@@ -185,6 +192,19 @@ def stopped_chat(db_session, fake: FakeBeeperServer, account: BeeperAccount) -> 
     # The run it queued for itself finds it stopped.
     tasks.sync_beeper_chat(chat.id)
     return chat
+
+
+def test_a_read_that_finds_the_chat_locked_queues_another(
+    db_session, fake_beeper, beeper_account, no_celery_dispatch
+):
+    chat = collected_chat(db_session, fake_beeper, beeper_account)
+    no_celery_dispatch.reset_mock()
+
+    with distributed_lock(f"memory:lock:beeper-chat:{chat.id}", 60):
+        result = tasks.sync_beeper_chat(chat.id)
+
+    assert result["status"] == "locked"
+    assert dispatched(no_celery_dispatch, SYNC_BEEPER_CHAT) == [chat.id]
 
 
 @pytest.mark.parametrize(
@@ -253,7 +273,9 @@ def test_a_cursor_that_does_not_move_counts_as_a_stall_unless_its_page_changed(
 
     assert [run["stalls"] for run in (first, second, third)] == stalls
     assert {run["done"] for run in (first, second, third)} == {False}
-    assert len([p for p in fake_beeper.paths if p.endswith("/messages")]) == 2 + 2 + 2
+    # The first read and the stalled older page, then per run: the newest page
+    # again, the newer page and the stalled older one
+    assert len([p for p in fake_beeper.paths if p.endswith("/messages")]) == 2 + 3 + 3
 
 
 def test_a_chat_has_one_read_queued_at_a_time(db_session, fake_beeper, beeper_account, no_celery_dispatch):
@@ -345,6 +367,21 @@ def test_reconcile_fills_a_gap(db_session, fake_beeper, beeper_account, qdrant):
     assert sorted(stored(db_session)) == [f"m{i}" for i in range(6)]
 
 
+def test_reconcile_applies_edits_and_deletes_the_socket_missed(db_session, fake_beeper, beeper_account, qdrant):
+    fake_beeper.add_chat(CHAT)
+    edited = fake_beeper.add_message(CHAT, "m0", "a typo in thsi one")
+    fake_beeper.add_message(CHAT, "m1", "sent to the wrong chat")
+    chat = collected_chat(db_session, fake_beeper, beeper_account)
+    tasks.sync_beeper_chat(chat.id)
+    # While the socket was down
+    edited.update(text="a typo in this one", editedTimestamp="2026-11-05T12:00:00.000Z")
+    fake_beeper.delete(CHAT, "m1")
+
+    tasks.sync_beeper_chat(chat.id)
+
+    assert {i: m.content for i, m in stored(db_session).items()} == {"m0": "a typo in this one"}
+
+
 def test_an_empty_newer_page_means_caught_up(db_session, fake_beeper, beeper_account, qdrant):
     fake_beeper.add_chat(CHAT)
     fake_beeper.add_message(CHAT, "m0", "the only message")
@@ -356,7 +393,8 @@ def test_an_empty_newer_page_means_caught_up(db_session, fake_beeper, beeper_acc
     result = tasks.sync_beeper_chat(chat.id)
 
     assert result["done"] is True
-    assert len([p for p in fake_beeper.paths if p.endswith("/messages")]) == 1
+    # The newest page again, then the one empty newer page
+    assert len([p for p in fake_beeper.paths if p.endswith("/messages")]) == 2
 
 
 def test_uncollected_chats_are_not_read(db_session, fake_beeper, beeper_account):
@@ -630,6 +668,39 @@ def test_a_reaction_refreshes_its_parent(db_session, fake_beeper, beeper_account
     tasks.handle_beeper_event(beeper_account.id, event("message.upserted", ["r0"], [reaction]))
 
     assert {k: m.reactions for k, m in stored(db_session).items()} == {"m0": {"❤️": [ALICE]}}
+
+
+def event_outcome(account_id: int, retries: int) -> str:
+    # The request stack is Celery's, beyond what TaskFn describes.
+    task = cast(Task, tasks.handle_beeper_event)
+    task.push_request(retries=retries)
+    try:
+        return task(account_id, event("message.upserted", ["m0"]))["status"]
+    except Retry:
+        return "retried"
+    finally:
+        task.pop_request()
+
+
+@pytest.mark.parametrize(
+    "status, retries, outcome",
+    [
+        (503, 0, "retried"),
+        (429, 0, "retried"),
+        (0, 0, "retried"),  # Server unreachable
+        (503, tasks.EVENT_RETRIES, "error"),
+        (404, 0, "error"),
+        (401, 0, "error"),
+    ],
+)
+def test_an_event_server_cannot_serve_just_now_is_retried(beeper_account, monkeypatch, status, retries, outcome):
+    async def busy(*args):
+        raise BeeperError(status, "busy")
+
+    monkeypatch.setattr(tasks.sync, "handle_event", busy)
+    monkeypatch.setattr(tasks.handle_beeper_event, "retry", lambda **kwargs: Retry())
+
+    assert event_outcome(beeper_account.id, retries) == outcome
 
 
 def test_events_for_uncollected_chats_are_ignored(db_session, fake_beeper, beeper_account):

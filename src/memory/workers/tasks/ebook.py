@@ -16,7 +16,7 @@ from memory.common.content_processing import (
     safe_task_execution,
 )
 from memory.common.db.connection import DBSession, make_session
-from memory.common.db.models import Book, BookSection
+from memory.common.db.models import Book, BookSection, item_event
 from memory.parsers.ebook import Ebook, Section, parse_ebook
 
 logger = logging.getLogger(__name__)
@@ -54,20 +54,24 @@ def create_book_from_ebook(ebook, tags: Iterable[str] | None = None) -> Book:
     )
 
 
+# Each TOC entry's number and those of its ancestors, outermost first.
+SectionPath = tuple[int | None, ...]
+
+
 def section_processor(
     book: Book,
     all_sections: list[BookSection],
-    section_map: dict[
-        tuple[int, int | None], tuple[BookSection, tuple[int, int | None] | None]
-    ],
+    section_map: dict[SectionPath, tuple[BookSection, SectionPath | None]],
     creator_id: int | None = None,
     project_id: int | None = None,
 ):
     def process_section(
         section: Section,
         level: int = 1,
-        parent_key: tuple[int, int | None] | None = None,
+        parent_key: SectionPath | None = None,
     ):
+        # Numbers restart under each parent, so only the whole path names one entry.
+        section_key = (*(parent_key or ()), section.number)
         content = "\n\n".join(section.pages).strip()
         if len(content) >= MIN_SECTION_LENGTH:
             book_section = BookSection(
@@ -83,9 +87,7 @@ def section_processor(
                 filename=book.file_path,
                 size=len(content),
                 mime_type="text/plain",
-                sha256=create_content_hash(
-                    f"{book.id}:{section.title}:{section.start_page}"
-                ),
+                sha256=create_content_hash(f"{book.id}:{section_key}:{section.title}:{section.start_page}"),
                 modality="book",
                 tags=book.tags,
                 pages=section.pages,
@@ -94,7 +96,6 @@ def section_processor(
             )
 
             all_sections.append(book_section)
-            section_key = (level, section.number)
             section_map[section_key] = (book_section, parent_key)
 
             # Process children
@@ -112,7 +113,7 @@ def create_all_sections(
 ) -> tuple[list[BookSection], dict]:
     """Create all sections iteratively to handle parent-child relationships properly."""
     all_sections = []
-    section_map = {}  # Maps (level, number) to section for parent lookup
+    section_map = {}  # Maps each section's path to it, for parent lookup
 
     process_section = section_processor(
         book, all_sections, section_map, creator_id=creator_id, project_id=project_id
@@ -125,12 +126,10 @@ def create_all_sections(
 
 def validate_and_parse_book(file_path: str) -> Ebook:
     """Validate file exists and parse the ebook."""
-    logger.info(f"Validating and parsing book from {file_path}")
+    logger.info("Validating and parsing a book")
     path = pathlib.Path(file_path)
     if not path.is_absolute():
         path = settings.EBOOK_STORAGE_DIR / path
-
-    logger.info(f"Resolved path: {path}")
 
     if not path.exists():
         raise FileNotFoundError(f"Book file not found: {path}")
@@ -140,6 +139,31 @@ def validate_and_parse_book(file_path: str) -> Ebook:
     except Exception:
         logger.exception("Failed to parse ebook")
         raise
+
+
+def parse_upload(file_path: str, job_id: int | None) -> Ebook:
+    """Parse the book at ``file_path``. An upload (it has a job; an operator's
+    sync-book call doesn't) that can't be parsed is deleted when no book points
+    at its file. Errors of the machine rather than the file keep it."""
+    try:
+        return validate_and_parse_book(file_path)
+    except (OSError, MemoryError):
+        raise
+    except Exception:
+        if job_id is not None:
+            discard_unreadable_upload(file_path)
+        raise
+
+
+def discard_unreadable_upload(file_path: str) -> None:
+    path = pathlib.Path(file_path)
+    stored = path if path.is_absolute() else settings.EBOOK_STORAGE_DIR / path
+    if not stored.resolve().is_relative_to(settings.EBOOK_STORAGE_DIR.resolve()):
+        return
+    with make_session() as session:
+        if session.query(Book.id).filter(Book.file_path == paths.to_db_filename(stored)).first():
+            return
+    stored.unlink(missing_ok=True)
 
 
 def prepare_book_for_reingest(session: DBSession, item_id: int) -> Book | None:
@@ -178,6 +202,7 @@ def execute_book_processing(
     job_id: int | None = None,
     creator_id: int | None = None,
     project_id: int | None = None,
+    reingest: bool = False,
 ) -> BookProcessingResult:
     """
     Run the full processing pipeline on a book.
@@ -196,6 +221,7 @@ def execute_book_processing(
         creator_id/project_id: Owner + project stamped on each BookSection
             (access control); reingest passes the book's existing values
         job_id: Optional job ID for status tracking
+        reingest: The sections replace earlier ones, so they are no news for subscriptions
 
     Returns:
         Dict with processing results
@@ -222,29 +248,32 @@ def execute_book_processing(
             if parent_key and parent_key in section_map:
                 parent_section = section_map[parent_key][0]
                 book_section.parent_section_id = cast(int, parent_section.id)
+        if not reingest:
+            # Subscriptions match an event's item: each section is an item of its own.
+            session.add_all(item_event(session, section, None) for section in all_sections)
 
         logger.debug(f"Created {len(all_sections)} sections")
 
         # Apply metadata overrides
         if title:
-            book.title = title  # type: ignore
+            book.title = title
         if author:
-            book.author = author  # type: ignore
+            book.author = author
         if publisher:
-            book.publisher = publisher  # type: ignore
+            book.publisher = publisher
         if published:
-            book.published = datetime.fromisoformat(published)  # type: ignore
+            book.published = datetime.fromisoformat(published)
         if isinstance(book.published, str):
-            book.published = datetime.fromisoformat(book.published)  # type: ignore
+            book.published = datetime.fromisoformat(book.published)
         if language:
-            book.language = language  # type: ignore
+            book.language = language
         if edition:
-            book.edition = edition  # type: ignore
+            book.edition = edition
         series_name = series.get("name") if isinstance(series, dict) else series
         if series_name:
-            book.series = series_name  # type: ignore
+            book.series = series_name
         if series_number:
-            book.series_number = series_number  # type: ignore
+            book.series_number = series_number
 
         # Embed sections
         logger.info("Embedding sections")
@@ -261,7 +290,7 @@ def execute_book_processing(
         session.commit()
 
         logger.info(
-            f"Successfully processed book: {book.title} "
+            f"Successfully processed book {book.id} "
             f"({embedded_count}/{len(all_sections)} sections embedded)"
         )
 
@@ -330,55 +359,56 @@ def sync_book(
         dict: Summary of what was processed
     """
     tags = tags or []
-    logger.info(f"Processing new book from {file_path} (job_id={job_id})")
+    logger.info(f"Processing new book (job_id={job_id})")
 
-    ebook = validate_and_parse_book(file_path)
-    logger.info(f"Ebook parsed: {ebook.title}, {ebook.file_path.as_posix()}")
+    with job_utils.fail_job_on_error(job_id):
+        ebook = parse_upload(file_path, job_id)
+        logger.info(f"Ebook parsed: {len(ebook.sections)} sections")
 
-    with make_session() as session:
-        if job_id:
-            job_utils.start_job(session, job_id)
-            session.commit()
-
-        logger.info(f"Checking for existing book: {ebook.relative_path}")
-        existing_book = find_readable_book(session, ebook.relative_path, creator_id, creator_scopes)
-        if existing_book:
-            logger.info(f"Book already exists: {existing_book.title}")
+        with make_session() as session:
             if job_id:
-                job_utils.complete_job(
-                    session, job_id, result_id=existing_book.id, result_type="Book"
-                )
+                job_utils.start_job(session, job_id)
                 session.commit()
-            return BookProcessingResult(
-                status="already_exists",
-                book_id=existing_book.id,
-                title=existing_book.title or "",
-                author=existing_book.author or "",
-                sections_processed=0,
+
+            logger.info("Checking for an existing book")
+            existing_book = find_readable_book(session, ebook.relative_path, creator_id, creator_scopes)
+            if existing_book:
+                logger.info(f"Book already exists: {existing_book.id}")
+                if job_id:
+                    job_utils.complete_job(
+                        session, job_id, result_id=existing_book.id, result_type="Book"
+                    )
+                    session.commit()
+                return BookProcessingResult(
+                    status="already_exists",
+                    book_id=existing_book.id,
+                    title=existing_book.title or "",
+                    author=existing_book.author or "",
+                    sections_processed=0,
+                )
+
+            # Create new book record
+            logger.info("Creating book record")
+            book = create_book_from_ebook(ebook, tags)
+            session.add(book)
+            session.flush()
+
+            return execute_book_processing(
+                session,
+                book,
+                ebook,
+                title=title,
+                author=author,
+                publisher=publisher,
+                published=published,
+                language=language,
+                edition=edition,
+                series=series,
+                series_number=series_number,
+                creator_id=creator_id,
+                project_id=project_id,
+                job_id=job_id,
             )
-
-        # Create new book record
-        logger.info("Creating book record")
-        book = create_book_from_ebook(ebook, tags)
-        session.add(book)
-        session.flush()
-
-        return execute_book_processing(
-            session,
-            book,
-            ebook,
-            title=title,
-            author=author,
-            publisher=publisher,
-            published=published,
-            language=language,
-            edition=edition,
-            series=series,
-            series_number=series_number,
-            creator_id=creator_id,
-            project_id=project_id,
-            job_id=job_id,
-        )
 
 
 @app.task(name=REPROCESS_BOOK)
@@ -439,7 +469,8 @@ def reprocess_book(
                 job_utils.fail_job(session, job_id, error)
                 session.commit()
             return {"status": "error", "error": error}
-        ebook = validate_and_parse_book(book.file_path)
+        # Stored relative to FILE_STORAGE_DIR, like every item's file.
+        ebook = validate_and_parse_book(str(settings.FILE_STORAGE_DIR / book.file_path))
 
         return execute_book_processing(
             session,
@@ -456,4 +487,5 @@ def reprocess_book(
             creator_id=preserved_creator,
             project_id=preserved_project,
             job_id=job_id,
+            reingest=True,
         )

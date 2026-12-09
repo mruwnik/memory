@@ -10,11 +10,11 @@ Tools:
 from __future__ import annotations
 
 import logging
-from datetime import date as date_type, timedelta
+from datetime import date as date_type
+from datetime import timedelta
 from typing import Any, Literal, Sequence
 
 from fastmcp import FastMCP
-from sqlalchemy import case
 from sqlalchemy.orm import selectinload
 
 from memory.agents.subscription_input import new_tag, preamble, wrap_fields
@@ -33,6 +33,7 @@ from memory.common.access_control import (
     user_can_access,
     user_can_edit,
 )
+from memory.common.dates import local_today
 from memory.common.db.connection import make_session
 from memory.common.db.models import Deadline
 from memory.common.scopes import (
@@ -41,6 +42,7 @@ from memory.common.scopes import (
     SensitivityLevelLiteral,
     TaskPriorityLiteral,
 )
+from memory.common.tasks import priority_rank
 
 logger = logging.getLogger(__name__)
 
@@ -75,16 +77,6 @@ def require_user():
 
 
 
-# Lexical sort on text would give "urgent > medium > low > high"; rank
-# numerically so high-priority items surface first within a date.
-PRIORITY_RANK = case(
-    (Deadline.priority == "urgent", 4),
-    (Deadline.priority == "high", 3),
-    (Deadline.priority == "medium", 2),
-    (Deadline.priority == "low", 1),
-    else_=0,
-)
-
 CLEARABLE_FIELDS = frozenset({"priority", "owner_id", "description", "project_id"})
 
 
@@ -104,7 +96,7 @@ async def list_upcoming(
     about to go past.
 
     Args:
-        days: Look this many days ahead from today (default 14, max 365).
+        days: Look this many days ahead from today, on the user's timezone (default 14, max 365).
         include_past: Include deadlines whose date has passed (default False).
         priority: Filter to only this priority level.
         project_id: Filter to only this project.
@@ -118,10 +110,9 @@ async def list_upcoming(
     limit = min(max(limit, 1), 500)
     offset = min(max(offset, 0), 10000)
 
-    today = date_type.today()
-    horizon = today + timedelta(days=days)
-
     user = require_user()
+    today = local_today(user.timezone)
+    horizon = today + timedelta(days=days)
 
     with make_session() as session:
         project_roles: dict[int, str] = (
@@ -147,7 +138,7 @@ async def list_upcoming(
         )
         query = apply_access_filter_to_query(query, access_filter, model=Deadline)
 
-        query = query.order_by(Deadline.date.asc(), PRIORITY_RANK.desc())
+        query = query.order_by(Deadline.date.asc(), priority_rank(Deadline.priority).desc())
         deadlines = query.offset(offset).limit(limit).all()
         tag = new_tag()
         return {
@@ -166,8 +157,7 @@ async def fetch(deadline_id: int) -> dict[str, Any]:
         deadline_id: The deadline ID.
 
     Returns: the deadline payload plus untrusted, the tag of the blocks holding text
-    people wrote (title, description, tags), or {"error": "..."} if not found / no
-    access.
+    people wrote (title, description, tags). Raises when it is missing or not readable.
     """
     user = require_user()
     with make_session() as session:
@@ -177,12 +167,12 @@ async def fetch(deadline_id: int) -> dict[str, Any]:
         # selectinload because it iterates many rows.
         deadline = session.get(Deadline, deadline_id)
         if deadline is None:
-            return {"error": f"Deadline {deadline_id} not found"}
+            raise LookupError(f"Deadline {deadline_id} not found")
 
         if not has_admin_scope(user):
             project_roles = get_project_roles_by_user_id(user.id, session)
             if not user_can_access(user, deadline, project_roles):
-                return {"error": f"Deadline {deadline_id} not found"}
+                raise LookupError(f"Deadline {deadline_id} not found")
 
         tag = new_tag()
         return {"untrusted": preamble(tag)} | wrapped_deadline(tag, deadline)

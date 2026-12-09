@@ -2,6 +2,7 @@ import logging
 import os
 import pathlib
 import sys
+from dataclasses import dataclass
 from decimal import Decimal
 from typing import Any
 from urllib.parse import quote, urlsplit
@@ -46,14 +47,16 @@ def secret_env(key: str, default: str = "") -> str:
 # Loopback: RFC 8252 native-app clients (Claude Code/Desktop, Cursor,
 # mcp-inspector) bind an ephemeral localhost port for the OAuth redirect, so the
 # port is unknowable at config time and the matcher relaxes loopback to
-# (scheme, host). The rest are the hosted chat apps' connector callbacks.
+# (scheme, host). The rest are the hosted chat apps' documented connector
+# callbacks, matched by exact path because those hosts also serve pages their
+# users publish; a trailing ``/*`` stands for one opaque path segment.
 OAUTH_REDIRECT_DEFAULTS = [
     "http://localhost",
     "http://127.0.0.1",
-    "https://claude.ai",
-    "https://claude.com",
-    "https://chatgpt.com",
-    "https://grok.com",
+    "https://claude.ai/api/mcp/auth_callback",
+    "https://claude.com/api/mcp/auth_callback",
+    "https://chatgpt.com/connector_platform_oauth_redirect",
+    "https://chatgpt.com/connector/oauth/*",
 ]
 
 
@@ -168,35 +171,38 @@ REPORT_STORAGE_DIR = pathlib.Path(
 MISC_STORAGE_DIR = pathlib.Path(
     os.getenv("MISC_STORAGE_DIR", FILE_STORAGE_DIR / "misc")
 )
-# Directories requiring encryption during backup (contain sensitive user data).
-# CHUNK_STORAGE_DIR is intentionally excluded: chunks are derived data that can be
-# regenerated, and not backed up at all (see storage_dirs below).
-PRIVATE_DIRS = [
-    EMAIL_STORAGE_DIR,
-    BEEPER_STORAGE_DIR,
-    NOTES_STORAGE_DIR,
-    PHOTO_STORAGE_DIR,
-    REPORT_STORAGE_DIR,
-    MISC_STORAGE_DIR,
-]
 
-# Directories to backup - chunks excluded (derived data, can be regenerated)
-storage_dirs = [
-    EBOOK_STORAGE_DIR,
-    EMAIL_STORAGE_DIR,
-    COMIC_STORAGE_DIR,
-    PHOTO_STORAGE_DIR,
-    WEBPAGE_STORAGE_DIR,
-    NOTES_STORAGE_DIR,
-    DISCORD_STORAGE_DIR,
-    SLACK_STORAGE_DIR,
-    BEEPER_STORAGE_DIR,
-    REPORT_STORAGE_DIR,
-    MISC_STORAGE_DIR,
-]
 
-# All storage directories (including non-backed-up ones)
-all_storage_dirs = storage_dirs + [CHUNK_STORAGE_DIR, EMAIL_SPOOL_DIR]
+@dataclass(frozen=True)
+class StorageDir:
+    path: pathlib.Path
+    backed_up: bool = True
+    # Backed up as an encrypted archive; only published content is synced in plain.
+    private: bool = True
+
+
+# Every storage dir, by its setting's name. A new dir is backed up encrypted
+# unless it says otherwise.
+STORAGE_DIRS = {
+    "EBOOK_STORAGE_DIR": StorageDir(EBOOK_STORAGE_DIR, private=False),
+    "EMAIL_STORAGE_DIR": StorageDir(EMAIL_STORAGE_DIR),
+    "EMAIL_SPOOL_DIR": StorageDir(EMAIL_SPOOL_DIR, backed_up=False),
+    # Derived data, regenerated from the items.
+    "CHUNK_STORAGE_DIR": StorageDir(CHUNK_STORAGE_DIR, backed_up=False),
+    "COMIC_STORAGE_DIR": StorageDir(COMIC_STORAGE_DIR, private=False),
+    "PHOTO_STORAGE_DIR": StorageDir(PHOTO_STORAGE_DIR),
+    "WEBPAGE_STORAGE_DIR": StorageDir(WEBPAGE_STORAGE_DIR, private=False),
+    "NOTES_STORAGE_DIR": StorageDir(NOTES_STORAGE_DIR),
+    "DISCORD_STORAGE_DIR": StorageDir(DISCORD_STORAGE_DIR),
+    "SLACK_STORAGE_DIR": StorageDir(SLACK_STORAGE_DIR),
+    "BEEPER_STORAGE_DIR": StorageDir(BEEPER_STORAGE_DIR),
+    "SESSIONS_STORAGE_DIR": StorageDir(SESSIONS_STORAGE_DIR),
+    "REPORT_STORAGE_DIR": StorageDir(REPORT_STORAGE_DIR),
+    "MISC_STORAGE_DIR": StorageDir(MISC_STORAGE_DIR),
+}
+storage_dirs = [d.path for d in STORAGE_DIRS.values() if d.backed_up]
+PRIVATE_DIRS = [d.path for d in STORAGE_DIRS.values() if d.backed_up and d.private]
+all_storage_dirs = [d.path for d in STORAGE_DIRS.values()]
 
 for dir in all_storage_dirs:
     dir.mkdir(parents=True, exist_ok=True)
@@ -357,6 +363,10 @@ MCP_BLOCKED_NETWORKS = os.getenv("MCP_BLOCKED_NETWORKS", "")
 # Set in the container images: also block every network this container is
 # attached to, failing closed if the route table can't be read.
 MCP_BLOCK_CONTAINER_NETWORKS = boolean_env("MCP_BLOCK_CONTAINER_NETWORKS", False)
+# IMAP/SMTP may reach SERVER_URL's host on mail ports, for a mail server on the
+# same box. Off by default: such a server may trust local connections, and any
+# user who adds a mail account chooses the host.
+MAIL_ALLOW_OWN_HOST = boolean_env("MAIL_ALLOW_OWN_HOST", False)
 
 
 # Search settings. The ENABLE_* ceilings are None when unset: their defaults are in
@@ -379,9 +389,11 @@ MAX_NON_PREVIEW_LENGTH = int(os.getenv("MAX_NON_PREVIEW_LENGTH", 2000))
 SERVER_URL = os.getenv("SERVER_URL", "http://localhost:8000")
 
 # OAuth settings
-# Comma-separated list of redirect-URI origins permitted in dynamic client
+# Comma-separated list of redirect URIs permitted in dynamic client
 # registration, ADDED to the always-present defaults (see
-# OAUTH_REDIRECT_DEFAULTS) so adding a web origin can't lock out other clients. Set to "*" to allow any redirect_uri (not recommended for production).
+# OAUTH_REDIRECT_DEFAULTS) so adding a web origin can't lock out other clients.
+# An entry without a path allows its whole origin; one with a path allows only
+# that path. Set to "*" to allow any redirect_uri (not recommended for production).
 # Example: "https://app.example.com"
 OAUTH_REDIRECT_URI_ALLOWLIST: list[str] = build_redirect_allowlist(
     os.getenv("OAUTH_REDIRECT_URI_ALLOWLIST", ""), SERVER_URL
@@ -394,12 +406,8 @@ PASSWORD_RESET_FROM_EMAIL = os.getenv("PASSWORD_RESET_FROM_EMAIL", "")
 SESSION_COOKIE_NAME = os.getenv("SESSION_COOKIE_NAME", "session_id")
 SESSION_VALID_FOR = int(os.getenv("SESSION_VALID_FOR", 30))
 
-# CORS allow-list for development hosts. The Vite dev server lives on
-# http://localhost:5173 by default; trusting it from production lets
-# any locally-running attacker JS (other npm projects, malicious VS Code
-# previews, DNS-rebound sites) make credentialed cross-origin requests
-# and read the response. Gate dev origins on this flag so production
-# defaults closed; set ALLOW_LOCALHOST_CORS=true in dev .env files.
+# Dev origins (the Vite server) are off by default: trusted in production, any
+# local attacker JS could make credentialed requests and read the response.
 ALLOW_LOCALHOST_CORS = boolean_env("ALLOW_LOCALHOST_CORS", False)
 LOCALHOST_CORS_ORIGINS = [
     p.strip()
@@ -492,14 +500,8 @@ WEBHOOK_MAX_BODY_BYTES = int(os.getenv("WEBHOOK_MAX_BODY_BYTES", 1024 * 1024))
 # are far smaller; GitHub itself sends up to 25 MB (e.g. large pushes).
 GITHUB_WEBHOOK_MAX_BODY_BYTES = int(os.getenv("GITHUB_WEBHOOK_MAX_BODY_BYTES", 5 * 1024 * 1024))
 
-# Per-request size caps for the authenticated content-upload endpoints
-# (``/books/upload``, ``/photos/upload``, ``/reports/upload``). All three
-# previously called ``await file.read()`` with no upper bound, which
-# meant any authenticated user could buffer multi-GB uploads in API
-# RAM (OOM kill the API container) or fill ``FILE_STORAGE_DIR`` (which
-# Postgres + Qdrant + every other service shares). Defaults match what
-# real users actually upload: 100 MiB ebooks, 50 MiB photos, 25 MiB
-# reports. Raise via env var if a deployment needs larger artifacts.
+# Upload caps for /books, /photos and /reports: they bound what one request can
+# hold in API memory and write to the shared FILE_STORAGE_DIR.
 MAX_BOOK_UPLOAD_BYTES = int(
     os.getenv("MAX_BOOK_UPLOAD_BYTES", 100 * 1024 * 1024)
 )
@@ -544,6 +546,9 @@ MUPDF_MEMORY_BYTES = int(os.getenv("MUPDF_MEMORY_BYTES", 1536 * 1024 * 1024))
 MUPDF_CPU_SECONDS = int(os.getenv("MUPDF_CPU_SECONDS", 300))
 MUPDF_TIMEOUT_SECONDS = int(os.getenv("MUPDF_TIMEOUT_SECONDS", 360))
 MUPDF_OUTPUT_BYTES = int(os.getenv("MUPDF_OUTPUT_BYTES", 512 * 1024 * 1024))
+# Text one parse may extract, all pages together (UTF-8): the worker holds it
+# all and chunks and embeds it, and a small PDF can repeat one stream on every page.
+MUPDF_MAX_TEXT_BYTES = int(os.getenv("MUPDF_MAX_TEXT_BYTES", 32 * 1024 * 1024))
 # Images fetched for one web page or HTML report: <img> tags past the count,
 # or once the byte total is stored, keep their remote URLs.
 MAX_DOCUMENT_IMAGES = int(os.getenv("MAX_DOCUMENT_IMAGES", 100))
@@ -567,6 +572,20 @@ MAX_EMAIL_HEADER_CHARS = int(os.getenv("MAX_EMAIL_HEADER_CHARS", 8192))
 # characters; the rest only has its tags stripped. Conversion costs about
 # 10 µs and 100 bytes of RAM per character of tag-dense HTML.
 MAX_HTML_TO_MARKDOWN_CHARS = int(os.getenv("MAX_HTML_TO_MARKDOWN_CHARS", 150_000))
+# Characters of a fetched page (after dropping <script>/<style>) that get
+# parsed into a BeautifulSoup tree: tag-dense HTML costs about 200 bytes of RAM
+# per character, and a page may be up to 10 MB.
+MAX_HTML_PARSE_CHARS = int(os.getenv("MAX_HTML_PARSE_CHARS", 500_000))
+# Characters of a report's HTML, outside <script> and <style>, the reports
+# worker parses whole into a tree: about 125 bytes of RAM each when tag-dense.
+# A report with more markup is refused at upload rather than cut.
+MAX_REPORT_MARKUP_CHARS = int(os.getenv("MAX_REPORT_MARKUP_CHARS", 2_000_000))
+# Uploads and URL ingests the api holds in memory at once; each costs up to
+# about three times its size (spool, chunks, joined bytes).
+API_LARGE_BODY_SLOTS = int(os.getenv("API_LARGE_BODY_SLOTS", 2))
+# Feeds larger than this are skipped: feedparser costs about 100 bytes of RAM
+# and 5 µs per byte of tag-dense XML, and a fetched feed may be up to 10 MB.
+MAX_FEED_BYTES = int(os.getenv("MAX_FEED_BYTES", 2 * 1024 * 1024))
 # Wall-clock limit on one IMAP command's response, however steadily it trickles in.
 IMAP_COMMAND_TIMEOUT_SEC = int(os.getenv("IMAP_COMMAND_TIMEOUT_SEC", 600))
 # Bytes one IMAP connection (one account sync) may receive in all. A sync
@@ -707,6 +726,15 @@ SESSION_INDEX_MIN_IDLE_SECONDS = int(os.getenv("SESSION_INDEX_MIN_IDLE_SECONDS",
 # This should be unique per deployment - if the same secret is used across
 # deployments, encrypted keys will be portable between them.
 SECRETS_ENCRYPTION_KEY = secret_env("SECRETS_ENCRYPTION_KEY")
+# Signed upload and reset tokens derive their key from it with a fast HKDF, so each
+# one a user sees checks a guess at it cheaply: only length makes that hopeless.
+MIN_SECRETS_ENCRYPTION_KEY_CHARS = 32
+if SECRETS_ENCRYPTION_KEY and len(SECRETS_ENCRYPTION_KEY) < MIN_SECRETS_ENCRYPTION_KEY_CHARS:
+    logger.warning(
+        "SECRETS_ENCRYPTION_KEY is shorter than %d characters; generate a longer one "
+        "and rotate to it with tools/ops/rotate-keys.sh",
+        MIN_SECRETS_ENCRYPTION_KEY_CHARS,
+    )
 
 # Salt for secrets encryption key derivation
 # Must remain constant for a deployment to decrypt existing secrets

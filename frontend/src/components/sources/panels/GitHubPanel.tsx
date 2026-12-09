@@ -14,32 +14,30 @@ export const GitHubPanel = () => {
   } = useSources()
   const { userId, refreshCounts } = useSourcesContext()
   const [accounts, setAccounts] = useState<GithubAccount[]>([])
-  const [accountProjects, setAccountProjects] = useState<Record<number, GithubProject[]>>({})
+  // An Error is a listing that failed, so it isn't mistaken for "no projects".
+  const [accountProjects, setAccountProjects] = useState<Record<number, GithubProject[] | Error>>({})
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState<string | null>(null)
   const [addingRepoTo, setAddingRepoTo] = useState<number | null>(null)
   const [addingProjectTo, setAddingProjectTo] = useState<number | null>(null)
   const [webhookFor, setWebhookFor] = useState<number | null>(null)
   const webhookAccount = accounts.find(a => a.id === webhookFor)
-  const { run, notice } = useActionNotice()
+  const { run, notice } = useActionNotice({ floating: true })
+
+  const projectsOf = useCallback((accountId: number) => listAccountProjects(accountId)
+    .catch((e: unknown) => (e instanceof Error ? e : new Error(String(e)))), [listAccountProjects])
+
+  const reloadProjects = async (accountId: number) => {
+    const projects = await projectsOf(accountId)
+    setAccountProjects(prev => ({ ...prev, [accountId]: projects }))
+  }
 
   const loadData = useCallback(async () => {
     try {
       const accountsData = await listGithubAccounts(userId)
       setAccounts(accountsData)
-
-      // Load projects for each account
-      const projectsMap: Record<number, GithubProject[]> = {}
-      await Promise.all(
-        accountsData.map(async (account) => {
-          try {
-            projectsMap[account.id] = await listAccountProjects(account.id)
-          } catch {
-            projectsMap[account.id] = []
-          }
-        })
-      )
-      setAccountProjects(projectsMap)
+      const projects = await Promise.all(accountsData.map(account => projectsOf(account.id)))
+      setAccountProjects(Object.fromEntries(accountsData.map((account, i) => [account.id, projects[i]])))
       setError(null)
     } catch (e) {
       setError(e instanceof Error ? e.message : 'Failed to load data')
@@ -47,7 +45,7 @@ export const GitHubPanel = () => {
       setLoading(false)
       refreshCounts()
     }
-  }, [listGithubAccounts, listAccountProjects, userId, refreshCounts])
+  }, [listGithubAccounts, projectsOf, userId, refreshCounts])
 
   useEffect(() => { loadData() }, [loadData])
 
@@ -115,7 +113,8 @@ export const GitHubPanel = () => {
       ) : (
         <List separate>
           {accounts.map(account => {
-            const projects = accountProjects[account.id] || []
+            const listed = accountProjects[account.id]
+            const projects = Array.isArray(listed) ? listed : []
             const missing = account.repos.filter(r => r.push_missing_since)
             return (
               <Row
@@ -177,7 +176,10 @@ export const GitHubPanel = () => {
                 <SubList
                   title={`Projects (${projects.length})`}
                   actions={<Button size="sm" onClick={() => setAddingProjectTo(account.id)} disabled={!account.active}>Add project</Button>}
-                  empty="No projects tracked"
+                  empty={!(listed instanceof Error) && 'No projects tracked'}
+                  footer={listed instanceof Error && (
+                    <Notice tone="error" onRetry={() => reloadProjects(account.id)}>Couldn't load projects: {listed.message}</Notice>
+                  )}
                 >
                   {projects.map(project => (
                     <Row
@@ -228,7 +230,7 @@ export const GitHubPanel = () => {
       {addingProjectTo && (
         <GitHubProjectForm
           accountId={addingProjectTo}
-          existingProjects={accountProjects[addingProjectTo] || []}
+          existingProjects={Array.isArray(accountProjects[addingProjectTo]) ? accountProjects[addingProjectTo] : []}
           onAdd={(data) => handleAddProject(addingProjectTo, data)}
           onCancel={() => setAddingProjectTo(null)}
         />
@@ -331,7 +333,7 @@ const byOwner = (repos: GithubRepo[]): [string, GithubRepo[]][] => {
 const WebhookModal = ({ account, onRefresh, onClose }: { account: GithubAccount; onRefresh: () => Promise<void>; onClose: () => void }) => {
   const { generateGithubWebhookSecret, deleteGithubWebhookSecret, installGithubWebhooks } = useSources()
   const [secret, setSecret] = useState<string | null>(null)
-  const { run, notice } = useActionNotice()
+  const { run, notice } = useActionNotice({ floating: true })
   const hint = account.webhook_secret_hint
   const repos = activeRepos(account)
   const owners = byOwner(repos)
@@ -428,7 +430,8 @@ const GitHubProjectForm = ({ accountId, existingProjects, onAdd, onCancel }: Git
 
   // Track which projects are already added
   const existingProjectKeys = new Set(
-    existingProjects.map(p => `${p.owner_login}:${p.number}`)
+    // GitHub logins are case-insensitive, and the owner is typed by hand.
+    existingProjects.map(p => `${p.owner_login.toLowerCase()}:${p.number}`)
   )
 
   const handleSubmit = async (e: React.FormEvent) => {
@@ -600,7 +603,7 @@ const ProjectSelector = ({
           </div>
         ) : (
           filteredProjects.map(project => {
-            const projectKey = `${owner}:${project.number}`
+            const projectKey = `${owner.trim().toLowerCase()}:${project.number}`
             const alreadyAdded = existingProjectKeys.has(projectKey)
             return (
               <label
@@ -698,15 +701,17 @@ const RepoSelector = ({ accountId, monitoredRepos, onChange }: RepoSelectorProps
     onChange(newMonitored)
   }
 
-  if (loading) return <LoadingState message="Loading repositories... This may take a moment for large accounts." />
-  if (error) return <>
-    <Notice tone="error">{error}</Notice>
-    <Button type="button" onClick={() => setRefreshCount(n => n + 1)}>Refresh from GitHub</Button>
-  </>
+  // Stays mounted while loading so a refresh doesn't drop keyboard focus.
+  const refresh = (
+    <Button type="button" aria-busy={loading} aria-disabled={loading} className={loading ? 'opacity-50 cursor-wait' : undefined}
+      onClick={() => { if (!loading) setRefreshCount(n => n + 1) }}>Refresh from GitHub</Button>
+  )
+  if (loading) return <div className="space-y-2">{refresh}<LoadingState message="Loading repositories... This may take a moment for large accounts." /></div>
+  if (error) return <div className="space-y-2"><Notice tone="error">{error}</Notice>{refresh}</div>
 
   return (
     <div className="space-y-2">
-      <Button type="button" onClick={() => setRefreshCount(n => n + 1)}>Refresh from GitHub</Button>
+      {refresh}
       <Input
         type="search"
         aria-label="Filter repositories"
@@ -825,7 +830,8 @@ const GitHubRepoForm = ({ accountId, existingRepos, repoIdMap, onAdd, onRemove, 
   }
 
   return (
-    <Modal title="Manage repos" onClose={onCancel}>
+    // Closing mid-save would leave the batch running with nowhere to report its result.
+    <Modal title="Manage repos" onClose={() => { if (!submitting) onCancel() }}>
       <form onSubmit={handleSubmit} className="space-y-4">
         {error && <Notice tone="error">{error}</Notice>}
 

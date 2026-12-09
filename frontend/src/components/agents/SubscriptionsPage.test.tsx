@@ -97,6 +97,22 @@ describe('SubscriptionsPage', () => {
     expect(within(recent).getByText('Failed')).toBeInTheDocument()
   })
 
+  it('shows older deliveries on request when the recent list is full', async () => {
+    const delivery = (id: number) => ({ item_id: id, status: 'done', changes: [], coalesced: [], created_at: null, not_before: null, error: null, run_id: null, run_status: null })
+    agents.fetchSubscription.mockImplementation((_id: number, { pending, limit }: { pending?: boolean; limit: number }) => Promise.resolve({
+      deliveries: pending ? [] : Array.from({ length: Math.min(limit, 30) }, (_, i) => delivery(100 + i)),
+    }))
+    const { user } = renderWithRouter(<SubscriptionsPage />)
+    await user.click(await screen.findByRole('button', { name: 'pr reviews' }))
+    expect(await screen.findByText('Item 119')).toBeInTheDocument()
+    expect(screen.queryByText('Item 120')).not.toBeInTheDocument()
+
+    await user.click(screen.getByRole('button', { name: 'Show older' }))
+
+    expect(await screen.findByText('Item 129')).toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: 'Show older' })).not.toBeInTheDocument()
+  })
+
   it('reloads an open history when a refresh changes the subscription', async () => {
     const { user } = renderWithRouter(<SubscriptionsPage />)
     await user.click(await screen.findByRole('button', { name: 'pr reviews' }))
@@ -158,8 +174,8 @@ describe('SubscriptionsPage', () => {
     expect(screen.getByRole('option', { name: 'GitHub' })).toBeInTheDocument()
   })
 
-  it('shows a refused save by the buttons, without the tool call prefix', async () => {
-    agents.upsertSubscription.mockRejectedValue(new Error("Error calling tool 'upsert': unknown slack account 9"))
+  it('shows a refused save by the buttons', async () => {
+    agents.upsertSubscription.mockRejectedValue(new Error('unknown slack account 9'))
     const { user } = renderWithRouter(<SubscriptionsPage />)
     await user.click(await screen.findByRole('button', { name: 'New subscription' }))
     await user.type(screen.getByLabelText('Queue'), 'hooks')
@@ -314,7 +330,7 @@ describe('SubscriptionsPage', () => {
   })
 
   it('shows a refused name on the Name field and drops it once edited', async () => {
-    agents.upsertSubscription.mockRejectedValue(new Error("Error calling tool 'upsert': you already have a subscription named 'x'"))
+    agents.upsertSubscription.mockRejectedValue(new Error("you already have a subscription named 'x'"))
     const { user } = renderWithRouter(<SubscriptionsPage />)
     await user.click(await screen.findByRole('button', { name: 'Edit pr reviews' }))
 

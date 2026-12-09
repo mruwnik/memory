@@ -153,6 +153,17 @@ NOTES_SYNC_INTERVAL = register(
     )
 )
 
+SYNC_COMICS = register(
+    Setting(
+        key="sync_comics",
+        kind="bool",
+        applies="live",
+        default=False,
+        description="Daily sync of the xkcd and SMBC comics",
+        from_env=False,
+    )
+)
+
 UNREADABLE = "can't be read; set it again"
 
 

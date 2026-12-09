@@ -7,7 +7,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
-from memory.common.db.models import HumanUser, Person
+from memory.common.db.models import HumanUser, Person, Project
 from memory.common.db.models.sources import TranscriptAccount
 
 
@@ -366,6 +366,19 @@ def test_update_account_fields(client, user, db_session, field, value):
 
     assert response.status_code == 200
     assert response.json()[field] == value
+
+
+@pytest.mark.parametrize("body, keeps_project", [({"project_id": None}, False), ({"name": "Renamed"}, True)])
+def test_update_account_null_clears_project_and_omitted_keeps_it(client, user, db_session, body, keeps_project):
+    account = make_account(db_session, user.id, name="x", api_key="k")
+    account.project = Project(title="Acme", state="open")
+    db_session.commit()
+
+    response = client.patch(f"/transcript-accounts/{account.id}", json=body)
+
+    assert response.status_code == 200
+    db_session.refresh(account)
+    assert (account.project_id is not None) is keeps_project
 
 
 def test_update_account_active_toggle_round_trip(client, user, db_session):

@@ -305,7 +305,7 @@ def send_via_smtp(
                 server.send_message(msg, to_addrs=all_recipients)
 
         message_id = msg.get("Message-ID")
-        logger.info(f"Email sent via SMTP to {to}, message_id={message_id}")
+        logger.info(f"Email sent via SMTP to {len(to)} recipients, message_id={message_id}")
 
         return EmailResult(success=True, message_id=message_id)
 
@@ -399,7 +399,7 @@ def send_via_gmail_api(
         )
 
         message_id = sent_message_id(service, result.get("id")) or msg["Message-ID"]
-        logger.info(f"Email sent via Gmail API to {to}, message_id={message_id}")
+        logger.info(f"Email sent via Gmail API to {len(to)} recipients, message_id={message_id}")
 
         return EmailResult(success=True, message_id=message_id)
 

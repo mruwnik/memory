@@ -170,6 +170,7 @@ from memory.common.db.models.deadlines import (
     DeadlinePayload,
     deadline_attachments,
 )
+from memory.common.db.models.access import AccessLog
 # Importing this registers the before_flush/after_commit listeners that
 # dispatch access-control reconciliation when a data source's config changes.
 from memory.common.db.models.access_control_events import (
@@ -344,6 +345,7 @@ __all__ = [
     # Journal
     "JournalEntry",
     "build_journal_access_filter",
+    "AccessLog",
     # Deadlines
     "Deadline",
     "DeadlinePayload",

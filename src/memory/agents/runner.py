@@ -16,10 +16,12 @@ from decimal import Decimal
 from typing import Any
 
 from sqlalchemy import func
+from sqlalchemy.exc import OperationalError
 
 from memory.agents.call import SUBMIT_RESULT, submit_result_tool
 from memory.agents.cancel import cancel_tree
 from memory.agents.caps import children_cost
+from memory.agents.principal import dead_key
 from memory.agents.provider_keys import (
     KeyUnavailable,
     key_for_run,
@@ -35,7 +37,7 @@ from memory.agents.spec import (
     resolve_max_output_tokens,
     result_errors,
 )
-from memory.agents.toolhub import ToolHub, open_toolhub
+from memory.agents.toolhub import ToolHub, ToolHubError, open_toolhub
 from memory.agents.trim import View, trim
 from memory.common import settings
 from memory.common.db.connection import make_session
@@ -48,6 +50,7 @@ from memory.common.db.models import (
 )
 from memory.common.db.models.agents import EXECUTOR_SERVER, RunStatus
 from memory.common.db.models.users import hash_token
+from memory.common.llms import PROVIDER_ERRORS
 from memory.common.llms.neutral import (
     MTOK,
     AgentUsage,
@@ -113,6 +116,10 @@ def claim(run_id: str) -> Claim | None:
         if run.executor != EXECUTOR_SERVER:
             # Moved to workers after it was dispatched: theirs to claim now.
             logger.info("agent run %s is placed on workers; not executing", run_id)
+            return None
+        if reason := dead_key(db, run.api_key_id):
+            run.status, run.error, run.finished_at = RunStatus.FAILED.value, reason, now()
+            db.commit()
             return None
         run.status = RunStatus.RUNNING.value
         run.started_at = now()
@@ -191,15 +198,18 @@ def append_step(
         return total
 
 
-def check_cancelled(run_id: str) -> None:
+def check_stopped(run_id: str) -> None:
+    """Ends the run if it was cancelled or the API key that started it is no
+    longer valid: revoking a key must stop the runs already using it."""
     with make_session() as db:
-        requested = (
-            db.query(AgentRun.cancel_requested_at)
-            .filter(AgentRun.id == run_id)
-            .scalar()
+        requested, key_id = (
+            db.query(AgentRun.cancel_requested_at, AgentRun.api_key_id).filter(AgentRun.id == run_id).one()
         )
+        reason = dead_key(db, key_id)
     if requested is not None:
         raise RunEnded(RunStatus.CANCELLED, "cancelled by user")
+    if reason:
+        raise RunEnded(RunStatus.FAILED, reason)
 
 
 def check_budget(spec: AgentSpec, turns: int, cost: Decimal, max_cost: Decimal) -> None:
@@ -257,6 +267,25 @@ def finish(
         # Children outliving their parent would spend a budget nobody is following.
         cancel_tree(db, run, ended, spare_worker_only=True)
         db.commit()
+
+
+FINISH_ATTEMPTS = 3
+FINISH_RETRY_SECONDS = 2
+
+
+async def finish_retrying(
+    run_id: str, status: RunStatus, error: str | None, result: dict[str, Any] | None
+) -> None:
+    """``finish``, retried through a database blip: a run left running is only
+    failed by the sweeper, as "worker lost", long after, with its result gone."""
+    for attempt in range(1, FINISH_ATTEMPTS + 1):
+        try:
+            return finish(run_id, status, error, result)
+        except OperationalError:
+            if attempt == FINISH_ATTEMPTS:
+                raise
+            logger.warning("agent run %s: recording its end failed; retrying", run_id)
+            await asyncio.sleep(FINISH_RETRY_SECONDS)
 
 
 def truncate(text: str) -> str:
@@ -366,8 +395,8 @@ async def run_loop(
         cost = Decimal(0)
 
         while True:
-            check_cancelled(run_id)
-            stubbed = trim(
+            check_stopped(run_id)
+            stubbed, estimate = trim(
                 view,
                 estimated_tokens=estimate,
                 trim_at=settings.AGENT_CONTEXT_TRIM_AT_TOKENS,
@@ -478,7 +507,7 @@ async def run_loop(
                             )
                         )
                         continue
-                    check_cancelled(run_id)
+                    check_stopped(run_id)
                     result = await run_tool(hub, call, spec.result_schema)
                     results.append(result)
                     if call.name in finish_tools and not result.is_error:
@@ -517,10 +546,22 @@ async def execute_run(run_id: str, hub_factory: HubFactory = open_toolhub) -> No
     except TimeoutError:
         status = RunStatus.BUDGET_EXCEEDED
         error = f"timeout: the run exceeded timeout_sec={timeout_sec}"
+    except ToolHubError as e:
+        # The user's agent or servers, not a bug: the run's error says what to fix.
+        error = str(e)
+    except PROVIDER_ERRORS as e:
+        # Rate limits and outages, after the SDK's retries.
+        logger.warning("agent run %s: provider failed (%s)", run_id, type(e).__name__)
+        error = f"{type(e).__name__}: {e}"
     except Exception as e:
         logger.exception("agent run %s failed", run_id)
-        error = f"{type(e).__name__}: {e}"
+        # Unexpected errors' text is internals (SQL, paths); the log has it.
+        error = f"internal error ({type(e).__name__})"
     finally:
+        # The result first: the session expires by itself, the result is lost if unwritten.
+        await finish_retrying(run_id, status, error, result)
         if token is not None:
-            delete_session(token)
-        finish(run_id, status, error, result)
+            try:
+                delete_session(token)
+            except OperationalError:
+                logger.warning("agent run %s: its session was not deleted; it expires on its own", run_id)

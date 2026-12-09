@@ -8,7 +8,7 @@ from typing import Any, NamedTuple, cast
 
 import requests
 from sqlalchemy import func, select
-from sqlalchemy.orm import Session as DBSession
+from sqlalchemy.orm import Session as DBSession, load_only
 
 from memory.common.access_control import owner_may_file_into_project
 from memory.common.celery_app import (
@@ -21,7 +21,7 @@ from memory.common.celery_app import (
     SYNC_GITHUB_ITEM,
     SYNC_GITHUB_PROJECTS,
 )
-from memory.common.db.connection import make_session
+from memory.common.db.connection import make_session, released
 from memory.common.db.models import (
     GithubIssue,
     GithubItem,
@@ -41,6 +41,7 @@ from memory.common.db.models.sources import (
 from memory.common.people import find_person_by_github, link_github_user_to_person
 from memory.common.github import (
     GITHUB_API_URL,
+    WORKER_MAX_RATE_LIMIT_WAIT,
     GithubClient,
     GithubIssueData,
     GithubMilestoneData,
@@ -51,6 +52,7 @@ from memory.common.github import (
     hook_config,
     not_found_message,
     org_hooks,
+    our_hook,
     parse_github_date,
     parse_required_github_date,
     repo_hooks,
@@ -60,8 +62,8 @@ from memory.common.github import (
 from memory.common.github.refetch import refetch_started
 from memory.common.project.client import account_client
 from memory.common.content_processing import (
+    clear_item_chunks,
     create_content_hash,
-    delete_chunk_vectors,
     create_task_result,
     process_content_item,
 )
@@ -101,7 +103,7 @@ def own_logins(account: GithubAccount, client: GithubClient) -> set[str]:
     so an agent answering a PR doesn't trigger itself."""
     logins = {account.verified_login} if account.verified_login else set()
     if account.auth_type != "app":
-        return logins
+        return logins or unverified_login(account, client)
     try:
         slug = client.get_app_installation().get("app_slug")
     except requests.RequestException:
@@ -452,11 +454,8 @@ def _create_github_item(
 
 
 def _needs_reindex(existing: GithubItem, new_data: GithubIssueData) -> bool:
-    """Check if an existing item needs reindexing based on content changes."""
-    # Re-syncs are the only retry path for an item whose embed failed.
-    if existing.embed_status != "STORED":
-        return True
-
+    """Check if an existing item needs reindexing based on content changes.
+    An embed that failed is retried by the retry sweep, not here."""
     # Compare content hash
     if existing.content_hash != new_data["content_hash"]:
         return True
@@ -491,21 +490,21 @@ def _update_existing_item(
 ) -> dict[str, Any]:
     """Update an existing GithubItem and reindex if content changed."""
     changes = changes or []
-    existing.head_sha = issue_data.get("head_sha") or existing.head_sha  # type: ignore
+    existing.head_sha = issue_data.get("head_sha") or existing.head_sha
     existing.base_sha = issue_data.get("base_sha") or existing.base_sha
     existing.head_ref = issue_data.get("head_ref") or existing.head_ref
     # Null once the fork is deleted, so it isn't kept like the others.
     existing.head_repo = issue_data.get("head_repo")
     new_checks = issue_data.get("checks")
     if new_checks is not None:
-        existing.checks = new_checks  # type: ignore
+        existing.checks = new_checks
     existing.checks_complete_key = checks_complete_key(issue_data) or existing.checks_complete_key
     draft = issue_data.get("draft")
     existing.draft = existing.draft if draft is None else draft
     # Stored before the reindex check, so a change that isn't re-embedded doesn't report again.
-    existing.labels = issue_data["labels"]  # type: ignore
-    existing.assignees = issue_data["assignees"]  # type: ignore
-    existing.tags = (cast(list[str], repo.tags) or []) + issue_data["labels"]  # type: ignore
+    existing.labels = issue_data["labels"]
+    existing.assignees = issue_data["assignees"]
+    existing.tags = (cast(list[str], repo.tags) or []) + issue_data["labels"]
     existing.body_hash = item_body_hash(issue_data)
 
     if not repo.stores_content:
@@ -521,32 +520,15 @@ def _update_existing_item(
         f"Content changed for {repo.repo_path}#{issue_data['number']}, reindexing"
     )
 
-    # Delete old chunks from Qdrant
-    # Note: chunks relationship can be None if not loaded, vs empty list if loaded but empty
-    existing_chunks = existing.chunks or []
-    if existing_chunks:
-        try:
-            delete_chunk_vectors(existing_chunks)
-        except IOError:
-            # Re-raise to fail the task - leaving stale vectors causes duplicate results
-            logger.exception("Error deleting chunks from Qdrant")
-            raise
-
-    # Delete chunks from database and clear the collection
-    # (must clear before flush to avoid SQLAlchemy referencing deleted objects)
-    chunks_to_delete = list(existing_chunks)
-    if existing.chunks is not None:
-        existing.chunks.clear()
-    for chunk in chunks_to_delete:
-        session.delete(chunk)
+    clear_item_chunks(existing, session)
 
     # Update the existing item with new data
     content = _build_content(issue_data)
-    existing.content = content  # type: ignore
-    existing.sha256 = create_content_hash(content)  # type: ignore
-    existing.diff_summary = issue_data["diff_summary"]  # type: ignore
-    existing.content_hash = issue_data["content_hash"]  # type: ignore
-    existing.size = len(content.encode("utf-8"))  # type: ignore
+    existing.content = content
+    existing.sha256 = create_content_hash(content)
+    existing.diff_summary = issue_data["diff_summary"]
+    existing.content_hash = issue_data["content_hash"]
+    existing.size = len(content.encode("utf-8"))
     apply_metadata(existing, issue_data, milestone_id, project_id)
 
     # Update PR data if this is a PR
@@ -581,23 +563,23 @@ def apply_metadata(
     project_id: int | None,
 ) -> None:
     """Store the fields both content modes keep that change with the item."""
-    existing.title = issue_data["title"]  # type: ignore
-    existing.state = issue_data["state"]  # type: ignore
-    existing.milestone_id = milestone_id  # type: ignore
-    existing.project_id = project_id  # type: ignore
-    existing.closed_at = issue_data["closed_at"]  # type: ignore
-    existing.merged_at = issue_data["merged_at"]  # type: ignore
-    existing.github_updated_at = issue_data["github_updated_at"]  # type: ignore
-    existing.comment_count = issue_data["comment_count"]  # type: ignore
+    existing.title = issue_data["title"]
+    existing.state = issue_data["state"]
+    existing.milestone_id = milestone_id
+    existing.project_id = project_id
+    existing.closed_at = issue_data["closed_at"]
+    existing.merged_at = issue_data["merged_at"]
+    existing.github_updated_at = issue_data["github_updated_at"]
+    existing.comment_count = issue_data["comment_count"]
 
     project_fields = issue_data.get("project_fields") or {}
-    existing.project_fields = project_fields if project_fields else None  # type: ignore
+    existing.project_fields = project_fields if project_fields else None
     for key, value in project_fields.items():
         key_lower = key.lower()
         if "status" in key_lower:
-            existing.project_status = str(value)  # type: ignore
+            existing.project_status = str(value)
         elif "priority" in key_lower:
-            existing.project_priority = str(value)  # type: ignore
+            existing.project_priority = str(value)
 
 
 def update_metadata(
@@ -671,7 +653,7 @@ def _lookup_milestone_id(
     session: Any,
     repo: GithubRepo,
     milestone_number: int | None,
-    client: "GithubClient | None" = None,
+    account: GithubAccount | None = None,
 ) -> int | None:
     """Look up milestone ID from the database by number, fetching from GitHub if needed.
 
@@ -695,9 +677,9 @@ def _lookup_milestone_id(
         return fileable_project_id(session, repo, milestone)
 
     # Not found locally - try to fetch from GitHub
-    if client is None:
+    if account is None:
         logger.warning(
-            f"Milestone #{milestone_number} not found for repo {repo.id} and no client provided"
+            f"Milestone #{milestone_number} not found for repo {repo.id} and no account to fetch it"
         )
         return None
 
@@ -707,7 +689,9 @@ def _lookup_milestone_id(
     try:
         owner = cast(str, repo.owner)
         name = cast(str, repo.name)
-        ms_data = client.fetch_milestone(owner, name, milestone_number)
+        with released(session):
+            client = account_client(account, WORKER_MAX_RATE_LIMIT_WAIT)
+            ms_data = client.fetch_milestone(owner, name, milestone_number)
         if ms_data:
             milestone = _sync_milestone(session, repo, ms_data)
             session.commit()
@@ -798,6 +782,15 @@ def _apply_author_person(
     )
 
 
+def unverified_login(account: GithubAccount, client: GithubClient) -> set[str]:
+    """The token owner's login, for an account whose verification failed."""
+    try:
+        return {client.get_authenticated_login()}
+    except (requests.RequestException, ValueError):
+        logger.warning("could not read the login of github account %s", account.id)
+        return set()
+
+
 @app.task(name=SYNC_GITHUB_ITEM)
 @tracked_task
 def sync_github_item(
@@ -832,22 +825,23 @@ def refetch_github_item(repo_id: int, number: int, kind: str) -> dict[str, Any]:
         if not (repo.track_prs if kind == "pr" else repo.track_issues):
             return {"status": "skipped", "repo_id": repo_id, "number": number}
 
-        client = account_client(account)
         owner, name = cast(str, repo.owner), cast(str, repo.name)
         try:
-            data = (
-                client.fetch_pr(owner, name, number, with_diff=repo.stores_content)
-                if kind == "pr"
-                else client.fetch_issue(owner, name, number)
-            )
+            with released(session):
+                client = account_client(account, WORKER_MAX_RATE_LIMIT_WAIT)
+                data = (
+                    client.fetch_pr(owner, name, number, with_diff=repo.stores_content)
+                    if kind == "pr"
+                    else client.fetch_issue(owner, name, number)
+                )
+                logins = own_logins(account, client)
         except GithubQueryError as e:
             # The repo is where the user looks; a later sync clears it once GitHub answers.
             repo.record_sync(e)
             session.commit()
             raise
         if data is None:
-            # Deleted or transferred after its event was sent.
-            return {"status": "not_found", "repo_id": repo_id, "number": number}
+            return remove_gone_item(session, repo, number, kind)
         if unreadable := client.unreadable_message(repo.repo_path):
             repo.record_sync(unreadable, partial=True)
             repo.incomplete_since = earliest(repo.incomplete_since, data["github_updated_at"])
@@ -857,9 +851,25 @@ def refetch_github_item(repo_id: int, number: int, kind: str) -> dict[str, Any]:
             fetch_fields = (
                 client.fetch_pr_project_fields if kind == "pr" else client.fetch_project_fields
             )
-            data["project_fields"] = fetch_fields(owner, name, number)
-        logins = own_logins(account, client)
+            with released(session):
+                data["project_fields"] = fetch_fields(owner, name, number)
     return sync_item(repo_id, data, logins)
+
+
+def remove_gone_item(session: DBSession, repo: GithubRepo, number: int, kind: str) -> dict[str, Any]:
+    """GitHub, asked with the account's token, says the repo has no such item
+    (deleted, or transferred away), so the stored copy and its chunks go too."""
+    lock_github_item(session, repo.repo_path, kind, number)
+    items = (
+        session.query(GithubItem)
+        .filter(GithubItem.repo_path == repo.repo_path, GithubItem.number == number, GithubItem.kind == kind)
+        .all()
+    )
+    for item in items:
+        clear_item_chunks(item, session)
+        session.delete(item)
+    session.commit()
+    return {"status": "deleted" if items else "not_found", "repo_id": repo.id, "number": number}
 
 
 def push_missed(repo: GithubRepo, data: GithubIssueData, changes: list[str]) -> bool:
@@ -892,13 +902,10 @@ def sync_item(
         if not repo:
             return {"status": "error", "error": "Repo not found"}
 
-        # Create GitHub client for milestone lookup if needed
         account = repo.account
-        client = account_client(account) if account and account.active else None
-
         # Look up milestone by number (fetches from GitHub if not in DB)
         milestone_id = _lookup_milestone_id(
-            session, repo, issue_data.get("milestone_number"), client
+            session, repo, issue_data.get("milestone_number"), account if account and account.active else None
         )
 
         # Determine project_id: use milestone if set, otherwise use repo project
@@ -934,6 +941,24 @@ def sync_item(
         _apply_author_person(session, github_item, issue_data)
         backfill = is_backfill(issue_data["github_updated_at"])
         return process_content_item(github_item, session, changes=changes, backfill=backfill)
+
+
+def adopt_orphans(session: DBSession, repo: GithubRepo) -> None:
+    """Re-attach the owner's items of this repo that lost it when it was removed
+    from sync. Their new updated_at has reconcile_access_control re-resolve them."""
+    orphans = session.scalars(
+        select(GithubItem)
+        .options(load_only(GithubItem.id))
+        .where(
+            GithubItem.repo_path == repo.repo_path,
+            GithubItem.repo_id.is_(None),
+            GithubItem.creator_id == repo.account.user_id,
+        )
+    )
+    now = datetime.now(timezone.utc)
+    for item in orphans:
+        item.repo_id = repo.id
+        item.updated_at = now
 
 
 @app.task(name=SYNC_GITHUB_REPO)
@@ -972,6 +997,7 @@ def sync_repo(repo_id: int, force_full: bool) -> dict[str, Any]:
         if not account or not cast(bool, account.active):
             return {"status": "error", "error": "Account not found or inactive"}
 
+        adopt_orphans(session, repo)
         now = datetime.now(timezone.utc)
         last_sync = cast(datetime | None, repo.last_sync_at)
         last_full_sync = cast(datetime | None, repo.last_full_sync_at)
@@ -987,19 +1013,19 @@ def sync_repo(repo_id: int, force_full: bool) -> dict[str, Any]:
             elif now - last_full_sync >= timedelta(minutes=full_sync_interval):
                 needs_full_sync = True
 
-        client = account_client(account)
-
         owner = cast(str, repo.owner)
         name = cast(str, repo.name)
 
         # Check if repo is archived or missing on GitHub before doing any sync work
-        repo_data = client.get_repo(owner, name)
+        with released(session):
+            client = account_client(account, WORKER_MAX_RATE_LIMIT_WAIT)
+            repo_data = client.get_repo(owner, name)
         if repo_data is None:
             # Not deactivated: a repo the App or token lost access to looks just like a deleted one.
             raise GithubQueryError(not_found_message(cast(str, account.auth_type), repo.repo_path))
         if repo_data.get("archived", False):
             logger.warning(f"Repo {repo.repo_path} is archived on GitHub")
-            repo.active = False  # type: ignore
+            repo.active = False
             close_open_repo_projects(session, repo)
             session.commit()
             return {
@@ -1014,7 +1040,9 @@ def sync_repo(repo_id: int, force_full: bool) -> dict[str, Any]:
         milestones_synced = 0
         milestones_error = None
         try:
-            for ms_data in client.fetch_milestones(owner, name):
+            with released(session):
+                milestones = list(client.fetch_milestones(owner, name))
+            for ms_data in milestones:
                 _sync_milestone(session, repo, ms_data)
                 milestones_synced += 1
             session.commit()
@@ -1029,6 +1057,9 @@ def sync_repo(repo_id: int, force_full: bool) -> dict[str, Any]:
                 f"{type(e).__name__}: {e}"
             )
             session.rollback()
+        # A rollback expires them, and reloading them inside released() below would raise.
+        session.refresh(repo)
+        session.refresh(account)
 
         # For full syncs triggered by full_sync_interval, only sync open issues
         # (closed issues rarely have project field changes that matter)
@@ -1042,7 +1073,6 @@ def sync_repo(repo_id: int, force_full: bool) -> dict[str, Any]:
         else:
             since = last_sync
 
-        logins = sorted(own_logins(account, client))
         task_ids: list[str] = []
 
         def dispatch(since: datetime | None, state: str) -> tuple[int, int]:
@@ -1066,25 +1096,27 @@ def sync_repo(repo_id: int, force_full: bool) -> dict[str, Any]:
                     prs += 1
             return issues, prs
 
-        issues_synced, prs_synced = dispatch(since, state)
-        if open_sweep and last_sync:
-            # The sweep skips what closed since the last sync, and the next sync starts from now.
-            issues, prs = dispatch(last_sync, cast(str | None, repo.state_filter) or "all")
-            issues_synced, prs_synced = issues_synced + issues, prs_synced + prs
-        unreadable = client.unreadable_message(repo.repo_path)
-        catch_up = cast(datetime | None, repo.incomplete_since)
-        # Items stored while fields were withheld; a forced full sync already re-fetched them.
-        if catch_up and not unreadable and not force_full:
-            logger.info(f"Re-fetching {repo.repo_path} since {catch_up.isoformat()}: earlier syncs missed fields")
-            issues, prs = dispatch(catch_up, cast(str | None, repo.state_filter) or "all")
-            issues_synced, prs_synced = issues_synced + issues, prs_synced + prs
+        with released(session):
+            logins = sorted(own_logins(account, client))
+            issues_synced, prs_synced = dispatch(since, state)
+            if open_sweep and last_sync:
+                # The sweep skips what closed since the last sync, and the next sync starts from now.
+                issues, prs = dispatch(last_sync, cast(str | None, repo.state_filter) or "all")
+                issues_synced, prs_synced = issues_synced + issues, prs_synced + prs
             unreadable = client.unreadable_message(repo.repo_path)
+            catch_up = cast(datetime | None, repo.incomplete_since)
+            # Items stored while fields were withheld; a forced full sync already re-fetched them.
+            if catch_up and not unreadable and not force_full:
+                logger.info(f"Re-fetching {repo.repo_path} since {catch_up.isoformat()}: earlier syncs missed fields")
+                issues, prs = dispatch(catch_up, cast(str | None, repo.state_filter) or "all")
+                issues_synced, prs_synced = issues_synced + issues, prs_synced + prs
+                unreadable = client.unreadable_message(repo.repo_path)
 
         # The cursors move on regardless: holding them back would re-fetch
         # everything every sync until access is granted.
-        repo.last_sync_at = now  # type: ignore
+        repo.last_sync_at = now
         if needs_full_sync or force_full:
-            repo.last_full_sync_at = now  # type: ignore
+            repo.last_full_sync_at = now
         # The next open-only sweep re-fetches what this one did; only what an
         # incremental or forced sync fetched needs catching up.
         fetched_from = since or ((last_sync or now) if open_sweep else EPOCH)
@@ -1189,16 +1221,18 @@ def sync_github_projects(
         if not account or not cast(bool, account.active):
             return {"status": "error", "error": "Account not found or inactive"}
 
-        client = account_client(account)
+        with released(session):
+            client = account_client(account, WORKER_MAX_RATE_LIMIT_WAIT)
+            projects = list(client.list_projects(owner, is_org, include_closed))
 
         projects_synced = 0
         project_ids = []
 
-        for project_data in client.list_projects(owner, is_org, include_closed):
+        for project_data in projects:
             project = _sync_project(session, account, project_data)
             projects_synced += 1
             project_ids.append(cast(int, project.id))
-            logger.info(f"Synced project: {project_data['title']} (#{project_data['number']})")
+            logger.info(f"Synced project #{project_data['number']}")
 
         session.commit()
 
@@ -1218,11 +1252,6 @@ def hook_failure(error: requests.RequestException) -> str:
     if code in (403, 404):
         return "missing_permission"
     return "rejected" if code == 422 else "error"
-
-
-def our_hook(hooks: list[dict[str, Any]], url: str) -> dict[str, Any] | None:
-    # A hook added by hand may carry a trailing slash.
-    return next((h for h in hooks if (h.get("config") or {}).get("url", "").rstrip("/") == url), None)
 
 
 def status_code(error: requests.RequestException) -> int | None:
@@ -1262,13 +1291,10 @@ def ensure_org_hook(client: GithubClient, org: str, config: dict[str, str]) -> s
 def drop_hook(client: GithubClient, hooks_url: str, url: str) -> bool:
     """Delete our hook at ``hooks_url``, if there is one, best effort."""
     try:
-        ours = our_hook(client.list_hooks(hooks_url), url)
-        if ours:
-            client.delete_hook(hooks_url, ours["id"])
+        return client.delete_our_hook(hooks_url, url)
     except requests.RequestException:
         logger.warning("github webhook removal failed")
         return False
-    return ours is not None
 
 
 def install_owner_hooks(client: GithubClient, repos: list[GithubRepo], config: dict[str, str]) -> dict[int, str]:
@@ -1300,7 +1326,7 @@ def install_hooks(
     account: GithubAccount, repos: list[GithubRepo], config: dict[str, str]
 ) -> dict[int, str]:
     try:
-        client = account_client(account)
+        client = account_client(account, WORKER_MAX_RATE_LIMIT_WAIT)
     except requests.RequestException:
         logger.warning("github client unavailable for webhook install account=%s", account.id)
         return {r.id: "error" for r in repos}
@@ -1321,7 +1347,8 @@ def ensure_github_webhooks(account_id: int) -> dict[str, Any]:
         if not account or not secret:
             return {"status": "skipped", "account_id": account_id}
         repos = [r for r in account.repos if r.active]
-        statuses = install_hooks(account, repos, hook_config(account.id, secret))
+        with released(session):
+            statuses = install_hooks(account, repos, hook_config(account.id, secret))
         now = datetime.now(timezone.utc)
         for repo in repos:
             repo.webhook_status = statuses[repo.id]
@@ -1357,12 +1384,13 @@ def remove_github_webhooks(account_id: int) -> dict[str, Any]:
         url = webhook_url(account.id)
         owners = {r.owner.lower(): r.owner for r in account.repos}.values()
         targets = [org_hooks(o) for o in owners] + [repo_hooks(r.owner, r.name) for r in account.repos]
-        try:
-            client = account_client(account)
-        except requests.RequestException:
-            logger.warning("github client unavailable for webhook removal account=%s", account.id)
-            client = None
-        removed = [t.removeprefix(GITHUB_API_URL) for t in targets if client and drop_hook(client, t, url)]
+        with released(session):
+            try:
+                client = account_client(account, WORKER_MAX_RATE_LIMIT_WAIT)
+            except requests.RequestException:
+                logger.warning("github client unavailable for webhook removal account=%s", account.id)
+                client = None
+            removed = [t.removeprefix(GITHUB_API_URL) for t in targets if client and drop_hook(client, t, url)]
         now = datetime.now(timezone.utc)
         for repo in account.repos:
             repo.webhook_status = None

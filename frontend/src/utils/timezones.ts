@@ -130,7 +130,7 @@ export function formatHour(hour: number): string {
  * Convert a local date/hour in a specific timezone to a UTC ISO string.
  *
  * @param date - Date string in YYYY-MM-DD format
- * @param hour - Hour (0-23)
+ * @param hour - Hour (0-24; 24 is the midnight that ends the day)
  * @param timezone - IANA timezone name (e.g., "Europe/Warsaw")
  * @returns UTC ISO datetime string
  *
@@ -139,36 +139,30 @@ export function formatHour(hour: number): string {
  */
 export function toUTCDatetime(date: string, hour: number, timezone: string): string {
   const [year, month, day] = date.split('-').map(Number)
+  // Date.UTC rolls hour 24 over to the next day's midnight.
+  const wallClock = Date.UTC(year, month - 1, day, hour)
+  // The zone's offset at the wall clock read as UTC is near the right one; the
+  // offset at that first guess settles which side of a DST change it falls on.
+  const guess = wallClock - zoneOffset(wallClock, timezone)
+  return new Date(wallClock - zoneOffset(guess, timezone)).toISOString()
+}
 
-  // Start with the target hour as if it were UTC
-  const tentativeUTC = new Date(Date.UTC(year, month - 1, day, hour, 0, 0))
-
-  // See what time that displays as in the target timezone
-  const tzParts = new Intl.DateTimeFormat('en-US', {
+/** How far ahead of UTC the zone's clock is at the instant, in milliseconds. */
+function zoneOffset(instant: number, timezone: string): number {
+  const parts = new Intl.DateTimeFormat('en-US', {
     timeZone: timezone,
     year: 'numeric',
     month: 'numeric',
     day: 'numeric',
     hour: 'numeric',
     minute: 'numeric',
-    // h23 (0-23) so a midnight local hour parses as 0, not "24", which would
-    // throw off the offset calculation below.
+    second: 'numeric',
+    // h23 so midnight reads as 0, not 24.
     hourCycle: 'h23',
-  }).formatToParts(tentativeUTC)
-
-  const tzHour = parseInt(tzParts.find(p => p.type === 'hour')?.value || '0', 10)
-  const tzDay = parseInt(tzParts.find(p => p.type === 'day')?.value || '0', 10)
-
-  // Calculate offset: what we got vs what we want
-  // Plus day boundary correction for timezones that cross midnight
-  let offsetHours = tzHour - hour
-  if (tzDay > day) offsetHours += 24
-  else if (tzDay < day) offsetHours -= 24
-
-  // Subtract the offset to get the correct UTC time
-  const correctUTC = new Date(tentativeUTC.getTime() - offsetHours * 60 * 60 * 1000)
-
-  return correctUTC.toISOString()
+  }).formatToParts(new Date(instant))
+  const part = (type: Intl.DateTimeFormatPartTypes) => Number(parts.find(p => p.type === type)?.value)
+  const shown = Date.UTC(part('year'), part('month') - 1, part('day'), part('hour'), part('minute'), part('second'))
+  return shown - Math.floor(instant / 1000) * 1000
 }
 
 /**
@@ -248,25 +242,6 @@ export function formatTimeInTimezone(
 ): string {
   const d = typeof date === 'string' ? new Date(date) : date
   return d.toLocaleTimeString('en-US', { timeZone: timezone, ...options })
-}
-
-/**
- * Format a date and time for display in a specific timezone.
- *
- * @param date - Date object or ISO string
- * @param timezone - IANA timezone name
- * @param options - Intl.DateTimeFormat options
- */
-export function formatDateTimeInTimezone(
-  date: Date | string,
-  timezone: string,
-  options: Intl.DateTimeFormatOptions = {
-    dateStyle: 'medium',
-    timeStyle: 'short',
-  }
-): string {
-  const d = typeof date === 'string' ? new Date(date) : date
-  return d.toLocaleString('en-US', { timeZone: timezone, ...options })
 }
 
 /**

@@ -1,5 +1,6 @@
 """Installing, refreshing and removing an account's repo webhooks on GitHub."""
 
+import contextlib
 import json
 import re
 from unittest.mock import patch
@@ -9,7 +10,6 @@ import requests
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import rsa
 
-from memory.common.db import connection as db_connection
 from memory.common.db.models import User
 from memory.common.db.models.sources import GithubAccount, GithubRepo
 from memory.common.github import HOOK_EVENTS, webhook_url
@@ -17,15 +17,6 @@ from memory.workers.tasks import github
 
 HOOK_PATH = re.compile(r"/((?:repos/[^/]+|orgs)/[^/]+)/hooks(?:/(\d+))?$")
 USER_PATH = re.compile(r"/(users/([^/]+))$")
-
-
-@pytest.fixture(autouse=True)
-def reset_db_cache():
-    db_connection._engine = None
-    db_connection._session_factory = None
-    yield
-    db_connection._engine = None
-    db_connection._session_factory = None
 
 
 def response(status: int, body=None) -> requests.Response:
@@ -65,7 +56,7 @@ class FakeGithub:
             if scope in self.broken:
                 return response(500, {"message": "Server Error"})
             return response(200, {"login": login, "type": "Organization" if login in self.orgs else "User"})
-        scope, hook_id = HOOK_PATH.search(url).groups()  # type: ignore[union-attr]
+        scope, hook_id = HOOK_PATH.search(url).groups()  # pyright: ignore[reportOptionalMemberAccess]
         if scope in self.broken:
             return response(500, {"message": "Server Error"})
         hooks = self.hooks.get(scope)
@@ -205,6 +196,28 @@ def test_inactive_repos_are_skipped(db_session, serve, account):
     github.ensure_github_webhooks(account.id)
 
     assert fake.calls == []
+
+
+@pytest.mark.parametrize("secret, task", [("s3cret", "ensure_github_webhooks"), (None, "remove_github_webhooks")])
+def test_hook_calls_hold_no_transaction(db_session, serve, account, monkeypatch, secret, task):
+    """Calls can wait out a rate limit, far past Postgres's idle-in-transaction timeout."""
+    repo = add_repo(db_session, account, "a")
+    account.webhook_secret = secret
+    db_session.commit()
+    fake = serve({"repos/org/a": [ours(account)]})
+    open_during = []
+    real_request = fake.request
+    monkeypatch.setattr(
+        fake, "request", lambda *a, **kw: open_during.append(db_session.in_transaction()) or real_request(*a, **kw)
+    )
+    monkeypatch.setattr(github, "make_session", lambda: contextlib.nullcontext(db_session))
+    account_id = account.id
+    db_session.expire_all()
+
+    getattr(github, task)(account_id)
+
+    db_session.refresh(repo)
+    assert (set(open_during), repo.webhook_checked_at is not None) == ({False}, True)
 
 
 def test_removal_deletes_only_our_hooks(db_session, serve, account):

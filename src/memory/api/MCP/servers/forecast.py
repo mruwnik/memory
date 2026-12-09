@@ -10,10 +10,10 @@ import asyncio
 from datetime import datetime, timezone
 from typing import Literal
 
-import aiohttp
 from fastmcp import FastMCP
 from fastmcp.server.dependencies import get_access_token
 
+from memory.api.search.scope_filters import parse_bound
 from memory.common.dates import parse_iso_datetime
 from memory.common.db.connection import make_session
 from memory.common.db.models import UserSession, WatchedMarket
@@ -31,7 +31,8 @@ from memory.common.markets import (
     get_manifold_history,
     get_manifold_resolved,
     get_polymarket_history,
-    get_polymarket_resolved,
+    market_session,
+    path_segment,
     search_markets,
     set_cached_depth,
     set_cached_history,
@@ -90,7 +91,7 @@ async def get_forecasts(
         Kalshi markets also include spread (bid-ask spread).
     """
     if not _check_forecast_scope():
-        return [{"error": "Missing 'forecast' scope"}]
+        raise PermissionError("Missing 'forecast' scope")
 
     # Check cache first
     key = cache_key("search", term, str(min_volume), str(binary), str(sources))
@@ -106,7 +107,7 @@ async def get_forecasts(
 @forecast_mcp.tool()
 @visible_when(require_scopes(SCOPE_FORECAST_WRITE))
 async def clear_cache() -> dict:
-    """Clear all cached forecast data.
+    """Clear all cached forecast data, for every user, not only yours.
 
     Useful for debugging or when you need fresh data immediately.
     Clears search results, market history, and order book depth caches.
@@ -115,7 +116,7 @@ async def clear_cache() -> dict:
         Dict confirming caches were cleared.
     """
     if not _check_forecast_scope(write=True):
-        return {"error": "Missing 'forecast:write' scope"}
+        raise PermissionError("Missing 'forecast:write' scope")
 
     return clear_all_caches()
 
@@ -139,7 +140,12 @@ async def history(
 
     Returns:
         Dict with market_id, source, history (list of timestamp/probability/volume),
-        current price, and price changes (24h, 7d).
+        current price, and price changes (24h, 7d; null when the window holds no
+        point that old). Raises when there is no history at all (an unknown market,
+        or the source couldn't be read).
+
+    "all" is the last 365 days; Manifold history is built from at most its last
+    1000 bets, so a busy market's covers less.
 
     Source-specific notes:
         - **Manifold**: Reliable history via bet aggregation. Good for all periods.
@@ -148,7 +154,7 @@ async def history(
           history in most cases. Use Manifold/Kalshi for historical analysis.
     """
     if not _check_forecast_scope():
-        return {"error": "Missing 'forecast' scope"}
+        raise PermissionError("Missing 'forecast' scope")
 
     key = cache_key("history", market_id, source, period)
     cached = get_cached_history(key)
@@ -164,9 +170,9 @@ async def history(
     if source == "manifold":
         history = await get_manifold_history(market_id, days)
         # Get current question
-        async with aiohttp.ClientSession() as session:
+        async with market_session() as session:
             async with session.get(
-                f"https://api.manifold.markets/v0/market/{market_id}"
+                f"https://api.manifold.markets/v0/market/{path_segment(market_id)}"
             ) as resp:
                 if resp.status == 200:
                     market = await resp.json()
@@ -174,9 +180,9 @@ async def history(
     elif source == "kalshi":
         history = await get_kalshi_history(market_id, period)
         # Get current question
-        async with aiohttp.ClientSession() as session:
+        async with market_session() as session:
             async with session.get(
-                f"https://api.elections.kalshi.com/trade-api/v2/markets/{market_id}"
+                f"https://api.elections.kalshi.com/trade-api/v2/markets/{path_segment(market_id)}"
             ) as resp:
                 if resp.status == 200:
                     data = await resp.json()
@@ -218,6 +224,9 @@ async def history(
             except (ValueError, TypeError, OSError):
                 continue
 
+    if not history:
+        raise LookupError(f"No price history for {source}:{market_id}: unknown market, or the source couldn't be read")
+
     result = {
         "market_id": market_id,
         "source": source,
@@ -254,30 +263,22 @@ async def get_market_depth(
         Dict with order book data: yes_bids, no_bids, spread, midpoint, depth_at_1pct.
     """
     if not _check_forecast_scope():
-        return {"error": "Missing 'forecast' scope"}
+        raise PermissionError("Missing 'forecast' scope")
 
     if source != "kalshi":
-        return {
-            "error": f"Order book not available for {source}. Only Kalshi is supported.",
-            "market_id": market_id,
-            "source": source,
-        }
+        raise ValueError(f"Order book not available for {source}. Only Kalshi is supported.")
 
     key = cache_key("depth", market_id, source)
     cached = get_cached_depth(key)
     if cached is not None:
         return cached
 
-    async with aiohttp.ClientSession() as session:
+    async with market_session() as session:
         async with session.get(
-            f"https://api.elections.kalshi.com/trade-api/v2/markets/{market_id}/orderbook"
+            f"https://api.elections.kalshi.com/trade-api/v2/markets/{path_segment(market_id)}/orderbook"
         ) as resp:
             if resp.status != 200:
-                return {
-                    "error": f"Could not fetch order book: HTTP {resp.status}",
-                    "market_id": market_id,
-                    "source": source,
-                }
+                raise LookupError(f"Could not fetch the order book for {market_id}: HTTP {resp.status}")
             data = await resp.json()
 
     orderbook = data.get("orderbook") or {}
@@ -347,10 +348,9 @@ async def compare_forecasts(
 ) -> dict:
     """Compare forecasts across platforms for the same topic.
 
-    Searches all platforms for markets matching the term and calculates:
-    - Volume-weighted consensus probability
-    - Disagreement (standard deviation of probabilities)
-    - Arbitrage opportunities (>5% price differences between platforms)
+    Searches all platforms for binary markets matching the term. A term matches
+    many different questions, so consensus covers only the markets asking the
+    same question (by word overlap) as the highest-volume one.
 
     Args:
         term: Search term to find related markets across platforms.
@@ -359,13 +359,16 @@ async def compare_forecasts(
     Returns:
         Dict with:
         - term: The search term
-        - markets: List of all matching markets grouped by similarity
-        - consensus: Volume-weighted average probability (for binary markets)
-        - disagreement: Standard deviation of probabilities
-        - arbitrage_opportunities: Markets with significant price gaps
+        - markets: Every matching market, ungrouped
+        - consensus_question: The highest-volume market's question
+        - consensus_markets: How many markets ask it, on any platform
+        - consensus: Their volume-weighted average probability
+        - disagreement: Standard deviation of their probabilities
+        - arbitrage_opportunities: Pairs asking a similar question on two platforms
+          whose prices differ by 5 points or more
     """
     if not _check_forecast_scope():
-        return {"error": "Missing 'forecast' scope"}
+        raise PermissionError("Missing 'forecast' scope")
 
     return await compare_forecasts_data(term, min_volume)
 
@@ -375,48 +378,44 @@ async def compare_forecasts(
 async def resolved(
     term: str | None = None,
     since: str | None = None,
-    sources: list[MarketSource] | None = None,
-) -> list[dict]:
+    sources: list[Literal["manifold", "kalshi"]] | None = None,
+) -> dict:
     """Get resolved markets for calibration analysis.
 
-    Useful for comparing market predictions to actual outcomes.
+    Only a sample is searched: Manifold's 100 and Kalshi's 500 most recently
+    resolved markets, with `term` matched as a substring of the question. An empty
+    result means nothing in that sample, not that no such market resolved.
+    Polymarket has no resolved feed.
 
     Args:
         term: Optional search term to filter markets.
-        since: Optional ISO date string to filter markets resolved after this date.
-        sources: List of sources to query. Defaults to all sources.
+        since: Optional ISO date or datetime; only markets resolved after it.
+        sources: "manifold" and/or "kalshi" (default both).
 
     Returns:
-        List of resolved markets with: market_id, source, question, resolution,
-        final_probability, resolved_at, was_correct (for binary markets).
+        markets: resolved markets with market_id, source, question, resolution,
+            final_probability, resolved_at and, for binary markets, was_correct.
+            Kalshi's final_probability is its last traded price, which after
+            settlement sits near the result, so it says little about calibration.
+        errors: the sources that couldn't be read, with why.
     """
     if not _check_forecast_scope():
-        return [{"error": "Missing 'forecast' scope"}]
+        raise PermissionError("Missing 'forecast' scope")
 
-    if sources is None:
-        sources = ["manifold", "kalshi"]  # Polymarket doesn't have easy resolved API
+    resolvers = {"manifold": get_manifold_resolved, "kalshi": get_kalshi_resolved}
+    chosen = sources or list(resolvers)
+    since_dt = parse_bound("since", since) if since else None
 
-    since_dt = parse_iso_datetime(since)
-
-    resolve_funcs = {
-        "manifold": get_manifold_resolved,
-        "kalshi": get_kalshi_resolved,
-        "polymarket": get_polymarket_resolved,
+    results = await asyncio.gather(
+        *(resolvers[source](term, since_dt) for source in chosen), return_exceptions=True
+    )
+    markets = [m for result in results if isinstance(result, list) for m in result]
+    errors = {
+        source: f"{type(result).__name__}: {result}"
+        for source, result in zip(chosen, results)
+        if isinstance(result, BaseException)
     }
-
-    tasks = [
-        resolve_funcs[source](term, since_dt)
-        for source in sources
-        if source in resolve_funcs
-    ]
-    results = await asyncio.gather(*tasks, return_exceptions=True)
-
-    all_resolved = []
-    for result in results:
-        if isinstance(result, list):
-            all_resolved.extend(result)
-
-    return all_resolved
+    return {"markets": markets, "errors": errors}
 
 
 # --- Watchlist Tools ---
@@ -435,18 +434,19 @@ async def watch_market(
         market_id: The market identifier (ticker for Kalshi, contract ID for others).
         source: The prediction market source ("manifold", "polymarket", or "kalshi").
         alert_threshold: Optional price threshold, stored and shown in the watchlist. No alert is sent.
+            A market already watched keeps its threshold: unwatch it first to change it.
 
     Returns:
         Dict with status and market info.
     """
     if not _check_forecast_scope(write=True):
-        return {"error": "Missing 'forecast:write' scope"}
+        raise PermissionError("Missing 'forecast:write' scope")
 
     # Get user info first
     with make_session() as session:
         user_session = _get_user_session_from_token(session)
         if not user_session or not user_session.user:
-            return {"error": "Not authenticated"}
+            raise PermissionError("Not authenticated")
 
         user_id = user_session.user.id
 
@@ -472,11 +472,7 @@ async def watch_market(
     # Fetch market info outside DB session (async HTTP call)
     market_info = await fetch_market_info(market_id, source)
     if not market_info:
-        return {
-            "error": f"Could not fetch market info for {source}:{market_id}",
-            "market_id": market_id,
-            "source": source,
-        }
+        raise LookupError(f"Could not fetch market info for {source}:{market_id}")
 
     # Create watched market entry in new session
     with make_session() as session:
@@ -518,7 +514,7 @@ async def get_watchlist() -> list[dict]:
         price_when_added, current_price, price_change, added_at.
     """
     if not _check_forecast_scope():
-        return [{"error": "Missing 'forecast' scope"}]
+        raise PermissionError("Missing 'forecast' scope")
 
     # Get watched markets from DB first
     with make_session() as session:
@@ -555,7 +551,7 @@ async def get_watchlist() -> list[dict]:
 
     # Fetch current prices concurrently using asyncio.gather
     fetch_tasks = [
-        fetch_market_info(m["market_id"], m["source"])  # type: ignore
+        fetch_market_info(m["market_id"], m["source"])
         for m in market_data
     ]
     market_infos = await asyncio.gather(*fetch_tasks, return_exceptions=True)
@@ -617,12 +613,12 @@ async def unwatch_market(
         Dict with status of the removal.
     """
     if not _check_forecast_scope(write=True):
-        return {"error": "Missing 'forecast:write' scope"}
+        raise PermissionError("Missing 'forecast:write' scope")
 
     with make_session() as session:
         user_session = _get_user_session_from_token(session)
         if not user_session or not user_session.user:
-            return {"error": "Not authenticated"}
+            raise PermissionError("Not authenticated")
 
         user_id = user_session.user.id
 

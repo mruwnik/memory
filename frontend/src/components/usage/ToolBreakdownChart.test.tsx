@@ -1,5 +1,5 @@
 import { describe, it, expect, vi } from 'vitest'
-import { render, renderWithUser, screen } from '@/test/utils'
+import { render, renderWithUser, screen, within } from '@/test/utils'
 
 vi.mock('recharts', () => {
   const Passthrough = ({ children }: { children?: React.ReactNode }) => <div>{children}</div>
@@ -128,5 +128,13 @@ describe('ToolBreakdownChart', () => {
     const names = readData().map((d: { tool: string }) => d.tool)
     expect(names).toContain('Unknown')
     expect(names).toContain('server: do thing')
+  })
+})
+
+describe('ToolBreakdownChart for screen readers', () => {
+  it('names the chart after the chosen metric and lists its values in a table', () => {
+    render(<ToolBreakdownChart data={makeResponse([makeTool({ tool_name: 'Bash', total_tokens: 2500, call_count: 3 })])} />)
+    expect(screen.getByRole('img', { name: /Total tokens by tool/ })).toBeInTheDocument()
+    expect(within(screen.getByRole('table')).getByRole('row', { name: /Bash/ })).toHaveTextContent('2,500')
   })
 })

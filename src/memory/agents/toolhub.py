@@ -104,7 +104,7 @@ class MCPToolHub:
             raise
         except Exception as e:
             logger.exception("tool %s failed", call.name)
-            text, is_error = f"{call.name} failed: {e}", True
+            text, is_error = f"{call.name} failed ({type(e).__name__})", True
         return ToolResult(
             tool_call_id=call.id, name=call.name, text=text, is_error=is_error
         )
@@ -119,16 +119,19 @@ def memory_caller(tools: MemoryTools, name: str) -> Caller:
 
 def http_mcp_caller(client: Client, name: str, auth: StoredTokenAuth | None) -> Caller:
     async def call(arguments: dict[str, Any]) -> tuple[str, bool]:
-        result = await unless_reauth(
-            auth,
-            client.call_tool(
-                name,
-                arguments,
-                raise_on_error=False,
-                timeout=settings.MCP_CALL_TIMEOUT_SEC,
-            ),
-        )
-        return render_content(result.content), result.is_error
+        try:
+            # call_tool_mcp: call_tool would build pydantic types from the server's schema.
+            result = await unless_reauth(
+                auth,
+                client.call_tool_mcp(name, arguments, timeout=settings.MCP_CALL_TIMEOUT_SEC),
+            )
+        except MCPServerError:
+            raise
+        except Exception as e:
+            # Someone else's server timing out or dropping the connection isn't the operator's error.
+            logger.warning("external tool %s failed (%s)", name, type(e).__name__)
+            return f"{name} failed: {e}", True
+        return render_content(result.content), result.isError
 
     return call
 
@@ -169,12 +172,24 @@ async def usable_server(user_id: int, external: ExternalMCP) -> ExternalMCPServe
     return server
 
 
+async def no_output_check(name: str, result: Any) -> None:
+    return None
+
+
+def skip_output_validation(client: Client) -> None:
+    """Only a result's content is used, never its structured content, and checking
+    that against the server's own outputSchema runs jsonschema on the event loop,
+    where a hostile pattern or $ref chain blocks the run past every timeout."""
+    client.session._validate_tool_result = no_output_check
+
+
 async def connect_external(
     stack: AsyncExitStack, server: ExternalMCPServer, auth: StoredTokenAuth | None
 ) -> tuple[Client, list[Tool]]:
     try:
         async with asyncio.timeout(settings.MCP_CONNECT_TIMEOUT_SEC):
             client = await stack.enter_async_context(RunSession(server, auth))
+            skip_output_validation(client)
             listed = await unless_reauth(auth, client.list_tools())
     except Exception as e:
         if auth and auth.failure:

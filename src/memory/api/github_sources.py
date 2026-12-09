@@ -4,14 +4,15 @@ import json
 import logging
 import secrets
 from datetime import datetime, timezone
-from typing import Literal, cast
+from typing import Callable, Literal, cast
 
+import requests
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, Field
 from sqlalchemy import func
 from sqlalchemy.orm import Session
 
-from memory.api.auth import get_interactive_user, get_user_account, resolve_user_filter
+from memory.api.auth import apply_set_fields, get_interactive_user, get_user_account, list_user_accounts, resolve_user_filter
 from memory.api.llm_keys import LLMKeyInput, LLMKeyView, apply_llm_key, llm_key_view
 from memory.api.sync_status import PushHealthResponse, SyncStatusResponse, push_health_fields, sync_status_fields
 from memory.common.access_control import has_admin_scope
@@ -26,7 +27,7 @@ from memory.common.db.connection import get_session
 from memory.common.db.models import User, GithubProject
 from memory.common.db.models.sources import CONTENT_FULL, GithubAccount, GithubRepo
 from memory.common.identity import link_proven_person
-from memory.common.github import GithubClient, GithubCredentials, GithubQueryError, webhook_url
+from memory.common.github import GithubClient, GithubCredentials, GithubQueryError, installed_hooks, webhook_url
 from memory.common.push_health import GITHUB_PUSH_STATUSES, push_stale
 from memory.common.redis_pool import get_redis
 
@@ -200,6 +201,37 @@ def repo_to_response(repo: GithubRepo) -> GithubRepoResponse:
     )
 
 
+def hook_removal(account: GithubAccount, repos: list[GithubRepo]) -> Callable[[], bool]:
+    """Removes the hooks of ours that ``repos`` left installed, with the account's
+    credentials; built before the delete drops them and run after it commits, so
+    no GitHub call happens inside the transaction. Whether every hook is gone."""
+    targets = installed_hooks(repos)
+    if not targets:
+        return lambda: True
+    account_id = account.id
+    url = webhook_url(account_id)
+    credentials = account_credentials(account)
+
+    def remove() -> bool:
+        # App auth mints a token here and fails on broken credentials in several ways
+        # (ValueError, PyJWT errors); a broken account must still be deletable.
+        try:
+            client = GithubClient(credentials)
+        except Exception:
+            logger.warning("github client unavailable for webhook removal account=%s", account_id)
+            return False
+        removed = True
+        for target in targets:
+            try:
+                client.delete_our_hook(target, url)
+            except requests.RequestException:
+                logger.warning("github webhook removal failed account=%s", account_id)
+                removed = False
+        return removed
+
+    return remove
+
+
 def queue_hooks(task: str, account_id: int) -> str:
     return celery_app.send_task(task, args=[account_id]).id
 
@@ -271,11 +303,7 @@ def list_accounts(
     db: Session = Depends(get_session),
 ) -> list[GithubAccountResponse]:
     """List GitHub accounts. Admins can view any user's accounts or all accounts."""
-    resolved_user_id = resolve_user_filter(user_id, user, db)
-    query = db.query(GithubAccount)
-    if resolved_user_id is not None:
-        query = query.filter(GithubAccount.user_id == resolved_user_id)
-    accounts = query.all()
+    accounts = list_user_accounts(db, GithubAccount, user_id, user)
     return [account_to_response(account, db, user) for account in accounts]
 
 
@@ -392,13 +420,15 @@ def delete_account(
     user: User = Depends(get_interactive_user),
     db: Session = Depends(get_session),
 ):
-    """Delete a GitHub account and all its repos."""
+    """Delete a GitHub account and all its repos, and the webhooks delivering to
+    it, best effort. hooks_removed says whether every removal went through."""
     account = get_user_account(db, GithubAccount, account_id, user)
+    removal = hook_removal(account, account.repos if account.webhook_secret else [])
 
     db.delete(account)
     db.commit()
 
-    return {"status": "deleted"}
+    return {"status": "deleted", "hooks_removed": removal()}
 
 
 @router.post("/accounts/{account_id}/webhook-secret")
@@ -564,20 +594,17 @@ def list_available_repos(
         if cached is not None:
             return [AvailableRepoResponse(**repo) for repo in cached]
 
-    try:
-        client = GithubClient(account_credentials(account))
+    client = GithubClient(account_credentials(account))
 
-        repos_data = []
-        for repo in client.list_repos(max_repos=max_repos, include_archived=include_archived):
-            repos_data.append(repo)
+    repos_data = []
+    for repo in client.list_repos(max_repos=max_repos, include_archived=include_archived):
+        repos_data.append(repo)
 
-        # Cache the full result (only if no limit was applied)
-        if max_repos is None:
-            set_cached_available_repos(account_id, include_archived, repos_data)
+    # Cache the full result (only if no limit was applied)
+    if max_repos is None:
+        set_cached_available_repos(account_id, include_archived, repos_data)
 
-        return [AvailableRepoResponse(**repo) for repo in repos_data]
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+    return [AvailableRepoResponse(**repo) for repo in repos_data]
 
 
 @router.get("/accounts/{account_id}/available-projects")
@@ -620,8 +647,6 @@ def list_available_projects(
     except GithubQueryError as e:
         # GitHub refused: the message says what to grant.
         raise HTTPException(status_code=502, detail=str(e))
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
 
 
 # --- Repo Endpoints ---
@@ -717,19 +742,7 @@ def update_repo(
     if not repo:
         raise HTTPException(status_code=404, detail="Repo not found")
 
-    # Apply only the fields the client actually set. ``exclude_unset``
-    # filters out request-omitted fields; ``exclude_none`` additionally
-    # filters out request-explicit-None — preserving the old "explicit
-    # null means skip" semantics from the wall of ``is not None`` checks
-    # this loop replaced. Without ``exclude_none`` a client posting
-    # ``{"tags": null}`` would attempt to write ``NULL`` to a
-    # ``NOT NULL`` column (``tags`` is ``list[str]`` with ``default=[]``)
-    # and surface as an IntegrityError 500 instead of the previous silent
-    # skip — Parvati flagged in PR #77.
-    for field, value in updates.model_dump(
-        exclude_unset=True, exclude_none=True
-    ).items():
-        setattr(repo, field, value)
+    apply_set_fields(repo, updates, updates.model_fields_set)
 
     db.commit()
     db.refresh(repo)
@@ -747,7 +760,7 @@ def remove_repo(
     db: Session = Depends(get_session),
 ):
     """Remove a repo from tracking."""
-    get_user_account(db, GithubAccount, account_id, user)  # Verify ownership
+    account = get_user_account(db, GithubAccount, account_id, user)
     repo = (
         db.query(GithubRepo)
         .filter(GithubRepo.account_id == account_id, GithubRepo.id == repo_id)
@@ -755,11 +768,18 @@ def remove_repo(
     )
     if not repo:
         raise HTTPException(status_code=404, detail="Repo not found")
+    # Hook URLs are per account, so only this account's other repos can share an org hook.
+    org_shared = any(
+        r.id != repo.id and r.owner.lower() == repo.owner.lower() and r.webhook_status == "org_hook"
+        for r in account.repos
+    )
+    removal = hook_removal(account, [] if org_shared and repo.webhook_status == "org_hook" else [repo])
 
     db.delete(repo)
     db.commit()
+    hooks_removed = removal()
 
-    return {"status": "deleted"}
+    return {"status": "deleted", "hooks_removed": hooks_removed}
 
 
 @router.post("/accounts/{account_id}/repos/{repo_id}/sync")
@@ -898,45 +918,40 @@ def add_project(
     db.commit()
 
     # Fetch project from GitHub
-    try:
-        client = GithubClient(account_credentials(account))
+    client = GithubClient(account_credentials(account))
 
-        # Fetch the specific project directly via GraphQL
-        project_data = client.fetch_project(data.owner, data.project_number, data.is_org)
-        if not project_data:
-            raise HTTPException(
-                status_code=404,
-                detail=f"Project #{data.project_number} not found for {data.owner}",
-            )
-
-        # Create the project record
-        project = GithubProject(
-            account_id=account_id,
-            node_id=project_data["node_id"],
-            number=project_data["number"],
-            owner_type=project_data["owner_type"],
-            owner_login=project_data["owner_login"],
-            title=project_data["title"],
-            short_description=project_data["short_description"],
-            readme=project_data["readme"],
-            url=project_data["url"],
-            public=project_data["public"],
-            closed=project_data["closed"],
-            fields=project_data["fields"],
-            items_total_count=project_data["items_total_count"],
-            github_created_at=project_data["github_created_at"],
-            github_updated_at=project_data["github_updated_at"],
-            last_sync_at=datetime.now(timezone.utc),
+    # Fetch the specific project directly via GraphQL
+    project_data = client.fetch_project(data.owner, data.project_number, data.is_org)
+    if not project_data:
+        raise HTTPException(
+            status_code=404,
+            detail=f"Project #{data.project_number} not found for {data.owner}",
         )
-        db.add(project)
-        db.commit()
-        db.refresh(project)
 
-        return project_to_response(project)
-    except HTTPException:
-        raise
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+    # Create the project record
+    project = GithubProject(
+        account_id=account_id,
+        node_id=project_data["node_id"],
+        number=project_data["number"],
+        owner_type=project_data["owner_type"],
+        owner_login=project_data["owner_login"],
+        title=project_data["title"],
+        short_description=project_data["short_description"],
+        readme=project_data["readme"],
+        url=project_data["url"],
+        public=project_data["public"],
+        closed=project_data["closed"],
+        fields=project_data["fields"],
+        items_total_count=project_data["items_total_count"],
+        github_created_at=project_data["github_created_at"],
+        github_updated_at=project_data["github_updated_at"],
+        last_sync_at=datetime.now(timezone.utc),
+    )
+    db.add(project)
+    db.commit()
+    db.refresh(project)
+
+    return project_to_response(project)
 
 
 # --- Project Endpoints (Global) ---

@@ -140,7 +140,7 @@ def _make_isolated_app() -> FastAPI:
     Postgres and would skip under the slow-test gating.
     """
     app = FastAPI()
-    app.add_exception_handler(RequestValidationError, validation_exception_handler)  # type: ignore[arg-type]
+    app.add_exception_handler(RequestValidationError, validation_exception_handler)  # pyright: ignore[reportArgumentType]
 
     @app.post("/login")
     def login(payload: _LoginPayload) -> dict[str, str]:
@@ -196,7 +196,7 @@ def test_handler_redacts_password_field_when_it_is_the_failing_field(
         new_password: str = Field(min_length=8)
 
     app = FastAPI()
-    app.add_exception_handler(RequestValidationError, validation_exception_handler)  # type: ignore[arg-type]
+    app.add_exception_handler(RequestValidationError, validation_exception_handler)  # pyright: ignore[reportArgumentType]
 
     @app.post("/change-password")
     def change_password(payload: _ChangePassword) -> dict[str, str]:

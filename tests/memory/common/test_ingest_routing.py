@@ -9,6 +9,12 @@ from memory.common import ingest_routing as ir
 from memory.common import settings
 
 
+def detect(declared_type: str, content: bytes) -> ir.BucketSpec:
+    path = settings.FILE_STORAGE_DIR / "upload"
+    path.write_bytes(content)
+    return ir.detect_bucket(declared_type, path)
+
+
 def _minimal_epub() -> bytes:
     buf = io.BytesIO()
     z = zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED)
@@ -55,7 +61,7 @@ def _pdf() -> bytes:
 
 
 def test_epub_routes_to_book():
-    spec = ir.detect_bucket("application/epub+zip", _minimal_epub())
+    spec = detect("application/epub+zip", _minimal_epub())
     assert spec.name == "book"
     assert spec.task_name.endswith("sync_book")
     assert spec.storage_dir == settings.EBOOK_STORAGE_DIR
@@ -63,20 +69,20 @@ def test_epub_routes_to_book():
 
 def test_png_routes_to_image_even_if_mislabeled():
     # Declared as a PDF, but the bytes are a PNG -> content wins -> image.
-    spec = ir.detect_bucket("application/pdf", _png())
+    spec = detect("application/pdf", _png())
     assert spec.name == "image"
     assert spec.task_name.endswith("sync_photo")
 
 
 def test_pdf_routes_to_misc():
-    spec = ir.detect_bucket("application/pdf", _pdf())
+    spec = detect("application/pdf", _pdf())
     assert spec.name == "misc"
     assert spec.dedupe_field == "sha256"
 
 
 def test_pdf_mislabeled_as_epub_still_misc():
     # The misclassification this design targets: a PDF the caller called epub.
-    spec = ir.detect_bucket("application/epub+zip", _pdf())
+    spec = detect("application/epub+zip", _pdf())
     assert spec.name == "misc"
 
 
@@ -90,12 +96,12 @@ def test_pdf_mislabeled_as_epub_still_misc():
     ],
 )
 def test_unrecognized_routes_to_misc(content):
-    spec = ir.detect_bucket("application/octet-stream", content)
+    spec = detect("application/octet-stream", content)
     assert spec.name == "misc"
 
 
 def test_declared_image_type_routes_to_image():
-    spec = ir.detect_bucket("image/png", _png())
+    spec = detect("image/png", _png())
     assert spec.name == "image"
 
 
@@ -108,7 +114,7 @@ def test_oversized_image_routes_to_photo_not_book():
     big_png = buf.getvalue()
 
     with patch.object(Image, "MAX_IMAGE_PIXELS", 4_999):  # error above 9_998 px
-        spec = ir.detect_bucket("application/octet-stream", big_png)
+        spec = detect("application/octet-stream", big_png)
     assert spec.name == "image"
 
 
@@ -148,4 +154,4 @@ def test_routing_never_opens_the_document(content, bucket):
         patch("pymupdf.open", side_effect=AssertionError("parsed in the API")),
         patch("memory.common.mupdf_sandbox.run_job", side_effect=AssertionError("parsed in the API")),
     ):
-        assert ir.detect_bucket("application/octet-stream", content).name == bucket
+        assert detect("application/octet-stream", content).name == bucket

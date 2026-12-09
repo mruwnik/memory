@@ -16,12 +16,15 @@ RUN apt-get update && apt-get install -y \
 COPY requirements ./requirements/
 COPY setup.py ./
 RUN mkdir src
-RUN pip install -e ".[workers]" && \
+RUN pip install --require-hashes --no-deps -r requirements/lock/build.txt && \
+    pip install --require-hashes --no-deps --no-build-isolation --only-binary :all: --no-binary ebooklib -r requirements/lock/workers.txt && \
+    pip install --no-index --no-build-isolation -e ".[workers]" && \
+    pip check && \
     python -c 'import jwt; assert "RS256" in jwt.algorithms.get_default_algorithms()'
 
 # Install Python dependencies
 COPY src/ ./src/
-RUN pip install -e ".[workers]"
+RUN pip install --no-index --no-build-isolation -e ".[workers]"
 
 # Copy entrypoint scripts and set permissions
 COPY docker/workers/entry.sh ./entry.sh

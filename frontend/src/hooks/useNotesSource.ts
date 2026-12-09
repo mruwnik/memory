@@ -1,6 +1,6 @@
 import { useCallback } from 'react'
 import { useAuth } from './useAuth'
-import { apiError } from './apiError'
+import { apiError, apiJson, apiSend } from './apiError'
 
 export interface NotesSyncStatus {
   ok: boolean
@@ -49,11 +49,7 @@ export interface NotesGitSetupInput {
 export const useNotesSource = () => {
   const { apiCall } = useAuth()
 
-  const getNotesSource = useCallback(async (): Promise<NotesSource> => {
-    const response = await apiCall('/notes-source')
-    if (!response.ok) throw await apiError(response, 'Failed to load notes')
-    return response.json()
-  }, [apiCall])
+  const getNotesSource = useCallback(() => apiJson<NotesSource>(apiCall, '/notes-source', 'Failed to load notes'), [apiCall])
 
   const setUpNotesGit = useCallback(async (input: NotesGitSetupInput): Promise<NotesSource> => {
     const response = await apiCall('/notes-source/git', { method: 'PUT', body: JSON.stringify(input) })
@@ -61,11 +57,7 @@ export const useNotesSource = () => {
     return response.json()
   }, [apiCall])
 
-  const clearNotesGitToken = useCallback(async (): Promise<NotesSource> => {
-    const response = await apiCall('/notes-source/git/token', { method: 'DELETE' })
-    if (!response.ok) throw await apiError(response, 'Failed to clear the token')
-    return response.json()
-  }, [apiCall])
+  const clearNotesGitToken = useCallback(() => apiJson<NotesSource>(apiCall, '/notes-source/git/token', 'Failed to clear the token', { method: 'DELETE' }), [apiCall])
 
   const setUpNotesSSH = useCallback(async (remote_url: string, host_keys: string, key_id: number | null): Promise<NotesSource> => {
     const response = await apiCall('/notes-source/git/ssh', { method: 'PUT', body: JSON.stringify({ remote_url, host_keys, key_id }) })
@@ -73,10 +65,7 @@ export const useNotesSource = () => {
     return response.json()
   }, [apiCall])
 
-  const syncNotes = useCallback(async (): Promise<void> => {
-    const response = await apiCall('/notes-source/sync', { method: 'POST' })
-    if (!response.ok) throw await apiError(response, 'Failed to start a sync')
-  }, [apiCall])
+  const syncNotes = useCallback(() => apiSend(apiCall, '/notes-source/sync', 'Failed to start a sync', { method: 'POST' }), [apiCall])
 
   const probeNotesSSH = useCallback(async (remote_url: string): Promise<SSHProbe> => {
     const response = await apiCall('/notes-source/git/ssh/probe', { method: 'POST', body: JSON.stringify({ remote_url }) })

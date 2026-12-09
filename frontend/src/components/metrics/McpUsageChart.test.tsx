@@ -1,5 +1,5 @@
 import { describe, it, expect, vi } from 'vitest'
-import { render, screen } from '@/test/utils'
+import { render, screen, within } from '@/test/utils'
 
 vi.mock('recharts', () => {
   const Passthrough = ({ children }: { children?: React.ReactNode }) => <div>{children}</div>
@@ -87,5 +87,13 @@ describe('McpUsageChart', () => {
     const shortNames = readData().map((d: { shortName: string }) => d.shortName)
     expect(shortNames).toContain('short')
     expect(shortNames).toContain('aVeryLongMcp...')
+  })
+})
+
+describe('McpUsageChart for screen readers', () => {
+  it('names the chart and lists its values in a table', () => {
+    render(<McpUsageChart data={[makeItem({ name: 'search_knowledge_base', count: 5, success_count: 4, failure_count: 1 })]} />)
+    expect(screen.getByRole('img', { name: /MCP tool calls by tool/ })).toBeInTheDocument()
+    expect(within(screen.getByRole('table')).getByRole('row', { name: /search_knowledge_base/ })).toHaveTextContent('541')
   })
 })

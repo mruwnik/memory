@@ -17,6 +17,7 @@ python tools/run_celery_task.py <queue> <task-name> [args]         # one-off Cel
 - Running the app on the host with infra in Docker: [README.md § Local development](README.md#local-development-without-docker-for-the-app) (Postgres 15432, Redis 16379, Qdrant 6333, API 8000).
 - Deploying and updating: [UPDATING.md](UPDATING.md). Every release needs a [CHANGELOG.md](CHANGELOG.md) entry (new required env vars, slow migrations, re-runnable post-deploy commands). Never squash or rewrite the alembic chain: instances may skip many releases.
 - Settings source of truth: `src/memory/common/settings.py`.
+- Python dependencies: edit `requirements/requirements-*.txt`, then run `tools/lock_requirements.sh` (needs `uv`) and commit `requirements/lock/`. The images install only those hashed pins; `--upgrade` / `--upgrade-package NAME` moves pins forward, and CI fails while a lock is out of date. A new dependency without a wheel for Linux must be added to the `--no-binary` list in that script and in the Dockerfiles.
 - New Celery tasks: route them in `common/celery_app.py`, import the module in `workers/tasks/__init__.py`, and add any new queue to `QUEUES` in both `docker-compose.yaml` and `docker/workers/Dockerfile`. Prefer reusing `maintenance` or `scheduler` over a new queue.
 
 ## Code Style

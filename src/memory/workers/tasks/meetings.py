@@ -9,6 +9,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 
 from dateutil import parser as date_parser
+from kombu.exceptions import OperationalError
 from sqlalchemy import ColumnElement, and_, func, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import defer, selectinload
@@ -19,7 +20,7 @@ from memory.agents.system import MEETING_EXTRACT
 from memory.common import embedding
 from memory.common import jobs as job_utils
 from memory.common.llms import PROVIDER_ERRORS
-from memory.common.db.connection import DBSession, make_session
+from memory.common.db.connection import DBSession, make_session, released
 from memory.common.db.models import CalendarAccount, JobStatus, JobType, PendingJob, Person, Task, TranscriptAccount, User
 from memory.common.db.models.events import item_event
 from memory.common.db.models.source_items import CalendarEvent, Meeting
@@ -85,7 +86,8 @@ def parse_due_date(date_str: str | None, reference: datetime) -> datetime | None
         return None
     if not (reference - DUE_DATE_SLACK).date() <= due.date() <= (reference + MAX_DUE_DATE_HORIZON).date():
         return None
-    return due
+    # As the column reads it back, so a rerun with the same date compares equal.
+    return due if due.tzinfo else due.replace(tzinfo=timezone.utc)
 
 
 def meeting_time(meeting: Meeting) -> datetime:
@@ -169,24 +171,45 @@ def find_or_create_paired_person(
     if not create_missing:
         return None, False
 
-    identifier = make_identifier(name)
-    person = Person(
-        identifier=identifier,
-        display_name=name,
-        aliases=[name],
-        contact_info={"email": email},
-        creator_id=creator_id,
+    # A concurrent creator can take the identifier between the check and the insert
+    for _ in range(3):
+        identifier = unused_identifier(session, name, email)
+        person = Person(
+            identifier=identifier,
+            display_name=name,
+            aliases=[name],
+            contact_info={"email": email},
+            creator_id=creator_id,
+        )
+        try:
+            with session.begin_nested():
+                session.add(person)
+                session.flush()
+        except IntegrityError:
+            continue
+        logger.info(f"Created person {person.id} for a paired attendee")
+        return person, True
+    raise RuntimeError("Could not find a free identifier for a meeting attendee")
+
+
+def unused_identifier(session: DBSession, name: str, email: str) -> str:
+    """The name's identifier, or, when a different person has it, one
+    qualified by the email: people sharing a display name stay separate."""
+    email_slug = make_identifier(re.sub(r"[@.+-]", "_", email))
+    name_slug = make_identifier(name)
+    base = "_".join(filter(None, [name_slug, email_slug]))
+    candidates = itertools.chain(
+        filter(None, [name_slug, base]), (f"{base}_{n}" for n in itertools.count(2))
     )
-    session.add(person)
-    session.flush()
-    logger.info(f"Created person '{identifier}' for paired attendee '{name}' <{email}>")
-    return person, True
+    return next(
+        c for c in candidates
+        if not session.query(Person.id).filter(Person.identifier == c).first()
+    )
 
 
 def attach_attendee(
     meeting: Meeting,
     person: Person,
-    label: str,
     was_created: bool,
     seen_person_ids: set[int],
 ) -> str | None:
@@ -201,14 +224,14 @@ def attach_attendee(
     seen_person_ids.add(person.id)
     meeting.attendees.append(person)
     if was_created:
-        logger.info(f"Created person '{person.identifier}' for attendee '{label}'")
+        logger.info(f"Created person {person.id} for an attendee of meeting {meeting.id}")
         return "created"
-    logger.info(f"Linked attendee '{label}' to person '{person.identifier}'")
+    logger.info(f"Linked person {person.id} to meeting {meeting.id}")
     return "linked"
 
 
 def link_attendees(
-    session,
+    session: DBSession,
     meeting: Meeting,
     attendee_names: Sequence[str | None] = (),
     attendee_emails: Sequence[str | None] = (),
@@ -300,14 +323,10 @@ def link_attendees(
             creator_id=creator_id,
         )
         if person is None:
-            logger.warning(
-                f"Could not find person for paired attendee '{name}' / '{email}'"
-            )
+            logger.warning("Could not find person for a paired attendee")
             skipped.append(email)
             continue
-        outcome = attach_attendee(
-            meeting, person, f"{name} <{email}>", was_created, seen_person_ids
-        )
+        outcome = attach_attendee(meeting, person, was_created, seen_person_ids)
         if outcome == "created":
             created += 1
         elif outcome == "linked":
@@ -328,28 +347,26 @@ def link_attendees(
                 creator_id=creator_id,
             )
         if person is None:
-            logger.warning(f"Could not find person for email '{email}'")
+            logger.warning("Could not find person for an attendee email")
             skipped.append(email)
             continue
-        outcome = attach_attendee(meeting, person, email, was_created, seen_person_ids)
+        outcome = attach_attendee(meeting, person, was_created, seen_person_ids)
         if outcome == "created":
             created += 1
         elif outcome == "linked":
             linked += 1
 
     if leftover_names:
-        logger.info(
-            f"Processing {len(leftover_names)} attendee names: {leftover_names}"
-        )
+        logger.info(f"Processing {len(leftover_names)} attendee names")
     for name in leftover_names:
         person, was_created = find_or_create_person(
             session, name, create_if_missing=create_missing, creator_id=creator_id
         )
         if person is None:
-            logger.warning(f"Could not find person for attendee '{name}'")
+            logger.warning("Could not find person for an attendee name")
             skipped.append(name)
             continue
-        outcome = attach_attendee(meeting, person, name, was_created, seen_person_ids)
+        outcome = attach_attendee(meeting, person, was_created, seen_person_ids)
         if outcome == "created":
             created += 1
         elif outcome == "linked":
@@ -370,7 +387,7 @@ def action_item_key(description: str) -> str:
     return " ".join(description.casefold().split()).rstrip(".")
 
 
-def apply_action_item(session, task: Task, item: dict, held_at: datetime) -> list[str]:
+def apply_action_item(session: DBSession, task: Task, item: dict, held_at: datetime) -> list[str]:
     """Set the task's fields from its action item; returns the change tags of those that changed.
 
     The assignee is the item's `assignee_id` when the account's filter matched
@@ -395,7 +412,7 @@ def apply_action_item(session, task: Task, item: dict, held_at: datetime) -> lis
     return changed
 
 
-def sync_action_item_tasks(session, meeting: Meeting, action_items: list[dict]) -> list[Task]:
+def sync_action_item_tasks(session: DBSession, meeting: Meeting, action_items: list[dict]) -> list[Task]:
     """Make the meeting's Tasks match its action items, keeping each known item's task id.
 
     An item finds its task by hash, then by the title of a task attached to the
@@ -441,9 +458,15 @@ def sync_action_item_tasks(session, meeting: Meeting, action_items: list[dict]) 
             task.sha256 = hashes[key]
         if task.status not in UNTOUCHED_TASK_STATUSES:
             continue
+        tags = task.tags
         changes = apply_action_item(session, task, item, held_at)
-        if changes and task not in created:
+        if task in created:
+            continue
+        if changes:
             session.add(item_event(session, task, changes))
+        if changes or task.tags != tags:
+            # Its chunk text and payload carry these.
+            task.embed_status = "RAW"
 
     for task in attached:
         if task.status in UNTOUCHED_TASK_STATUSES and task not in kept.values():
@@ -567,11 +590,12 @@ def extract_and_update_meeting(session: DBSession, meeting: Meeting) -> dict:
     found = ingest_key(session, meeting, MEETING_EXTRACT)
     if found is None:
         return {"status": "skipped"}
+    args = (meeting.content or "", meeting_time(meeting), credential(found, ingest_user(meeting)))
 
     try:
-        extracted = call_extraction_llm(
-            meeting.content or "", meeting_time(meeting), credential(found, ingest_user(meeting))
-        )
+        # A long meeting's extraction outlasts the idle-in-transaction timeout.
+        with released(session):
+            extracted = call_extraction_llm(*args)
     except (LLMError, *PROVIDER_ERRORS) as e:
         logger.warning(f"Failed to extract meeting {meeting.id}: {type(e).__name__}")
         meeting.extraction_status = "failed"
@@ -1193,6 +1217,7 @@ def cleanup_stuck_meetings() -> dict:
         )
         retried = [m.id for m in stuck if m.extraction_status != RETRYING]
         failed = [m.id for m in stuck if m.extraction_status == RETRYING]
+        before = {m.id: (m.extraction_status, m.updated_at) for m in stuck}
         jobs = {m.id: open_job(session, m) for m in stuck}
         for meeting in stuck:
             if meeting.id in failed:
@@ -1204,14 +1229,31 @@ def cleanup_stuck_meetings() -> dict:
         session.commit()
         job_ids = {item_id: job.id for item_id, job in jobs.items() if job}
 
-    for item_id in retried:
-        kwargs = {"item_id": item_id, "retry": True}
-        if item_id in job_ids:
-            kwargs["job_id"] = job_ids[item_id]
-        app.send_task(REPROCESS_MEETING, kwargs=kwargs)
+    refused = [item_id for item_id in retried if not send_rerun(item_id, job_ids.get(item_id))]
+    if refused:
+        # Unmarked, the next sweep reruns them instead of failing a rerun that never ran.
+        # One a slow worker finished while the publish retried is left as it ended.
+        with make_session() as session:
+            still_marked = session.query(Meeting).filter(
+                Meeting.id.in_(refused), Meeting.extraction_status == RETRYING
+            )
+            for meeting in still_marked:
+                meeting.extraction_status, meeting.updated_at = before[meeting.id]
+            session.commit()
+        retried = [item_id for item_id in retried if item_id not in refused]
     if stuck:
         logger.warning(f"Stuck meetings: retrying {retried}, gave up on {failed}")
     return {"retried": retried, "failed": failed}
+
+
+def send_rerun(item_id: int, job_id: int | None) -> bool:
+    kwargs = {"item_id": item_id, "retry": True} | ({"job_id": job_id} if job_id else {})
+    try:
+        app.send_task(REPROCESS_MEETING, kwargs=kwargs)
+    except (OperationalError, OSError) as e:
+        logger.warning("Could not queue the rerun of meeting %s (%s)", item_id, type(e).__name__)
+        return False
+    return True
 
 
 def recording_groups(meetings: Iterable[Meeting], owner_emails: frozenset[str]) -> list[list[Meeting]]:

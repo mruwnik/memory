@@ -1,17 +1,15 @@
 """Tests for Teams MCP tools with access control."""
 
-from datetime import datetime, timedelta
+from datetime import datetime
 
 import pytest
+from sqlalchemy import select
 
 from memory.common.db.models import (
     Person,
     Team,
-    HumanUser,
-    UserSession,
 )
 from memory.common.db.models.sources import Project, team_members, project_teams
-from memory.common.db import connection as db_connection
 from memory.api.MCP.servers.teams import (
     fetch,
     list_all,
@@ -25,70 +23,6 @@ from memory.api.MCP.servers.teams import (
     upsert_team_record,
 )
 from tests.conftest import mcp_auth_context
-
-
-@pytest.fixture(autouse=True)
-def reset_db_cache():
-    """Reset the cached database engine between tests."""
-    db_connection._engine = None
-    db_connection._session_factory = None
-    yield
-    db_connection._engine = None
-    db_connection._session_factory = None
-
-
-@pytest.fixture
-def admin_user(db_session):
-    """Create an admin user with superadmin scope."""
-    user = HumanUser(
-        name="Admin User",
-        email="admin@example.com",
-        password_hash="bcrypt_hash_placeholder",
-        scopes=["*"],  # Admin scope
-    )
-    db_session.add(user)
-    db_session.commit()
-    return user
-
-
-@pytest.fixture
-def regular_user(db_session):
-    """Create a regular user without admin scope."""
-    user = HumanUser(
-        name="Regular User",
-        email="regular@example.com",
-        password_hash="bcrypt_hash_placeholder",
-        scopes=["teams"],  # Only teams scope, not admin
-    )
-    db_session.add(user)
-    db_session.commit()
-    return user
-
-
-@pytest.fixture
-def user_session(db_session, regular_user):
-    """Create a user session for the regular user."""
-    session = UserSession(
-        token="test-session-token",
-        user_id=regular_user.id,
-        expires_at=datetime.now() + timedelta(days=1),
-    )
-    db_session.add(session)
-    db_session.commit()
-    return session
-
-
-@pytest.fixture
-def admin_session(db_session, admin_user):
-    """Create a user session for the admin user."""
-    session = UserSession(
-        token="admin-session-token",
-        user_id=admin_user.id,
-        expires_at=datetime.now() + timedelta(days=1),
-    )
-    db_session.add(session)
-    db_session.commit()
-    return session
 
 
 @pytest.fixture
@@ -208,10 +142,8 @@ async def test_list_all_unauthenticated_returns_error(db_session):
     """Unauthenticated requests should return an error."""
 
     # No auth context set - simulates unauthenticated request
-    result = await get_fn(list_all)()
-
-    assert "error" in result
-    assert "Not authenticated" in result["error"]
+    with pytest.raises(PermissionError, match="Not authenticated"):
+        await get_fn(list_all)()
 
 
 # =============================================================================
@@ -246,11 +178,8 @@ async def test_fetch_access_control_denied(
     db_session, user_session, teams_and_projects
 ):
     """Test that fetch denies access to teams the user is not a member of."""
-    with mcp_auth_context(user_session.token):
-        result = await get_fn(fetch)("team-gamma")
-
-    assert "error" in result
-    assert "Team not found" in result["error"]
+    with mcp_auth_context(user_session.token), pytest.raises(LookupError, match="Team not found"):
+        await get_fn(fetch)("team-gamma")
 
 
 # =============================================================================
@@ -302,16 +231,74 @@ async def test_team_add_member_access_control_success(
     assert result.get("success") is True or result.get("already_member") is True
 
 
+REMOVE_PERSON2 = [
+    lambda: get_fn(team_remove_member)("team-beta", "person2"),
+    lambda: get_fn(upsert)(name="Team Beta", slug="team-beta", members=["person1"]),
+]
+
+
+def add_person2_to_team_beta(db_session, person2, role) -> int:
+    team_id = db_session.query(Team.id).filter(Team.slug == "team-beta").scalar()
+    db_session.execute(team_members.insert().values(team_id=team_id, person_id=person2.id, role=role))
+    db_session.commit()
+    return team_id
+
+
+def team_role(db_session, team_id, person) -> str | None:
+    return db_session.execute(
+        select(team_members.c.role).where(team_members.c.team_id == team_id, team_members.c.person_id == person.id)
+    ).scalar()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("remove", REMOVE_PERSON2, ids=["remove-member", "upsert-members"])
+@pytest.mark.parametrize("role", ["lead", "member"])
+async def test_a_lead_can_remove_someone_who_does_not_outrank_them(
+    db_session, user_session, teams_and_projects, remove, role
+):
+    team_id = add_person2_to_team_beta(db_session, teams_and_projects["person2"], role)
+
+    with mcp_auth_context(user_session.token):
+        await remove()
+
+    assert team_role(db_session, team_id, teams_and_projects["person2"]) is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("remove", REMOVE_PERSON2, ids=["remove-member", "upsert-members"])
+async def test_a_lead_cannot_remove_someone_who_outranks_them(db_session, user_session, teams_and_projects, remove):
+    # A team admin is a project admin, so a lead removing one would take away more than a lead may grant.
+    team_id = add_person2_to_team_beta(db_session, teams_and_projects["person2"], "admin")
+
+    with mcp_auth_context(user_session.token), pytest.raises((PermissionError, ValueError), match="Can't remove"):
+        await remove()
+
+    assert team_role(db_session, team_id, teams_and_projects["person2"]) == "admin"
+
+
+@pytest.mark.asyncio
+async def test_a_refused_member_removal_changes_nothing_else(db_session, user_session, teams_and_projects):
+    team = db_session.query(Team).filter(Team.slug == "team-beta").one()
+    team_id, description = team.id, team.description
+    db_session.execute(
+        team_members.insert().values(team_id=team_id, person_id=teams_and_projects["person2"].id, role="admin")
+    )
+    db_session.commit()
+
+    with mcp_auth_context(user_session.token), pytest.raises(ValueError, match="outranks"):
+        await get_fn(upsert)(name="Team Beta", slug="team-beta", description="changed", members=["person1"])
+
+    db_session.expire_all()
+    assert db_session.get(Team, team_id).description == description
+
+
 @pytest.mark.asyncio
 async def test_team_add_member_access_control_denied(
     db_session, user_session, teams_and_projects
 ):
     """Test that team_add_member denies access for non-members."""
-    with mcp_auth_context(user_session.token):
-        result = await get_fn(team_add_member)("team-gamma", "person2")
-
-    assert "error" in result
-    assert "Team not found" in result["error"]
+    with mcp_auth_context(user_session.token), pytest.raises(LookupError, match="Team not found"):
+        await get_fn(team_add_member)("team-gamma", "person2")
 
 
 # =============================================================================
@@ -404,7 +391,7 @@ def test_resolve_person_not_found(db_session):
 
 
 # =============================================================================
-# set_team_members() fuzzy matching tests
+# set_team_members() name, alias and email matching
 # =============================================================================
 
 
@@ -417,10 +404,9 @@ def test_set_team_members_finds_by_display_name(db_session, admin_session):
     db_session.flush()
 
     # Use display name (not identifier) - should match the existing person
-    result = set_team_members(db_session, team, ["Alice Chen"], admin_session.user_id)
+    result = set_team_members(db_session, team, ["Alice Chen"], "admin")
 
     assert result["added"] == ["alice_chen"]
-    assert result["created_people"] == []
     assert person in team.members
 
 
@@ -435,10 +421,9 @@ def test_set_team_members_finds_by_alias(db_session, admin_session):
     db_session.flush()
 
     # Use alias - should match the existing person
-    result = set_team_members(db_session, team, ["Bob Smith"], admin_session.user_id)
+    result = set_team_members(db_session, team, ["Bob Smith"], "admin")
 
     assert result["added"] == ["bob_smith"]
-    assert result["created_people"] == []
     assert person in team.members
 
 
@@ -455,10 +440,9 @@ def test_set_team_members_finds_by_email(db_session, admin_session):
     db_session.flush()
 
     # Use email - should match the existing person
-    result = set_team_members(db_session, team, ["carol@example.com"], admin_session.user_id)
+    result = set_team_members(db_session, team, ["carol@example.com"], "admin")
 
     assert result["added"] == ["carol_jones"]
-    assert result["created_people"] == []
     assert person in team.members
 
 
@@ -470,9 +454,8 @@ def test_set_team_members_no_duplicate_from_display_name(db_session, admin_sessi
     db_session.flush()
 
     # Pass display_name — should find existing, not create a new "dedup_person" + "Dedup Person"
-    result = set_team_members(db_session, team, ["Dedup Person"], admin_session.user_id)
+    set_team_members(db_session, team, ["Dedup Person"], "admin")
 
-    assert result["created_people"] == []
     assert len(team.members) == 1
     assert team.members[0].id == person.id
 
@@ -483,16 +466,6 @@ def test_set_team_members_no_duplicate_from_display_name(db_session, admin_sessi
     assert len(all_people) == 1
 
 
-def test_set_team_members_records_the_caller_on_new_people(db_session, admin_session):
-    team = Team(name="New People", slug="new-people")
-    db_session.add(team)
-    db_session.flush()
-
-    set_team_members(db_session, team, ["Brand New"], admin_session.user_id)
-
-    assert [p.creator_id for p in team.members] == [admin_session.user_id]
-
-
 def test_set_team_members_dedup_identifier_and_display_name(db_session, admin_session):
     """Both identifier and display_name in member list should resolve to same person."""
     team = Team(name="Dedup Team 2", slug="dedup-team-2")
@@ -500,11 +473,10 @@ def test_set_team_members_dedup_identifier_and_display_name(db_session, admin_se
     db_session.add_all([team, person])
     db_session.flush()
 
-    result = set_team_members(db_session, team, ["same_person", "Same Person"], admin_session.user_id)
+    set_team_members(db_session, team, ["same_person", "Same Person"], "admin")
 
     assert len(team.members) == 1
     assert team.members[0].id == person.id
-    assert result["created_people"] == []
 
 
 # =============================================================================
@@ -532,6 +504,34 @@ async def test_upsert_creates_new_team(db_session, admin_session):
     assert result["team"]["tags"] == ["test", "engineering"]
 
 
+# A team its non-admin creator couldn't manage could only be repaired by an admin.
+@pytest.mark.asyncio
+@pytest.mark.parametrize("members", [None, [], ["person1"], ["person1", "person2"]])
+async def test_a_non_admin_leads_the_team_they_create(db_session, user_session, teams_and_projects, members):
+    with mcp_auth_context(user_session.token):
+        created = await get_fn(upsert)(name="Side Project", members=members)
+        updated = await get_fn(upsert)(name="Side Project", description="now described")
+        fetched = await get_fn(fetch)(team="side-project")
+
+    role = db_session.execute(
+        select(team_members.c.role).where(
+            team_members.c.team_id == created["team"]["id"],
+            team_members.c.person_id == teams_and_projects["person1"].id,
+        )
+    ).scalar()
+    assert (created["action"], updated["action"], fetched["team"]["description"], role) == (
+        "created", "updated", "now described", "lead",
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_non_admin_without_a_person_cannot_create_a_team(db_session, user_session):
+    with mcp_auth_context(user_session.token), pytest.raises(ValueError, match="no person record"):
+        await get_fn(upsert)(name="Orphan Team")
+
+    assert db_session.query(Team).filter(Team.slug == "orphan-team").count() == 0
+
+
 @pytest.mark.asyncio
 async def test_upsert_updates_existing_team(db_session, admin_session):
     """Test upsert updates an existing team."""
@@ -555,6 +555,20 @@ async def test_upsert_updates_existing_team(db_session, admin_session):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("is_active", [True, False])
+@pytest.mark.parametrize("slug", ["engineering", None])
+async def test_create_only_upsert_refuses_an_existing_team(db_session, admin_session, is_active, slug):
+    db_session.add(Team(name="Engineering", slug="engineering", description="Kept", is_active=is_active))
+    db_session.commit()
+
+    with mcp_auth_context(admin_session.token), pytest.raises(ValueError, match="^A team with the slug 'engineering' already exists$"):
+        await get_fn(upsert)(name="Engineering", slug=slug, description="New", create_only=True)
+
+    db_session.expire_all()
+    assert db_session.query(Team).one().description == "Kept"
+
+
+@pytest.mark.asyncio
 async def test_upsert_auto_generates_slug(db_session, admin_session):
     """Test upsert generates slug from name if not provided."""
 
@@ -568,10 +582,9 @@ async def test_upsert_auto_generates_slug(db_session, admin_session):
 @pytest.mark.asyncio
 @pytest.mark.parametrize("name", ["日本チーム", "!!!"])
 async def test_upsert_refuses_empty_derived_slug(db_session, admin_session, name):
-    with mcp_auth_context(admin_session.token):
-        result = await get_fn(upsert)(name=name)
+    with mcp_auth_context(admin_session.token), pytest.raises(ValueError, match="pass `slug`"):
+        await get_fn(upsert)(name=name)
 
-    assert "pass `slug`" in result["error"]
     assert db_session.query(Team).count() == 0
 
 
@@ -580,12 +593,11 @@ async def test_upsert_refuses_derived_slug_of_another_team(db_session, admin_ses
     db_session.add(Team(name="C", slug="c", description="The C team"))
     db_session.commit()
 
-    with mcp_auth_context(admin_session.token):
-        result = await get_fn(upsert)(name="C++", description="Overwritten")
+    with mcp_auth_context(admin_session.token), pytest.raises(ValueError, match="pass `slug`"):
+        await get_fn(upsert)(name="C++", description="Overwritten")
 
     db_session.expire_all()
     team = db_session.query(Team).filter(Team.slug == "c").one()
-    assert "pass `slug`" in result["error"]
     assert (team.name, team.description) == ("C", "The C team")
 
 
@@ -668,18 +680,30 @@ async def test_upsert_with_members_list(db_session, admin_session):
 
 
 @pytest.mark.asyncio
-async def test_upsert_creates_missing_person(db_session, admin_session):
-    """Test upsert creates Person for unknown member identifier."""
+@pytest.mark.parametrize("slug", ["existing-team", "new-team"])
+async def test_upsert_refuses_members_that_match_nobody(db_session, admin_session, slug):
+    # A typo must not create a stray Person and drop the real member in the same call.
+    alice = Person(identifier="alice_chen", display_name="Alice Chen")
+    team = Team(name="Existing Team", slug="existing-team")
+    db_session.add_all([alice, team])
+    db_session.flush()
+    team.members.append(alice)
+    db_session.commit()
+    people_before = db_session.query(Person).count()
 
-    with mcp_auth_context(admin_session.token):
-        result = await get_fn(upsert)(
-            name="Create Person Team",
-            members=["new_person"],
+    with mcp_auth_context(admin_session.token), pytest.raises(ValueError) as e:
+        await get_fn(upsert)(
+            name="Renamed", slug=slug, description="changed", members=["Alice Chen", "alice_chn", "Bob"]
         )
 
-    assert result["success"] is True
-    assert "new_person" in result["membership_changes"]["created_people"]
-    assert "new_person" in result["membership_changes"]["added"]
+    assert str(e.value) == (
+        "No person matches alice_chn, Bob: use a person's id, identifier, email, "
+        "name or alias (people_upsert creates new people)"
+    )
+    db_session.expire_all()
+    assert [t.slug for t in db_session.query(Team)] == ["existing-team"]
+    assert [p.id for p in db_session.get(Team, team.id).members] == [alice.id]
+    assert db_session.query(Person).count() == people_before
 
 
 @pytest.mark.asyncio
@@ -816,6 +840,18 @@ async def test_team_remove_member_not_a_member(db_session, admin_session):
 
 
 @pytest.mark.asyncio
+async def test_fetch_finds_a_team_whose_slug_is_digits(db_session, admin_session):
+    team = Team(name="Class of 2026", slug="2026")
+    db_session.add(team)
+    db_session.commit()
+
+    with mcp_auth_context(admin_session.token):
+        result = await get_fn(fetch)("2026", include_members=False)
+
+    assert result["team"]["slug"] == "2026"
+
+
+@pytest.mark.asyncio
 async def test_fetch_with_include_members(db_session, admin_session):
     """Test fetch returns members with roles when include_members=True."""
 
@@ -899,7 +935,7 @@ async def test_project_list_access_success(db_session, admin_session):
 
     team1 = Team(name="Access Team 1", slug="access-team-1")
     team2 = Team(name="Access Team 2", slug="access-team-2")
-    person1 = Person(identifier="access_person1", display_name="Access Person 1")
+    person1 = Person(identifier="access_person1", display_name="Access Person 1", user_id=admin_session.user_id)
     person2 = Person(identifier="access_person2", display_name="Access Person 2")
     person3 = Person(identifier="access_person3", display_name="Access Person 3")
     project = Project(id=-102, title="Access Project", state="open")
@@ -920,8 +956,8 @@ async def test_project_list_access_success(db_session, admin_session):
 
     assert result["total_people_count"] == 3
     assert len(result["teams"]) == 2
-    identifiers = {p["identifier"] for p in result["all_people"]}
-    assert identifiers == {"access_person1", "access_person2", "access_person3"}
+    identifiers = {p["identifier"]: p["has_account"] for p in result["all_people"]}
+    assert identifiers == {"access_person1": True, "access_person2": False, "access_person3": False}
 
 
 # =============================================================================
@@ -981,15 +1017,8 @@ async def test_team_add_member_invalid_role(db_session, admin_session):
     db_session.add_all([team, person])
     db_session.commit()
 
-    with mcp_auth_context(admin_session.token):
-        result = await get_fn(team_add_member)(
-            team="role-test",
-            person="role_person",
-            role="invalid_role",
-        )
-
-    assert "error" in result
-    assert "Invalid role" in result["error"]
+    with mcp_auth_context(admin_session.token), pytest.raises(ValueError, match="Invalid role"):
+        await get_fn(team_add_member)(team="role-test", person="role_person", role="invalid_role")
 
 
 @pytest.mark.asyncio
@@ -1200,17 +1229,11 @@ async def test_upsert_owner_not_provided_preserves_existing(db_session, admin_se
 
 
 @pytest.mark.asyncio
-async def test_upsert_owner_not_found_warns(db_session, admin_session):
-    """Test that a non-existent owner identifier produces a warning."""
-    with mcp_auth_context(admin_session.token):
-        result = await get_fn(upsert)(
-            name="Bad Owner Team",
-            owner="nonexistent_person",
-        )
+async def test_upsert_refuses_an_owner_that_matches_nobody(db_session, admin_session):
+    with mcp_auth_context(admin_session.token), pytest.raises(LookupError, match="^Owner not found: nonexistent_person$"):
+        await get_fn(upsert)(name="Bad Owner Team", owner="nonexistent_person")
 
-    assert result["success"] is True
-    assert any("Owner not found" in w for w in result["warnings"])
-    assert result["team"]["owner_id"] is None
+    assert db_session.query(Team).filter(Team.name == "Bad Owner Team").first() is None
 
 
 @pytest.mark.asyncio

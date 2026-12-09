@@ -1,13 +1,23 @@
 """Tests for memory.common.people lookup helpers."""
 
-import pytest
+import json
+import threading
+import time
 
-from memory.common.db.models import Person
+import pytest
+from sqlalchemy import text
+
+from memory.common.db.connection import make_session
+from memory.common.db.models import ArticleFeed, Person
+from memory.common.db.upsert import add_or_find
 from memory.common.people import (
     discord_ids,
     find_person_by_email,
     find_person_by_name,
     find_or_create_person,
+    name_matches,
+    people_with_email,
+    people_with_slack_id,
     slack_accounts,
     sync_slack_users_to_people,
 )
@@ -159,3 +169,69 @@ def test_slack_users_link_to_people_by_email_only(db_session, alice_person, emai
 )
 def test_discord_ids(contact_info, expected):
     assert discord_ids(contact_info) == expected
+
+
+@pytest.mark.parametrize(
+    "lookup, index",
+    [
+        (lambda db: db.query(Person).filter(name_matches("alice")[0]), "people_lower_display_name_idx"),
+        (lambda db: db.query(Person).filter(name_matches("alice")[1]), "people_lower_aliases_idx"),
+        (lambda db: people_with_email(db, "alice@company.com"), "people_lower_email_idx"),
+        (lambda db: people_with_slack_id(db, "T1", "U1"), "people_contact_info_idx"),
+    ],
+)
+def test_person_lookups_use_an_index(db_session, lookup, index):
+    db_session.execute(text("SET LOCAL enable_seqscan = off"))
+    compiled = lookup(db_session).statement.compile(dialect=db_session.bind.dialect)
+    # JSONB has no literal renderer, so its containment values go in as JSON text.
+    params = {k: json.dumps(v) if isinstance(v, dict) else v for k, v in compiled.params.items()}
+    plan = db_session.connection().exec_driver_sql(f"EXPLAIN {compiled}", params).scalars().all()
+
+    assert any(index in line for line in plan)
+
+
+@pytest.mark.parametrize("name", ["alice", "ALICE", " Alice "])
+def test_find_person_by_name_matches_aliases_case_insensitively(db_session, name):
+    person = Person(identifier="a1", display_name="Someone", aliases=["Alice", "Al"])
+    db_session.add(person)
+    db_session.commit()
+
+    assert find_person_by_name(db_session, name) is person
+
+
+def new_feed(db):
+    feed, _ = add_or_find(
+        db,
+        ArticleFeed(url="https://race.example.com/feed", title="feed", active=True),
+        lambda: db.query(ArticleFeed).filter(ArticleFeed.url == "https://race.example.com/feed").first(),
+    )
+    return feed
+
+
+def new_person(db):
+    return find_or_create_person(db, "Racing Person")[0]
+
+
+@pytest.mark.transactional_db
+@pytest.mark.parametrize("create", [new_person, new_feed])
+def test_a_concurrent_create_gets_the_row_the_other_made(db_session, create):
+    # Both miss the SELECT; the second's INSERT waits on the first's commit.
+    inserted, first_id = threading.Event(), []
+
+    def first():
+        with make_session() as db:
+            made = create(db)
+            inserted.set()
+            time.sleep(0.5)
+            db.commit()
+            first_id.append(made.id)
+
+    thread = threading.Thread(target=first)
+    thread.start()
+    inserted.wait(5)
+    with make_session() as db:
+        second = create(db).id
+        db.commit()
+    thread.join()
+
+    assert [second] == first_id

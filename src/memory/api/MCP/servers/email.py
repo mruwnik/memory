@@ -8,11 +8,11 @@ from typing import Any
 
 from fastmcp import FastMCP
 
-from memory.api.MCP.access import UserProxy, fetch_user_by_token, get_mcp_current_user
-from memory.api.MCP.visibility import require_scopes, visible_when
+from memory.api.MCP.access import UserProxy, get_mcp_current_user
+from memory.api.MCP.visibility import require_scopes, user_has, visible_when
 from memory.common import settings
 from memory.common.access_control import get_accessible_source_item_by_filename
-from memory.common.db.connection import DBSession, make_session
+from memory.common.db.connection import make_session
 from memory.common.scopes import SCOPE_EMAIL_WRITE
 from memory.common.email_sender import (
     EmailAttachmentData,
@@ -27,24 +27,9 @@ logger = logging.getLogger(__name__)
 email_mcp = FastMCP("memory-email")
 
 
-async def has_send_accounts(user_info: dict, session: DBSession | None) -> bool:
-    """Visibility checker: only show email tools if user has send-enabled accounts."""
-    token = user_info.get("token")
-    if not token:
-        return False
-
-    def _check() -> bool:
-        # Create our own session to avoid threading issues with passed session
-        with make_session() as local_session:
-            user = fetch_user_by_token(local_session, token)
-            if not user:
-                return False
-            accounts = get_user_email_accounts(
-                local_session, user.id, send_enabled_only=True
-            )
-            return len(accounts) > 0
-
-    return await asyncio.to_thread(_check)
+has_send_accounts = user_has(
+    lambda session, user_id: bool(get_user_email_accounts(session, user_id, send_enabled_only=True))
+)
 
 
 def _load_attachment(path: str, user: UserProxy | None) -> EmailAttachmentData | None:
@@ -66,7 +51,7 @@ def _load_attachment(path: str, user: UserProxy | None) -> EmailAttachmentData |
     by a blanket ``except Exception``.
     """
     if user is None:
-        logger.warning("Unauthenticated attachment request for: %s", path)
+        logger.warning("Unauthenticated attachment request")
         return None
 
     file_path = (Path(settings.FILE_STORAGE_DIR) / path).resolve()
@@ -75,23 +60,18 @@ def _load_attachment(path: str, user: UserProxy | None) -> EmailAttachmentData |
     try:
         relative = file_path.relative_to(storage_dir).as_posix()
     except ValueError:
-        logger.warning("Attempted path traversal: %s", path)
+        logger.warning("Attachment path outside FILE_STORAGE_DIR refused")
         return None
 
     if not file_path.exists():
-        logger.warning("Attachment not found: %s", path)
+        logger.warning("Attachment file not found")
         return None
 
     with make_session() as session:
         try:
             get_accessible_source_item_by_filename(session, user, relative)
         except FileNotFoundError:
-            logger.warning("No SourceItem found for attachment: %s", relative)
-            return None
-        except PermissionError:
-            logger.warning(
-                "Access denied to attachment %s for user %s", relative, user.id
-            )
+            logger.warning("No readable SourceItem for attachment %s, user %s", relative, user.id)
             return None
 
     content_type, _ = mimetypes.guess_type(str(file_path))
@@ -118,7 +98,8 @@ async def send(
     """
     Send an email from one of the user's configured email accounts.
 
-    The from_address must match an active email account configured for the user.
+    The from_address must exactly match (case-sensitively) one of the user's email
+    accounts that has sending enabled.
     For Gmail accounts, the account must have the gmail.send OAuth scope.
     For IMAP accounts, SMTP credentials will be used (inferred from IMAP if not explicit).
 
@@ -138,7 +119,7 @@ async def send(
     Returns:
         Dict with success status, message_id on success, or error message on failure
     """
-    logger.info(f"send_email_message called: to={to}, subject={subject[:50]}...")
+    logger.info(f"send_email_message called for {len(to)} recipients")
 
     # Validate recipients
     if not to:
@@ -173,7 +154,7 @@ async def send(
             if att:
                 attachments.append(att)
             else:
-                logger.warning(f"Skipping invalid attachment: {path}")
+                logger.warning("Skipping an attachment that can't be read")
 
     # Send the email in a thread to avoid blocking the event loop
     result = await asyncio.to_thread(

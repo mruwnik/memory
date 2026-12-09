@@ -176,6 +176,35 @@ def test_metrics_group_by_api_key(client, db_session, user):
     assert sorted((d["api_key_id"], d["sum"]) for d in response.json()["data"]) == [(laptop.id, 130), (server.id, 7)]
 
 
+@pytest.mark.parametrize(
+    "granularity, buckets",
+    [
+        (360, [("2026-03-01T00:00:00+00:00", 2), ("2026-03-01T06:00:00+00:00", 1)]),
+        (15, [("2026-03-01T00:30:00+00:00", 1), ("2026-03-01T03:00:00+00:00", 1), ("2026-03-01T07:00:00+00:00", 1)]),
+        (1440, [("2026-03-01T00:00:00+00:00", 3)]),
+    ],
+)
+def test_metrics_buckets_by_the_requested_width(client, db_session, user, granularity, buckets):
+    day = datetime(2026, 3, 1, tzinfo=timezone.utc)
+    for at in (timedelta(minutes=30), timedelta(hours=3), timedelta(hours=7, minutes=10)):
+        db_session.add(TelemetryEvent(timestamp=day + at, user_id=user.id, event_type="metric", name="token.usage", value=1))
+    db_session.commit()
+
+    response = client.get(
+        "/api/usage/metrics",
+        params={
+            "from": day.isoformat(),
+            "to": (day + timedelta(days=1)).isoformat(),
+            "metric": "token.usage",
+            "granularity": granularity,
+            "group_by": [],
+        },
+    )
+
+    body = response.json()
+    assert ([(d["timestamp"], d["count"]) for d in body["data"]], body["granularity_minutes"]) == (buckets, granularity)
+
+
 def test_metrics_filter_by_api_key(client, db_session, user):
     laptop = add_key(db_session, user.id, "laptop")
     add_event(db_session, user.id, "token.usage", 100, api_key_id=laptop.id)

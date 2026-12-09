@@ -1,14 +1,15 @@
 """Tests for Google Drive syncing tasks."""
 
 import time
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 import pytest
+from sqlalchemy import update
 from unittest.mock import Mock, patch
 
 from memory.common import settings
 from memory.common.celery_app import SYNC_GOOGLE_DOC
-from memory.common.db.models import GoogleDoc, JobStatus, PendingJob
+from memory.common.db.models import GoogleDoc, JobStatus, PendingJob, Project, SourceItem
 from memory.common.db.models.sources import GoogleAccount, GoogleFolder
 from memory.common.jobs import LOST_JOB_ERROR, MAX_TASK_STARTS, WORKER_LOST_ERROR
 from memory.workers.tasks.google_drive import (
@@ -20,6 +21,7 @@ from memory.workers.tasks.google_drive import (
 )
 from memory.parsers.google_drive import SHARED_WITH_ME, GoogleDriveClient, GoogleFileData
 from memory.common.db import connection as db_connection
+from memory.workers.tasks.maintenance import reconcile_access_control
 
 
 @pytest.fixture(autouse=True)
@@ -125,8 +127,7 @@ def test_create_google_doc_sets_fields(mock_folder, sample_file_data):
     assert doc.folder_id == 1
     assert doc.owner == "user@example.com"
     assert doc.word_count == 5
-    assert "gdrive" in doc.tags
-    assert "Test Folder" in doc.tags
+    assert doc.tags == ["gdrive", "Test Folder", "test", "docs"]
 
 
 def test_create_google_doc_handles_none_folder_tags(sample_file_data):
@@ -223,6 +224,7 @@ def test_update_existing_doc_updates_fields(
     assert mock_existing_doc.title == sample_file_data["title"]
     assert mock_existing_doc.folder_path == sample_file_data["folder_path"]
     assert mock_existing_doc.word_count == sample_file_data["word_count"]
+    assert mock_existing_doc.tags == ["gdrive", "Test Folder", "test", "docs"]
     session.flush.assert_called_once()
 
 
@@ -273,6 +275,7 @@ def drive_client():
         client = client_class.return_value
         client.get_file_metadata.return_value = {"id": "gone", "mimeType": FOLDER_MIME}
         client.get_folder_path.return_value = "/Drive"
+        client.listing_cut_short = False
         yield client
 
 
@@ -415,6 +418,94 @@ def test_sync_google_folder_skips_files_over_the_size_limit(
     sync_google_folder(drive_folder.id)
 
     assert dispatched_files(no_celery_dispatch) == expected
+
+
+def stored_doc(db_session, folder: GoogleFolder, file_id: str) -> GoogleDoc:
+    doc = GoogleDoc(
+        sha256=file_id.encode().ljust(32, b"0"), modality="doc", google_file_id=file_id, title=file_id, folder=folder
+    )
+    db_session.add(doc)
+    db_session.commit()
+    return doc
+
+
+def stored_file_ids(db_session) -> list[str]:
+    db_session.expire_all()
+    return sorted(doc.google_file_id for doc in db_session.query(GoogleDoc))
+
+
+@pytest.mark.parametrize(
+    "listings, expected",
+    [
+        # One short listing is not enough: Drive can answer one listing wrongly.
+        ([["kept"]], ["gone", "kept", "other"]),
+        ([["kept"], ["kept"]], ["kept", "other"]),
+        # Listed again in between, so the misses don't run consecutively.
+        ([["kept"], ["kept", "gone"], ["kept"]], ["gone", "kept", "other"]),
+    ],
+)
+def test_sync_google_folder_removes_a_doc_missing_from_two_listings_running(
+    listings, expected, drive_client, drive_folder, db_session, test_user, no_celery_dispatch
+):
+    other_folder = GoogleFolder(account=drive_folder.account, folder_id="elsewhere", folder_name="Elsewhere")
+    for folder, file_id in [(drive_folder, "kept"), (drive_folder, "gone"), (other_folder, "other")]:
+        stored_doc(db_session, folder, file_id)
+
+    for file_ids in listings:
+        drive_client.list_files_in_folder.return_value = [listed(file_id) for file_id in file_ids]
+        sync_google_folder(drive_folder.id)
+
+    assert stored_file_ids(db_session) == expected
+
+
+def test_a_folder_added_back_takes_back_its_owners_docs_and_their_project(
+    drive_client, drive_folder, db_session, test_user, regular_user, qdrant, no_celery_dispatch
+):
+    removed = [
+        GoogleFolder(account=GoogleAccount(user_id=user.id, name=name, email=f"{name}@example.com"), folder_id=name, folder_name=name)
+        for user, name in [(test_user, "mine"), (regular_user, "theirs")]
+    ]
+    docs = [stored_doc(db_session, folder, folder.folder_id) for folder in removed]
+    for doc in docs:
+        doc.apply_inherited_access_control()
+    db_session.commit()
+    for folder in removed:
+        db_session.delete(folder)
+    # Long enough ago that only the re-attach can bring them into the recent reconcile window.
+    db_session.execute(update(SourceItem).values(updated_at=datetime.now(timezone.utc) - timedelta(hours=5)))
+    drive_folder.project = Project(title="Acme", state="open")
+    db_session.commit()
+    drive_client.list_files_in_folder.return_value = [listed("mine"), listed("theirs")]
+
+    sync_google_folder(drive_folder.id)
+    reconcile_access_control(updated_within_seconds=3600)
+
+    db_session.expire_all()
+    placed = {doc.google_file_id: (doc.folder_id, doc.project_id) for doc in db_session.query(GoogleDoc)}
+    assert placed == {"mine": (drive_folder.id, drive_folder.project_id), "theirs": (None, None)}
+
+
+@pytest.mark.parametrize("max_depth, expected", [(1, ["deep", "top"]), (2, ["top"])])
+def test_sync_google_folder_removes_nothing_a_listing_cut_short_left_out(
+    max_depth, expected, monkeypatch, db_session, test_user, no_celery_dispatch
+):
+    monkeypatch.setattr(GoogleDriveClient, "MAX_FOLDER_DEPTH", max_depth)
+    account = GoogleAccount(user_id=test_user.id, name="Drive", email="drive@example.com")
+    folder = GoogleFolder(account=account, folder_id=SHARED_WITH_ME, folder_name="Shared with me")
+    for file_id in ["top", "deep"]:
+        stored_doc(db_session, folder, file_id)
+    # "deep" is gone from Drive; only a listing that reached "inner" can tell.
+    service = fake_drive_service({SHARED_WITH_ME: [listed("top")[0], drive_folder_meta("inner")], "inner": []})
+
+    with (
+        patch("memory.workers.tasks.google_drive._get_oauth_config", return_value=("id", "secret", "uri")),
+        patch("memory.workers.tasks.google_drive._build_credentials"),
+        patch.object(GoogleDriveClient, "_get_service", return_value=service),
+    ):
+        sync_google_folder(folder.id)
+        sync_google_folder(folder.id)
+
+    assert stored_file_ids(db_session) == expected
 
 
 def fake_drive_service(children: dict[str, list[dict]]) -> Mock:
@@ -570,6 +661,14 @@ def test_sync_google_doc_fetches_and_stores_the_file(
     drive_client.fetch_file.assert_called_once_with(*listed("abc123"))
     stored = mock_process.call_args.args[0]
     assert (stored.google_file_id, stored.content) == ("abc123", sample_file_data["content"])
+
+
+@pytest.mark.stores_items("google_doc")
+def test_sync_google_doc_stores_a_new_file(db_session, drive_client, drive_folder, sample_file_data):
+    drive_client.fetch_file.return_value = sample_file_data
+
+    with patch("memory.common.content_processing.push_chunks_to_qdrant"):
+        assert sync_listed_doc(drive_folder)["status"] == "processed"
 
 
 @patch("memory.workers.tasks.google_drive.process_content_item")

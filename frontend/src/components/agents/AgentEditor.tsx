@@ -14,8 +14,13 @@ const UNKNOWN_AGENT = /unknown agent definition/i
 
 const snapshot = (name: string, description: string, spec: AgentSpec | null) => JSON.stringify({ name, description, spec })
 
-export default function AgentEditor() {
+export default function AgentEditorPage() {
   const { id } = useParams()
+  // Another id starts from a clean form, not the last agent's fields and runs.
+  return <AgentEditor key={id} id={id} />
+}
+
+function AgentEditor({ id }: { id: string | undefined }) {
   const isNew = id === 'new'
   const definitionId = isNew ? undefined : Number(id)
   const validId = isNew || Number.isInteger(definitionId)
@@ -33,6 +38,7 @@ export default function AgentEditor() {
   const [valid, setValid] = useState(true)
   const [saved, setSaved] = useState<string | null>(null)
   const [changedTools, setChangedTools] = useState<string[]>([])
+  const [warnings, setWarnings] = useState<string[]>([])
   const saving = useSubmit()
   const running = useSubmit()
   const { run: act, notice } = useActionNotice()
@@ -77,6 +83,7 @@ export default function AgentEditor() {
     setName(stored.name)
     setSpec(stored.spec)
     setChangedTools([])
+    setWarnings(stored.warnings ?? [])
     setSaved(snapshot(stored.name, stored.description, stored.spec))
     if (isNew) bypass(() => navigate(`/agents/${stored.id}`))
   })
@@ -114,6 +121,7 @@ export default function AgentEditor() {
       <SpecEditor value={spec} catalog={catalog} onChange={setSpec} onValidityChange={setValid} />
       <FormActions className="items-center pb-6 border-b border-slate-200">
         {saving.error && <Notice tone="error" className="basis-full">{saving.error}</Notice>}
+        {warnings.map(w => <Notice key={w} tone="warning" className="basis-full">{w}</Notice>)}
         {!isNew && dirty && <span className="text-xs text-slate-600">Unsaved changes</span>}
         <Button variant="primary" disabled={saving.busy || !valid || !name.trim() || (!dirty && changedTools.length === 0)} onClick={save}>
           {saving.busy ? 'Saving...' : isNew ? 'Create agent' : 'Save'}

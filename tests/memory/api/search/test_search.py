@@ -12,7 +12,9 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from psycopg2.errors import QueryCanceled
 from sqlalchemy import text
+from sqlalchemy.exc import OperationalError
 
 from memory.agents.provider_keys import credential
 from memory.api.search import hyde
@@ -22,7 +24,6 @@ from memory.common import settings
 from memory.common.access_control import AccessCondition, AccessFilter
 from memory.common.db.models import AgentObservation, BlogPost, Chunk, LLMProviderKey, Person, SourceItem
 from memory.common.db.models.sources import Project
-from memory.common.extract import DataChunk
 from tests.conftest import make_source_item, unique_sha256
 from tests.memory.agents.fakes import reply
 from memory.api.search.constants import (
@@ -161,7 +162,7 @@ def test_summary_chunks_are_boosted_above_the_items_other_chunks(db_session):
     summary = Chunk(source_id=source.id, content="text", relevance_score=0.5, is_summary=True)
     section = Chunk(source_id=source.id, content="text", relevance_score=0.5)
 
-    search_module._apply_boosts([summary, section], [], None)
+    search_module._apply_boosts([summary, section], "", None)
 
     assert summary.boost - section.boost == pytest.approx(SUMMARY_MATCH_BOOST)
 
@@ -574,7 +575,7 @@ def test_search_sources_applies_final_access_filter_when_filters_provided():
             search_module.search_sources(
                 chunks=[chunk],
                 previews=False,
-                filters={"access_filter": sentinel_access_filter},  # type: ignore
+                filters={"access_filter": sentinel_access_filter},
             )
         )
 
@@ -700,6 +701,23 @@ def test_search_sources_empty_chunks_returns_empty():
 # unfiltered match. These tests pin the gate.
 
 
+@pytest.mark.asyncio
+async def test_run_searches_drops_recalled_titles_postgres_cancelled():
+    """The title scan runs under the search's statement timeout; running past
+    it costs only the title matches, not the whole search."""
+    cancelled = OperationalError("SELECT", {}, QueryCanceled())
+    with (
+        patch.object(search_module, "search_chunks_embeddings", AsyncMock(return_value={"a": 0.9})),
+        patch.object(search_module, "fetch_chunks_by_title", side_effect=cancelled),
+    ):
+        fused, embedding_scores = await search_module._run_searches(
+            ["q"], {"text"}, 10, {"access_filter": None}, 2,
+            use_bm25=False, recalled_titles=["Some Title"],
+        )
+
+    assert (list(fused), embedding_scores) == (["a"], {"a": 0.9})
+
+
 def test_fetch_chunks_by_title_raises_on_none_filters():
     with pytest.raises(ValueError, match="`access_filter`"):
         fetch_chunks_by_title(["some title"], {"text"}, None)
@@ -707,7 +725,7 @@ def test_fetch_chunks_by_title_raises_on_none_filters():
 
 def test_fetch_chunks_by_title_raises_on_missing_key():
     with pytest.raises(ValueError, match="`access_filter`"):
-        fetch_chunks_by_title(["some title"], {"text"}, {"person_id": 5})  # type: ignore[arg-type]
+        fetch_chunks_by_title(["some title"], {"text"}, {"person_id": 5})
 
 
 def test_fetch_chunks_by_title_early_returns_skip_gate():
@@ -967,7 +985,7 @@ async def run_dated_search(analysis: QueryAnalysis, filters: dict, ids_in_range:
         patch.object(settings, "ENABLE_QUERY_ANALYSIS", True),
     ):
         await search_module.search_chunks(
-            [DataChunk(data=["what happened yesterday"])],
+            ["what happened yesterday"],
             modalities={"mail"},
             filters=filters,
             config=SearchConfig(
@@ -1061,7 +1079,7 @@ async def test_search_chunks_settings_cap_enhancements(monkeypatch, enabled, req
         patch.object(search_module, "_apply_reranking", rerank),
     ):
         await search_module.search_chunks(
-            [DataChunk(data=["query"])],
+            ["query"],
             filters={"access_filter": None},
             config=SearchConfig(
                 useBm25=requested, useHyde=requested,
@@ -1072,6 +1090,27 @@ async def test_search_chunks_settings_cap_enhancements(monkeypatch, enabled, req
     use_query_analysis, use_hyde = llm.call_args.args[2:4]
     resolved = (use_query_analysis, use_hyde, searches.call_args.args[5], rerank.call_args.args[3])
     assert resolved == (expected,) * 4
+
+
+@pytest.mark.asyncio
+async def test_search_chunks_searches_the_cleaned_query_its_variants_recalled_titles_and_hyde(monkeypatch):
+    for setting in ENHANCEMENT_SETTINGS:
+        monkeypatch.setattr(settings, setting, True)
+    analysis = QueryAnalysis(
+        cleaned_query="clean", query_variants=["v1", "v2"], recalled_content=["Title"], success=True
+    )
+    searches = AsyncMock(return_value=({}, {}))
+    with (
+        patch.object(search_module, "_run_llm_analysis", AsyncMock(return_value=(analysis, "hyde doc"))),
+        patch.object(search_module, "restrict_to_date_range", lambda filters, *_: filters),
+        patch.object(search_module, "_run_searches", searches),
+        patch.object(search_module, "_fetch_chunks", MagicMock(return_value=[])),
+        patch.object(search_module, "_apply_reranking", AsyncMock(return_value=[])),
+    ):
+        await search_module.search_chunks(["raw query"], filters={"access_filter": None})
+
+    assert searches.call_args.args[0] == ["clean", "hyde doc", "v1", "v2", "Title"]
+    assert searches.call_args.kwargs["recalled_titles"] == ["Title"]
 
 
 @pytest.mark.asyncio
@@ -1090,7 +1129,7 @@ async def test_search_chunks_without_a_voyage_key_searches_keywords_only(monkeyp
         patch.object(search_module, "_apply_reranking", rerank),
     ):
         await search_module.search_chunks(
-            [DataChunk(data=["query"])],
+            ["query"],
             filters={"access_filter": None},
             config=SearchConfig(useBm25=False),
         )
@@ -1236,7 +1275,7 @@ async def test_search_writes_a_hyde_passage_only_for_a_keyed_searcher(
     scripted_llm.script = [reply("a passage")]
 
     await search_module.search(
-        [DataChunk(data=["that essay about tabooing your words"])],
+        ["that essay about tabooing your words"],
         filters={"access_filter": None},
         config=SearchConfig(useBm25=False, useHyde=True, useReranking=False, useQueryAnalysis=False),
         searcher_id=regular_user.id,
@@ -1299,7 +1338,7 @@ async def test_boosts_reorder_near_ties_in_the_final_scores(
         patch("memory.api.search.rerank.voyageai", fake_voyage(rerank_scores)),
     ):
         results = await search_module.search(
-            [DataChunk(data=["descale kettle"])],
+            ["descale kettle"],
             filters={"access_filter": None},
             config=SearchConfig(
                 limit=1, useBm25=False, useHyde=False,
@@ -1323,7 +1362,7 @@ async def test_search_skips_an_item_whose_subclass_row_is_gone(db_session):
 
     with patch.object(search_module, "_run_searches", AsyncMock(return_value=(fused, {}))):
         results = await search_module.search(
-            [DataChunk(data=["kettle"])],
+            ["kettle"],
             filters={"access_filter": None},
             config=SearchConfig(
                 useBm25=False, useHyde=False, useReranking=False, useQueryAnalysis=False,

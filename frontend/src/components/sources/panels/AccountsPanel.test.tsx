@@ -192,6 +192,17 @@ describe('AccountsPanel github actions', () => {
     expect(await screen.findByRole(role)).toHaveTextContent(result.message)
   })
 
+  it.each([
+    ['Delete', { github: [{ ...githubAccount, repos: [{ id: 1 }, { id: 2 }] }] }, /Its 2 tracked repos.*are deleted\. Issues and pull requests already collected stay\./],
+    ['Disconnect', { google: [googleAccount] }, /Its Drive folders are removed.*Documents already collected stay\./],
+    ['Delete config', {}, /Gmail, Calendar and Drive stop syncing/],
+  ])('says what %s takes with it', async (button, opts, consequence) => {
+    mockFetchRoutes(routes({ ...opts, config: oauthConfig }))
+    const { user } = renderWithRouter(<AccountsPanel />)
+    await user.click(await screen.findByRole('button', { name: button }))
+    expect(within(screen.getByRole('dialog')).getByText(consequence)).toBeInTheDocument()
+  })
+
   it('deletes after confirming the dialog', async () => {
     const mock = mockFetchRoutes(routes({ github: [githubAccount], config: oauthConfig }))
     const { user } = renderWithRouter(<AccountsPanel />)

@@ -9,7 +9,6 @@ import {
   fromUTCToLocal,
   formatDateInTimezone,
   formatTimeInTimezone,
-  formatDateTimeInTimezone,
   formatSlotTime,
   getTimeKey,
   getDateKey,
@@ -90,6 +89,29 @@ describe('formatHour', () => {
   })
 })
 
+describe('toUTCDatetime', () => {
+  it.each([
+    // Month and year boundaries where the zone's day differs from the UTC one.
+    ['2026-01-31', 17, 'Asia/Tokyo', '2026-01-31T08:00:00.000Z'],
+    ['2026-01-31', 23, 'Europe/Warsaw', '2026-01-31T22:00:00.000Z'],
+    ['2026-02-01', 7, 'America/Los_Angeles', '2026-02-01T15:00:00.000Z'],
+    ['2026-02-01', 4, 'America/New_York', '2026-02-01T09:00:00.000Z'],
+    ['2026-12-31', 20, 'America/New_York', '2027-01-01T01:00:00.000Z'],
+    ['2027-01-01', 8, 'Pacific/Auckland', '2026-12-31T19:00:00.000Z'],
+    // Hour 24 is the midnight that ends the day.
+    ['2026-01-31', 24, 'UTC', '2026-02-01T00:00:00.000Z'],
+    // Half- and three-quarter-hour zones.
+    ['2026-01-15', 9, 'Asia/Kolkata', '2026-01-15T03:30:00.000Z'],
+    ['2026-01-15', 9, 'Asia/Kathmandu', '2026-01-15T03:15:00.000Z'],
+    // Either side of a DST change.
+    ['2026-03-08', 1, 'America/New_York', '2026-03-08T06:00:00.000Z'],
+    ['2026-03-08', 9, 'America/New_York', '2026-03-08T13:00:00.000Z'],
+    ['2026-11-01', 9, 'America/New_York', '2026-11-01T14:00:00.000Z'],
+  ])('reads %s %i:00 in %s as %s', (date, hour, zone, expected) => {
+    expect(toUTCDatetime(date, hour, zone)).toBe(expected)
+  })
+})
+
 describe('toUTCDatetime / fromUTCToLocal roundtrip', () => {
   it('converts Warsaw 9am in January to 08:00 UTC', () => {
     expect(toUTCDatetime('2024-01-15', 9, 'Europe/Warsaw')).toBe(
@@ -150,14 +172,6 @@ describe('formatTimeInTimezone', () => {
     const out = formatTimeInTimezone('2024-01-15T13:30:00Z', 'UTC')
     expect(out).toMatch(/1:30/)
     expect(out).toMatch(/PM/)
-  })
-})
-
-describe('formatDateTimeInTimezone', () => {
-  it('produces a combined date and time string', () => {
-    const out = formatDateTimeInTimezone('2024-01-15T13:30:00Z', 'UTC')
-    expect(out).toMatch(/Jan/)
-    expect(out).toMatch(/2024/)
   })
 })
 

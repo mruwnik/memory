@@ -124,7 +124,7 @@ class AnthropicBatches(BatchAPI[AnthropicProvider]):
             }
             for custom_id, args in requests
         ]
-        return self.client.messages.batches.create(requests=payload).id  # type: ignore[arg-type]
+        return self.client.messages.batches.create(requests=payload).id  # pyright: ignore[reportArgumentType]
 
     def cancel(self, batch_id: str) -> None:
         self.client.messages.batches.cancel(batch_id)

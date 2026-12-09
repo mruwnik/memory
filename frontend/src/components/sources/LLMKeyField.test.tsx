@@ -150,6 +150,12 @@ describe('LLMKeyField', () => {
     expect(screen.queryByText("Couldn't load your keys.")).not.toBeInTheDocument()
   })
 
+  it('says on a compact row, without opening it, that the keys failed to load', async () => {
+    listKeys.mockRejectedValue(new Error('boom'))
+    renderWithRouter(<LLMKeyField compact value={view()} onChange={vi.fn()} />)
+    expect(await screen.findByText('Keys unavailable')).toBeInTheDocument()
+  })
+
   it('shares one key request between fields and says when it fails', async () => {
     listKeys.mockRejectedValue(new Error('boom'))
     renderWithRouter(<>

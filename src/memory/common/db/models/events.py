@@ -1,7 +1,7 @@
 import json
 import math
 import re
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
 from datetime import datetime, timedelta, timezone
@@ -22,7 +22,7 @@ from sqlalchemy import (
     update,
 )
 from sqlalchemy.dialects.postgresql import ARRAY, JSONB, insert
-from sqlalchemy.orm import Mapped, Session, mapped_column
+from sqlalchemy.orm import Mapped, Session, SessionTransaction, UOWTransaction, mapped_column, scoped_session
 from sqlalchemy.sql import func
 
 from memory.common import settings
@@ -42,6 +42,9 @@ LINKS_ITEMS = "links_items"
 INSERTED_ITEMS_KEY = "_inserted_source_items"
 # The raw event behind the task running now; item events it writes link it.
 CAUSING_EVENT: ContextVar[int | None] = ContextVar("causing_event", default=None)
+# The agent run whose tool call is running now; item events it writes name it, so
+# a subscription is never fed what its own runs wrote.
+CAUSING_RUN: ContextVar[str | None] = ContextVar("causing_run", default=None)
 
 
 class Event(Base):
@@ -97,9 +100,11 @@ class Event(Base):
     outcome: Mapped[str | None] = mapped_column(Text)
     # Untrusted, and kept only by deliveries nothing stores (see record_raw_event),
     # until settings.EVENT_RAW_PAYLOAD_DAYS; deferred so routing never loads it.
-    payload: Mapped[Any] = mapped_column(JSONB(none_as_null=True), deferred=True)
+    payload: Mapped[Any] = mapped_column(JSONB(none_as_null=True), nullable=True, deferred=True)
     # No foreign key: a job replayed after its raw event was purged still stores its items.
     caused_by: Mapped[int | None] = mapped_column(BigInteger)
+    # No foreign key: runs are purged before their events.
+    caused_by_run: Mapped[str | None] = mapped_column(Text)
 
     __table_args__ = (
         CheckConstraint("kind IN ('item', 'raw', 'tick', 'timer')", name="events_kind_check"),
@@ -262,7 +267,7 @@ def caused_by_event(event_id: int | None) -> Iterator[None]:
 
 
 def item_event(
-    session: Session,
+    session: Session | scoped_session[Session],
     item: SourceItem,
     changes: list[str] | None,
     backfill: bool = False,
@@ -279,6 +284,7 @@ def item_event(
         changes=changes,
         backfill=backfill,
         caused_by=CAUSING_EVENT.get(),
+        caused_by_run=CAUSING_RUN.get(),
         actors=actors or None,
     )
 
@@ -292,30 +298,33 @@ def is_backfill(at: datetime | None) -> bool:
     return at < datetime.now(timezone.utc) - timedelta(days=settings.EVENT_BACKFILL_AGE_DAYS)
 
 
-@event.listens_for(Session, "before_flush")
-def record_removed_items(session, flush_context, instances):
-    """Every ORM delete of an item writes its removed event in the same flush."""
+def record_removed(session: Session | scoped_session[Session], item_ids: Iterable[int]) -> None:
+    """Write the removed event of each item. A database cascade deletes items the
+    ORM never sees, so whoever starts one records them first."""
     session.add_all(
+        Event(kind=ITEM, action=REMOVED, item_id=i, caused_by=CAUSING_EVENT.get(), caused_by_run=CAUSING_RUN.get())
+        for i in item_ids
+    )
+
+
+@event.listens_for(Session, "before_flush")
+def record_removed_items(session: Session, flush_context: UOWTransaction, instances: object) -> None:
+    """Every ORM delete of an item writes its removed event in the same flush."""
+    record_removed(
+        session,
         # The identity, as reading obj.id can reload a row that is already gone.
-        Event(
-            kind=ITEM,
-            action=REMOVED,
-            item_id=cast(tuple, inspect(obj).identity)[0],
-            caused_by=CAUSING_EVENT.get(),
-        )
-        for obj in session.deleted
-        if isinstance(obj, SourceItem)
+        (cast(tuple, inspect(obj).identity)[0] for obj in session.deleted if isinstance(obj, SourceItem)),
     )
 
 
 @event.listens_for(Session, "after_flush")
-def remember_inserted_items(session, flush_context):
+def remember_inserted_items(session: Session, flush_context: UOWTransaction) -> None:
     inserted = session.info.setdefault(INSERTED_ITEMS_KEY, set())
     inserted.update(obj.id for obj in session.new if isinstance(obj, SourceItem))
 
 
 @event.listens_for(Session, "after_transaction_end")
-def forget_inserted_items(session, transaction):
+def forget_inserted_items(session: Session, transaction: SessionTransaction) -> None:
     # A savepoint ending doesn't end the transaction its inserts belong to.
     if transaction.parent is None:
         session.info.pop(INSERTED_ITEMS_KEY, None)

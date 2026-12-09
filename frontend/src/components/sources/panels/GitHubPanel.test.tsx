@@ -77,6 +77,19 @@ describe('GitHubPanel load states', () => {
     expect(screen.getByText('Repositories (0)')).toBeInTheDocument()
   })
 
+  it('says when the project list failed to load, and retries it', async () => {
+    const table: Record<string, { status?: number; json: unknown }> = { ...routes([account()]), '/github/accounts/4/projects': { status: 500, json: { detail: 'token expired' } } }
+    mockFetchRoutes(table)
+    const { user } = renderWithUser(<GitHubPanel />)
+    expect(await screen.findByText(/Couldn't load projects: token expired/)).toBeInTheDocument()
+    expect(screen.queryByText('No projects tracked')).not.toBeInTheDocument()
+
+    table['/github/accounts/4/projects'] = { status: 200, json: [] }
+    await user.click(screen.getByRole('button', { name: 'Retry' }))
+
+    expect(await screen.findByText('No projects tracked')).toBeInTheDocument()
+  })
+
   it('renders a tracked repo with its tracking badges', async () => {
     mockFetchRoutes(routes([account({ repos: [repo] })]))
     renderWithUser(<GitHubPanel />)
@@ -168,6 +181,9 @@ describe('GitHubPanel add repo form', () => {
     await user.click(screen.getByRole('button', { name: 'Add repo' }))
     const dialog = await screen.findByRole('dialog')
     await within(dialog).findByText('octocat/hello')
+    await user.click(within(dialog).getByRole('button', { name: 'Refresh from GitHub' }))
+    await within(dialog).findByText('octocat/hello')
+    expect(within(dialog).getByRole('button', { name: 'Refresh from GitHub' })).toHaveFocus()
     await user.click(within(dialog).getByRole('checkbox'))
     await user.click(within(dialog).getByRole('button', { name: /Add 1 repo$/ }))
     await waitFor(() => {
@@ -208,6 +224,31 @@ describe('GitHubPanel add repo form', () => {
       )
       expect(JSON.parse((post![1] as RequestInit).body as string)).toMatchObject({ owner: 'octocat', name: 'hello', content_mode: mode })
     })
+  })
+})
+
+describe('GitHubPanel manage repos', () => {
+  it('stays open while a save is running', async () => {
+    const mock = mockFetchRoutes({
+      '/github/accounts/4/available-repos': {
+        json: [{ owner: 'octocat', name: 'hello', full_name: 'octocat/hello', description: 'demo', private: false, html_url: null }],
+      },
+      ...routes([account()]),
+    })
+    const respond = mock.getMockImplementation()!
+    mock.mockImplementation((input, init) => (String(input).endsWith('/accounts/4/repos') && init?.method === 'POST'
+      ? new Promise<Response>(() => {})
+      : respond(input, init)))
+    const { user } = renderWithUser(<GitHubPanel />)
+    await user.click(await screen.findByRole('button', { name: 'Add repo' }))
+    const dialog = await screen.findByRole('dialog')
+    await user.click(await within(dialog).findByRole('checkbox'))
+    await user.click(within(dialog).getByRole('button', { name: /Add 1 repo$/ }))
+    await within(dialog).findByRole('button', { name: 'Adding octocat/hello...' })
+
+    await user.keyboard('{Escape}')
+
+    expect(screen.getByRole('dialog')).toBeInTheDocument()
   })
 })
 
@@ -383,7 +424,7 @@ describe('GitHubPanel add project form', () => {
     expect(await within(dialog).findByText('No matching projects')).toBeInTheDocument()
   })
 
-  it('marks already-added projects as disabled and labels closed ones', async () => {
+  it.each(['octocat', 'OctoCat'])('marks already-added projects as disabled and labels closed ones (owner typed as %s)', async typed => {
     const existing = {
       id: 70, account_id: 4, node_id: 'n1', number: 5, owner_type: 'org', owner_login: 'octocat',
       title: 'Roadmap 2030', short_description: null, readme: null, url: 'https://x', public: true, closed: false,
@@ -397,7 +438,7 @@ describe('GitHubPanel add project form', () => {
     await waitFor(() => expect(screen.getByText('My GH')).toBeInTheDocument())
     await user.click(screen.getByRole('button', { name: 'Add project' }))
     const dialog = await screen.findByRole('dialog')
-    await user.type(within(dialog).getByPlaceholderText('e.g., my-organization'), 'octocat')
+    await user.type(within(dialog).getByPlaceholderText('e.g., my-organization'), typed)
     const addedLabel = (await within(dialog).findByText('(already added)')).closest('label')!
     expect(within(dialog).getByText('(closed)')).toBeInTheDocument()
     expect(within(addedLabel).getByRole('radio')).toBeDisabled()

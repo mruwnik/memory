@@ -96,6 +96,9 @@ class Book(Base):
             "edition": self.edition,
             "series": self.series,
             "series_number": self.series_number,
+            "total_pages": self.total_pages,
+            "file_path": self.file_path,
+            "tags": self.tags,
         }
 
 
@@ -116,7 +119,6 @@ class ArticleFeed(PolledSource, SyncStatusMixin, LLMKeyChoice, Base):
         Integer,
         ForeignKey("users.id", ondelete="CASCADE"),
         nullable=True,
-        index=True,
     )
     url: Mapped[str] = mapped_column(Text, nullable=False, unique=True)
     title: Mapped[str | None] = mapped_column(Text)
@@ -223,10 +225,10 @@ class ForumSyncConfig(PolledSource, SyncStatusMixin, Base):
 
     @classmethod
     def load(cls, session: Session, forum: str) -> ForumSyncConfig:
-        """The forum's config, created with the defaults if it has none."""
+        """The forum's config, created switched off if it has none: syncing a forum is opt-in."""
         if config := session.get(cls, forum):
             return config
-        config = cls(forum=forum)
+        config = cls(forum=forum, active=False)
         session.add(config)
         session.flush()
         return config
@@ -299,6 +301,12 @@ class EmailAccount(PolledSource, SyncStatusMixin, LLMKeyChoice, Base):
     # account stores its own once that copy is gone.
     gmail_declined_ids: Mapped[list[str]] = mapped_column(
         ARRAY(Text), nullable=False, server_default="{}"
+    )
+    # UIDVALIDITY of each IMAP folder at its last complete delete pass. When
+    # it changes, the folder's old UIDs may name other messages, so every stored
+    # mail of the folder is looked up again by Message-ID.
+    imap_uidvalidity: Mapped[dict[str, str]] = mapped_column(
+        JSONB, nullable=False, server_default="{}"
     )
     send_enabled: Mapped[bool] = mapped_column(
         Boolean, nullable=False, server_default="true"

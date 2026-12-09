@@ -2,6 +2,8 @@
 
 import asyncio
 import logging
+import re
+from datetime import datetime, timezone
 from typing import Any
 
 from fastmcp import FastMCP
@@ -10,10 +12,10 @@ from fastmcp.server.dependencies import get_access_token
 from memory.agents.subscription_input import bare, new_tag, preamble, untrusted
 from memory.api.MCP.access import (
     build_mcp_user_access_filter,
-    fetch_user_by_token,
     get_mcp_current_user,
+    user_id_for_token,
 )
-from memory.api.MCP.visibility import READ_ONLY, require_scopes, visible_when
+from memory.api.MCP.visibility import READ_ONLY, require_scopes, user_has, visible_when
 from memory.common import settings
 from memory.common.access_control import apply_access_filter_to_query
 from memory.common.db.connection import DBSession, make_session
@@ -34,22 +36,9 @@ slack_mcp = FastMCP("memory-slack")
 # --- Visibility Checker ---
 
 
-async def has_slack_workspaces(user_info: dict, session: DBSession | None) -> bool:
-    """Visibility checker: only show Slack tools if user has connected workspaces."""
-    token = user_info.get("token")
-    if not token:
-        return False
-
-    def _check() -> bool:
-        # Create our own session to avoid threading issues with passed session
-        with make_session() as local_session:
-            user = fetch_user_by_token(local_session, token)
-            if not user:
-                return False
-            # Check if user has any Slack credentials
-            return len(user.slack_credentials) > 0
-
-    return await asyncio.to_thread(_check)
+has_slack_workspaces = user_has(
+    lambda session, user_id: session.query(SlackUserCredentials.id).filter_by(user_id=user_id).first() is not None
+)
 
 
 # --- Sync DB Helpers (run in thread) ---
@@ -57,29 +46,32 @@ async def has_slack_workspaces(user_info: dict, session: DBSession | None) -> bo
 
 def _get_user_credentials(session: DBSession, token: str) -> list[SlackUserCredentials]:
     """Get the current user's Slack credentials."""
-    user = fetch_user_by_token(session, token)
-    if not user:
+    user_id = user_id_for_token(session, token)
+    if user_id is None:
         raise ValueError("User not found")
-    return list(user.slack_credentials)
+    return session.query(SlackUserCredentials).filter_by(user_id=user_id).all()
 
 
-def _get_default_credentials(session: DBSession, token: str) -> SlackUserCredentials:
-    """Get the user's default (first) Slack credentials."""
+def credentials_for(session: DBSession, token: str, workspace_id: str | None) -> SlackUserCredentials:
+    """The user's credentials for `workspace_id`, or their only ones when it is None.
+    With several workspaces there is no default: Slack refuses another workspace's
+    ids, so guessing one fails."""
     credentials = _get_user_credentials(session, token)
+    if workspace_id:
+        found = next((c for c in credentials if c.workspace_id == workspace_id), None)
+        if found is None:
+            raise ValueError(f"Workspace {workspace_id} not found or not accessible")
+        return found
     if not credentials:
         raise ValueError("No Slack workspaces connected")
+    if len(credentials) > 1:
+        workspaces = ", ".join(sorted(c.workspace_id for c in credentials))
+        raise ValueError(f"You have several Slack workspaces connected ({workspaces}); pass workspace_id")
     return credentials[0]
 
 
-def _get_credentials_for_workspace(
-    session: DBSession, token: str, workspace_id: str
-) -> SlackUserCredentials:
-    """Get credentials for a specific workspace, verifying user access."""
-    credentials = _get_user_credentials(session, token)
-    for cred in credentials:
-        if cred.workspace_id == workspace_id:
-            return cred
-    raise ValueError(f"Workspace {workspace_id} not found or not accessible")
+NAMED_CHANNEL_TYPES = ("channel", "private_channel")
+MAX_NAME_MATCHES = 5
 
 
 def _resolve_channel(session: DBSession, workspace_id: str, channel: str) -> str:
@@ -89,27 +81,29 @@ def _resolve_channel(session: DBSession, workspace_id: str, channel: str) -> str
     if channel and channel[0] in "CDG" and channel[1:].isalnum():
         return channel
 
-    # It's a name - look it up
-    db_channel = (
-        session.query(SlackChannel)
+    # DMs are named after their peer's display name, which the peer chooses.
+    ids = [
+        row.id
+        for row in session.query(SlackChannel.id)
         .filter(
             SlackChannel.workspace_id == workspace_id,
             SlackChannel.name == channel,
+            SlackChannel.channel_type.in_(NAMED_CHANNEL_TYPES),
         )
-        .first()
-    )
-    if not db_channel:
+        .order_by(SlackChannel.id)
+        .limit(MAX_NAME_MATCHES)
+    ]
+    if not ids:
         raise ValueError(f"Channel '{channel}' not found in workspace")
-    return db_channel.id
+    if len(ids) > 1:
+        raise ValueError(f"Several channels are named '{channel}' ({', '.join(ids)}); give the channel id")
+    return ids[0]
 
 
 def _get_slack_token_for_dm(token: str, workspace_id: str | None) -> tuple[str, str]:
     """Get the Slack access token and API URL for sending a DM (runs in thread)."""
     with make_session() as session:
-        if workspace_id:
-            credentials = _get_credentials_for_workspace(session, token, workspace_id)
-        else:
-            credentials = _get_default_credentials(session, token)
+        credentials = credentials_for(session, token, workspace_id)
         if not credentials.access_token:
             raise ValueError("No access token for workspace")
         return credentials.access_token, slack_api_base_url(credentials.slack_app)
@@ -127,19 +121,19 @@ async def _open_dm_channel(slack_token: str, base_url: str, user_id: str) -> str
     return channel_id
 
 
-def _get_credentials_for_send(
+def _get_channel_credentials(
     token: str, workspace_id: str | None, channel: str
 ) -> tuple[str, str, str, str]:
     """
-    Get credentials needed for sending a message (runs in thread).
+    Credentials for acting in a channel (runs in thread): those of the channel's
+    own workspace when it is known and none is named.
 
     Returns: (workspace_id, channel_id, access_token, api_base_url)
     """
     with make_session() as session:
-        if workspace_id:
-            credentials = _get_credentials_for_workspace(session, token, workspace_id)
-        else:
-            credentials = _get_default_credentials(session, token)
+        known = None if workspace_id else session.get(SlackChannel, channel)
+        workspace_id = workspace_id or (known and known.workspace_id)
+        credentials = credentials_for(session, token, workspace_id)
 
         channel_id = _resolve_channel(session, credentials.workspace_id, channel)
         access_token = credentials.access_token
@@ -203,10 +197,7 @@ def _get_channels_data(
 ) -> dict[str, Any]:
     """Get channels list data (runs in thread)."""
     with make_session() as session:
-        if workspace_id:
-            credentials = _get_credentials_for_workspace(session, token, workspace_id)
-        else:
-            credentials = _get_default_credentials(session, token)
+        credentials = credentials_for(session, token, workspace_id)
 
         workspace = session.get(SlackWorkspace, credentials.workspace_id)
         if not workspace:
@@ -229,7 +220,7 @@ def _get_channels_data(
 
         if not include_dms:
             query = query.filter(
-                SlackChannel.channel_type.notin_(["dm", "mpim", "private_channel"])
+                SlackChannel.channel_type.notin_(["dm", "mpim"])
             )
 
         channels = query.order_by(SlackChannel.name).all()
@@ -241,34 +232,6 @@ def _get_channels_data(
             "channels": [_channel_to_dict(tag, ch, fields) for ch in channels],
             "count": len(channels),
         }
-
-
-def _get_history_data(
-    token: str, workspace_id: str | None, channel: str
-) -> tuple[str, str, str, str]:
-    """
-    Get data needed for fetching history (runs in thread).
-
-    Returns: (workspace_id, channel_id, access_token, api_base_url)
-    """
-    with make_session() as session:
-        if workspace_id:
-            credentials = _get_credentials_for_workspace(session, token, workspace_id)
-        else:
-            credentials = _get_default_credentials(session, token)
-
-        channel_id = _resolve_channel(session, credentials.workspace_id, channel)
-        access_token = credentials.access_token
-
-        if not access_token:
-            raise ValueError("No access token for workspace")
-
-        return (
-            credentials.workspace_id,
-            channel_id,
-            access_token,
-            slack_api_base_url(credentials.slack_app),
-        )
 
 
 def thread_message(tag: str, message: SlackMessage) -> dict[str, Any]:
@@ -334,13 +297,14 @@ async def send(
     thread_ts: str | None = None,
 ) -> dict[str, Any]:
     """
-    Send a message to a Slack channel or user.
+    Send a message to a Slack channel or user. It is posted as you, with your own
+    Slack credentials.
 
     Args:
         message: The message content to send
         channel: Channel ID (e.g., C12345678) or channel name (e.g., "general")
         user: User ID (e.g., U12345678) to send a DM to. If provided, opens a DM with the user.
-        workspace_id: Optional workspace ID (uses default if not specified)
+        workspace_id: Workspace ID; needed only if you have several workspaces and it can't be told from a channel ID
         thread_ts: Optional thread timestamp to reply to
 
     Returns:
@@ -372,7 +336,7 @@ async def send(
         # Run DB operations in thread to avoid blocking event loop
         assert channel is not None  # for type checker
         _, channel_id, slack_token, base_url = await asyncio.to_thread(
-            _get_credentials_for_send, access_token.token, workspace_id, channel
+            _get_channel_credentials, access_token.token, workspace_id, channel
         )
 
     # Build API params
@@ -409,7 +373,7 @@ async def add_reaction(
         channel: Channel ID (e.g., C12345678) or channel name (e.g., "general")
         message_ts: The timestamp of the message to react to
         emoji: The emoji name (without colons, e.g., "thumbsup" not ":thumbsup:")
-        workspace_id: Optional workspace ID (uses default if not specified)
+        workspace_id: Workspace ID; needed only if you have several workspaces and it can't be told from a channel ID
 
     Returns:
         Dict with success status
@@ -427,7 +391,7 @@ async def add_reaction(
 
     # Run DB operations in thread
     _, channel_id, slack_token, base_url = await asyncio.to_thread(
-        _get_credentials_for_send, access_token.token, workspace_id, channel
+        _get_channel_credentials, access_token.token, workspace_id, channel
     )
 
     # Make async API call
@@ -464,7 +428,7 @@ async def list_channels(
     private channels.
 
     Args:
-        workspace_id: Optional workspace ID (uses default if not specified)
+        workspace_id: Workspace ID; needed only if you have several workspaces
         include_private: Include private channels (default True)
         include_dms: Include DMs and group DMs (default False)
         include_archived: Include archived channels (default False)
@@ -510,6 +474,19 @@ async def list_channels(
     )
 
 
+def slack_ts(value: str) -> str:
+    """A message ts as given, or an ISO datetime (UTC unless it says) as one."""
+    if re.fullmatch(r"\d+(\.\d+)?", value):
+        return value
+    try:
+        moment = datetime.fromisoformat(value)
+    except ValueError:
+        raise ValueError(f"not an ISO datetime or message ts: {value!r}") from None
+    if moment.tzinfo is None:
+        moment = moment.replace(tzinfo=timezone.utc)
+    return f"{moment.timestamp():.6f}"
+
+
 @slack_mcp.tool(annotations=READ_ONLY)
 @visible_when(require_scopes(SCOPE_SLACK), has_slack_workspaces)
 async def get_channel_history(
@@ -520,14 +497,15 @@ async def get_channel_history(
     after: str | None = None,
 ) -> dict[str, Any]:
     """
-    Get message history from a Slack channel.
+    Get message history from a Slack channel, read live from Slack with your own
+    Slack credentials (not from what Memory stored).
 
     Args:
         channel: Channel ID (e.g., C12345678) or channel name (e.g., "general")
-        workspace_id: Optional workspace ID (uses default if not specified)
+        workspace_id: Workspace ID; needed only if you have several workspaces and it can't be told from a channel ID
         limit: Maximum number of messages (default 50, max 100)
-        before: ISO datetime or message ts - only get messages before this
-        after: ISO datetime or message ts - only get messages after this
+        before: ISO datetime (UTC unless it has an offset) or message ts - only get messages before this
+        after: ISO datetime (UTC unless it has an offset) or message ts - only get messages after this
 
     Returns:
         Dict with untrusted (names the tag its text blocks carry), channel_id,
@@ -546,7 +524,7 @@ async def get_channel_history(
 
     # Run DB operations in thread
     ws_id, channel_id, slack_token, base_url = await asyncio.to_thread(
-        _get_history_data, access_token.token, workspace_id, channel
+        _get_channel_credentials, access_token.token, workspace_id, channel
     )
 
     # Build API params
@@ -555,9 +533,9 @@ async def get_channel_history(
         "limit": limit,
     }
     if before:
-        params["latest"] = before
+        params["latest"] = slack_ts(before)
     if after:
-        params["oldest"] = after
+        params["oldest"] = slack_ts(after)
 
     # Make async API call
     data = await async_slack_call(

@@ -32,10 +32,11 @@ def stub(result: ToolResult) -> ToolResult:
 
 def trim(
     view: View, *, estimated_tokens: int, trim_at: int, trim_to: int, keep_recent: int
-) -> int:
-    """Stub old tool results until the estimate is under `trim_to`; returns how many."""
+) -> tuple[int, int]:
+    """Stub old tool results until the estimate is under `trim_to`; returns how many,
+    and the estimate after."""
     if estimated_tokens <= trim_at:
-        return 0
+        return 0, estimated_tokens
     last_assistant = max(
         (i for i, m in enumerate(view.messages) if m.role == "assistant"), default=-1
     )
@@ -66,4 +67,4 @@ def trim(
         stubbed += 1
     if stubbed:
         view.replay = [None] * len(view.replay)
-    return stubbed
+    return stubbed, estimate

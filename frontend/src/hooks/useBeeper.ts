@@ -1,7 +1,7 @@
 import { useCallback } from 'react'
 import { useAuth } from './useAuth'
 import type { LLMKeyChoice, LLMKeyView } from './useSources'
-import { apiError } from './apiError'
+import { apiJson } from './apiError'
 
 type Sensitivity = 'public' | 'basic' | 'internal' | 'confidential'
 
@@ -121,11 +121,8 @@ export interface BeeperChatUpdate {
 export const useBeeper = () => {
   const { apiCall } = useAuth()
 
-  const call = useCallback(async <T>(path: string, fallback: string, method = 'GET', body?: unknown): Promise<T> => {
-    const response = await apiCall(`/beeper${path}`, { method, body: body === undefined ? undefined : JSON.stringify(body) })
-    if (!response.ok) throw await apiError(response, fallback)
-    return response.json()
-  }, [apiCall])
+  const call = useCallback(<T,>(path: string, fallback: string, method = 'GET', body?: unknown) =>
+    apiJson<T>(apiCall, `/beeper${path}`, fallback, { method, body }), [apiCall])
 
   const listServers = useCallback(() => call<BeeperServer[]>('/servers', 'Failed to fetch Beeper Servers'), [call])
 

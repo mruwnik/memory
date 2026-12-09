@@ -1,4 +1,4 @@
-import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
+import { describe, it, expect, vi, beforeEach } from 'vitest'
 import { renderWithRouter, screen, waitFor, within } from '@/test/utils'
 import userEvent from '@testing-library/user-event'
 import type { CalendarEvent } from '@/hooks/useCalendar'
@@ -42,8 +42,6 @@ const onDay = (day: number, o: Partial<CalendarEvent> = {}): CalendarEvent => {
 
 // Ingest stores an all-day event as UTC midnight to the next UTC midnight.
 const allDayOn = (day: number) => new Date(Date.UTC(new Date().getFullYear(), new Date().getMonth(), day)).toISOString()
-
-afterEach(() => { vi.unstubAllEnvs() })
 
 beforeEach(() => {
   localStorage.clear()
@@ -363,7 +361,7 @@ describe('Calendar', () => {
         id: 2, identifier: 'carol', display_name: 'Carol Jones',
         aliases: ['CJ', 'C.Jones'],
         contact_info: { email: 'carol@x.com', slack: { workspace: 'nested' } },
-        tags: ['team'], created_at: null,
+        created_at: null,
       },
     ])
     const user = userEvent.setup()
@@ -375,7 +373,6 @@ describe('Calendar', () => {
     expect(screen.getByText('@carol')).toBeInTheDocument()
     expect(screen.getByText('CJ')).toBeInTheDocument()
     expect(screen.getByText('Also known as')).toBeInTheDocument()
-    expect(screen.getByText('team')).toBeInTheDocument()
     // string contact value rendered, nested object skipped
     expect(screen.getByText('carol@x.com', { selector: 'span' })).toBeInTheDocument()
   })

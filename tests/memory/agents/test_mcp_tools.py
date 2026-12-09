@@ -1,15 +1,16 @@
 # pyright: reportFunctionMemberAccess=false
 import asyncio
 import json
+import threading
 from datetime import datetime, timezone
 from decimal import Decimal
 from unittest.mock import patch
 
 import pytest
+from sqlalchemy import text
 
 from memory.agents import cancel
 from memory.agents.enqueue import TriggerInfo, enqueue_run
-from memory.agents.mcp_client import memory_tools
 from memory.agents.spec import AgentSpec
 from memory.api.MCP.servers import agent
 from memory.common import settings
@@ -23,6 +24,7 @@ from memory.common.db.models import (
     Subscription,
 )
 from tests.conftest import mcp_auth_context
+from tests.data.agent_runs import call_as_run
 
 SPEC = {"system_prompt": "x", "model": "anthropic/m", "reasoning": "high"}
 
@@ -37,13 +39,17 @@ async def test_upsert_creates_then_updates(
     db_session, regular_user, user_session, fake_providers
 ):
     with mcp_auth_context(user_session.token):
-        created = await agent.upsert.fn(name="digest", spec=SPEC)
+        created = await agent.upsert.fn(name="digest", spec=SPEC, description="Daily digest")
         updated = await agent.upsert.fn(
             name="digest2", spec=SPEC | {"max_turns": 5}, definition_id=created["id"]
         )
 
     assert updated["id"] == created["id"]
-    assert (updated["name"], updated["spec"]["max_turns"]) == ("digest2", 5)
+    assert (updated["name"], updated["description"], updated["spec"]["max_turns"]) == (
+        "digest2",
+        "Daily digest",
+        5,
+    )
 
 
 @pytest.mark.asyncio
@@ -349,6 +355,36 @@ async def test_cancel_pending_revokes_and_cancels_immediately(
 
 
 @pytest.mark.asyncio
+@pytest.mark.transactional_db  # two real connections, so the row lock is real
+async def test_cancel_answers_busy_off_the_loop_while_another_transaction_holds_the_run(
+    db_session, db_engine, regular_user, user_session
+):
+    r = seeded_run(db_session, regular_user)
+    ticks = 0
+
+    async def tick():
+        nonlocal ticks
+        while True:
+            await asyncio.sleep(0.05)
+            ticks += 1
+
+    with db_engine.connect() as holder:
+        holder.execute(text("SELECT id FROM agent_runs WHERE id = :id FOR UPDATE"), {"id": r.id})
+        # Bounds the test should the lock wait have no timeout.
+        release = threading.Timer(10, holder.rollback)
+        release.start()
+        ticker = asyncio.create_task(tick())
+        try:
+            with mcp_auth_context(user_session.token), pytest.raises(ValueError, match="busy"):
+                await agent.cancel.fn(run_id=r.id)
+        finally:
+            ticker.cancel()
+            release.cancel()
+
+    assert ticks > 10
+
+
+@pytest.mark.asyncio
 async def test_cancel_running_sets_the_flag(db_session, regular_user, user_session):
     r = seeded_run(db_session, regular_user, status="running")
 
@@ -369,6 +405,72 @@ async def test_star_toggles(db_session, regular_user, user_session):
     with mcp_auth_context(user_session.token):
         assert (await agent.star.fn(run_id=r.id, starred=True))["starred"] is True
         assert (await agent.star.fn(run_id=r.id, starred=False))["starred"] is False
+
+
+# What a run read with its own scopes: the rendered items, its answer, what failed and on what.
+RUN_DATA = {"input": "mail body", "result": {"text": "summary"}, "error": "no", "trigger_ref": {"item_ids": [1]}}
+WITHHELD = dict.fromkeys(RUN_DATA)
+RUN_VIEWS = [
+    (lambda run_id: agent.wait.fn(run_id=run_id), lambda res: res["run"]),
+    (lambda run_id: agent.wait.fn(run_id=run_id, result_only=True), lambda res: res["run"]),
+    (lambda run_id: agent.list_runs.fn(), lambda res: res["runs"][0]),
+    (lambda run_id: agent.star.fn(run_id=run_id, starred=True), lambda res: res),
+    (lambda run_id: agent.list_all.fn(), lambda res: res["definitions"][0]["last_run"]),
+]
+
+
+def run_that_read(db, user, scopes: list[str]) -> AgentRun:
+    definition = AgentDefinition(user_id=user.id, name="d", spec=SPEC)
+    db.add(definition)
+    db.flush()
+    r = seeded_run(db, user, status="done")
+    for field, value in RUN_DATA.items():
+        setattr(r, field, value)
+    r.scopes, r.definition_id = scopes, definition.id
+    db.commit()
+    return r
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("call, run_of", RUN_VIEWS)
+@pytest.mark.parametrize(
+    "run_scopes, key_scopes, expected",
+    [
+        (["agents", "read", "write"], ["agents"], WITHHELD),
+        (["agents", "read", "people"], ["agents", "read"], WITHHELD),
+        (["*"], ["agents", "read", "write"], WITHHELD),
+        (["agents", "read"], ["agents", "read", "write"], RUN_DATA),
+        (["agents", "read"], ["*"], RUN_DATA),
+    ],
+)
+async def test_a_run_shows_what_it_read_only_to_a_credential_that_may_read_it_all(
+    db_session, regular_user, call, run_of, run_scopes, key_scopes, expected
+):
+    r = run_that_read(db_session, regular_user, run_scopes)
+    key = APIKey.create(user_id=regular_user.id, name="k")
+    db_session.add(key)
+    db_session.commit()
+
+    with mcp_auth_context(key.key, scopes=key_scopes):
+        shown = run_of(await call(r.id))
+
+    assert {field: shown[field] for field in RUN_DATA} == expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("key_scopes, expected", [(["agents"], []), (["agents", "read"], [0, 1, 2])])
+async def test_a_runs_transcript_shows_only_to_a_credential_that_may_read_it_all(
+    db_session, regular_user, key_scopes, expected
+):
+    r = run_that_read(db_session, regular_user, ["agents", "read"])
+    key = APIKey.create(user_id=regular_user.id, name="k")
+    db_session.add(key)
+    db_session.commit()
+
+    with mcp_auth_context(key.key, scopes=key_scopes):
+        result = await agent.wait.fn(run_id=r.id)
+
+    assert [step["seq"] for step in result["steps"]] == expected
 
 
 @pytest.mark.asyncio
@@ -470,6 +572,7 @@ async def test_catalog_lists_visible_tools_models_and_ceilings(
         "max_timeout_sec": 1800,
         "max_runs_per_hour": settings.AGENT_MAX_RUNS_PER_HOUR,
         "default_user_key_run_cost_usd": str(settings.AGENT_DEFAULT_USER_KEY_RUN_COST_USD),
+        "default_user_key_daily_cost_usd": str(settings.AGENT_DEFAULT_USER_KEY_DAILY_COST_USD),
         "max_spawn_depth": settings.AGENT_MAX_SPAWN_DEPTH,
     }
 
@@ -675,11 +778,6 @@ def calling_parent(db, user) -> AgentRun:
     return parent
 
 
-async def call_as_run(token: str, run_id: str, tool: str, arguments: dict) -> tuple[str, bool]:
-    async with memory_tools(token, ["*"], run_id=run_id) as tools:
-        return await tools.call(tool, arguments)
-
-
 @pytest.mark.asyncio
 async def test_a_run_cannot_ask_to_notify(db_session, admin_user, admin_session, fake_providers):
     parent = calling_parent(db_session, admin_user)
@@ -691,6 +789,28 @@ async def test_a_run_cannot_ask_to_notify(db_session, admin_user, admin_session,
     assert is_error
     assert "runs started by runs can't ask to notify" in text
     assert db_session.query(AgentRun).count() == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "tool,arguments",
+    [
+        ("teams_upsert", {"name": "t"}),
+        ("teams_team_add_member", {"team": "t", "person": "p"}),
+        ("teams_team_remove_member", {"team": "t", "person": "p"}),
+        ("projects_upsert", {"title": "p"}),
+        ("projects_delete", {"project_id": 1}),
+        ("people_delete", {"identifier": "p"}),
+        ("people_merge", {"identifiers": ["a", "b"]}),
+    ],
+)
+async def test_runs_cannot_change_access(db_session, admin_user, admin_session, tool, arguments):
+    parent = calling_parent(db_session, admin_user)
+
+    text, is_error = await call_as_run(admin_session.token, parent.id, tool, arguments)
+
+    assert is_error
+    assert "can't be called inside an agent run" in text
 
 
 def ended_run(db, user, status="done", **fields) -> AgentRun:

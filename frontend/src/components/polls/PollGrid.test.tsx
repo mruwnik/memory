@@ -66,6 +66,30 @@ describe('PollGrid - structure', () => {
   })
 })
 
+describe('PollGrid - daily window', () => {
+  it.each([
+    // Three days, nine to five in New York, viewed from UTC: 8 hourly slots a day.
+    ['2024-01-15T14:00:00.000Z', '2024-01-17T22:00:00.000Z', { timezone: 'America/New_York', startHour: 9, endHour: 17 }, 'UTC', 24],
+    // Across the 2026-03-08 DST change: still 8 a day for 5 days.
+    ['2026-03-06T14:00:00.000Z', '2026-03-10T21:00:00.000Z', { timezone: 'America/New_York', startHour: 9, endHour: 17 }, 'America/New_York', 40],
+    // A window running to midnight.
+    ['2024-01-15T20:00:00.000Z', '2024-01-17T00:00:00.000Z', { timezone: 'UTC', startHour: 20, endHour: 24 }, 'UTC', 8],
+  ])('offers only the daily hours from %s to %s', (start, end, dailyWindow, displayTimezone, count) => {
+    renderGrid({ datetimeStart: new Date(start), datetimeEnd: new Date(end), dailyWindow, displayTimezone })
+    expect(screen.getAllByRole('button')).toHaveLength(count)
+  })
+
+  it('offers no night hours on middle days', () => {
+    renderGrid({
+      datetimeStart: new Date('2026-03-06T14:00:00.000Z'),
+      datetimeEnd: new Date('2026-03-10T21:00:00.000Z'),
+      dailyWindow: { timezone: 'America/New_York', startHour: 9, endHour: 17 },
+      displayTimezone: 'America/New_York',
+    })
+    expect(screen.queryAllByLabelText(/^(8:00 AM|5:00 PM|2:00 AM) on /)).toHaveLength(0)
+  })
+})
+
 describe('PollGrid - selection legend', () => {
   it('shows the selection hint when interactive', () => {
     renderGrid()
@@ -232,9 +256,14 @@ describe('PollGrid - touch selection', () => {
     expect(screen.getAllByLabelText(/selected as available/)).toHaveLength(1)
   })
 
-  it('cells take touch drags instead of scrolling the page', () => {
-    renderGrid()
-    expect(screen.getByLabelText(/9:00 AM on .*: not selected/)).toHaveClass('touch-none')
+  it('a vertical swipe scrolls the page instead of marking slots', () => {
+    render(<StatefulGrid />)
+    const first = screen.getByLabelText(/9:00 AM on .*: not selected/)
+    expect(first).toHaveClass('touch-pan-y')
+    fireEvent.pointerDown(first, { pointerType: 'touch', pointerId: 7 })
+    fireEvent.pointerCancel(window, { pointerType: 'touch', pointerId: 7 })
+    fireEvent.pointerEnter(screen.getByLabelText(/10:00 AM on .*: not selected/), { pointerType: 'touch', pointerId: 7 })
+    expect(screen.queryAllByLabelText(/selected as available/)).toHaveLength(0)
   })
 
   it('a mouse click selects the slot once', () => {
@@ -301,6 +330,30 @@ describe('PollGrid - keyboard selection', () => {
     first.focus()
     await user.keyboard('{ArrowUp}')
     expect(first).toHaveFocus()
+  })
+
+  // Day 0 starts at 10:00 and day 1 ends at 10:00, so the top-left cell (00:00 on day 0) is empty.
+  const ragged = { datetimeStart: new Date('2024-01-15T10:00:00.000Z'), datetimeEnd: new Date('2024-01-16T11:00:00.000Z') }
+  const tabStops = () => screen.getAllByRole('button').filter(b => b.tabIndex === 0)
+
+  it('Tab reaches the first slot when the top-left cell is empty', async () => {
+    const { user } = renderGrid(ragged)
+    expect(tabStops()).toHaveLength(1)
+    await user.tab()
+    expect(document.activeElement).toHaveAttribute('data-slot-key', '2024-01-15T10:00:00.000Z')
+  })
+
+  it.each([
+    ['{ArrowUp}', '2024-01-15T10:00:00.000Z'],
+    ['{ArrowLeft}', '2024-01-16T00:00:00.000Z'],
+    ['{Home}', '2024-01-16T00:00:00.000Z'],
+  ])('%s toward empty cells keeps focus and the tab stop on %s', async (key, slotKey) => {
+    const { user } = renderGrid(ragged)
+    const cell = document.querySelector<HTMLElement>(`[data-slot-key="${slotKey}"]`)!
+    cell.focus()
+    await user.keyboard(key)
+    expect(cell).toHaveFocus()
+    expect(tabStops()).toEqual([cell])
   })
 })
 

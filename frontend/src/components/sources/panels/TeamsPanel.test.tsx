@@ -42,7 +42,6 @@ const person = (over: Record<string, unknown> = {}) => ({
   display_name: 'Alice',
   aliases: [],
   contact_info: {},
-  tags: [],
   created_at: null,
   ...over,
 })
@@ -114,6 +113,19 @@ describe('TeamsPanel - load states', () => {
       expect(listTeams).toHaveBeenLastCalledWith({ include_inactive: true, include_projects: true }),
     )
   })
+
+  it('keeps the list and the toggle in place while it reloads', async () => {
+    listTeams.mockResolvedValueOnce([team()]).mockReturnValueOnce(new Promise(() => {}))
+    const { user } = renderWithUser(<TeamsPanel />)
+    await screen.findByText('Engineering')
+
+    await user.click(screen.getByLabelText('Show archived'))
+
+    await waitFor(() => expect(listTeams).toHaveBeenCalledTimes(2))
+    expect(screen.queryByText('Loading...')).not.toBeInTheDocument()
+    expect(screen.getByText('Engineering')).toBeInTheDocument()
+    expect(screen.getByLabelText('Show archived')).toHaveFocus()
+  })
 })
 
 const searchAndAdd = async (user: ReturnType<typeof renderWithUser>['user'], label: string, name: string) => {
@@ -150,6 +162,23 @@ describe('TeamsPanel - create flow', () => {
       expect(createTeam).toHaveBeenCalledWith(
         expect.objectContaining({ name: 'My New Team', slug: 'my-new-team' }),
       ),
+    )
+  })
+
+  it('keeps a slug the user typed when the name changes afterwards', async () => {
+    const { user } = renderWithUser(<TeamsPanel />)
+    await screen.findByText('Engineering')
+
+    await user.click(screen.getByRole('button', { name: 'New team' }))
+    await user.type(screen.getByPlaceholderText('Engineering Core'), 'Core')
+    const slugInput = screen.getByPlaceholderText('engineering-core')
+    await user.clear(slugInput)
+    await user.type(slugInput, 'core-2')
+    await user.type(screen.getByPlaceholderText('Engineering Core'), ' Team')
+
+    await user.click(screen.getByRole('button', { name: 'Create team' }))
+    await waitFor(() =>
+      expect(createTeam).toHaveBeenCalledWith(expect.objectContaining({ name: 'Core Team', slug: 'core-2' })),
     )
   })
 
@@ -297,7 +326,7 @@ describe('TeamsPanel - archive flow', () => {
 
     await user.click(screen.getByRole('button', { name: 'Archive' }))
     const dialog = screen.getByRole('dialog')
-    expect(within(dialog).getByText(/Archive "Engineering"\?/)).toBeInTheDocument()
+    expect(within(dialog).getByText(/Archive "Engineering"\?.*restore it from Show archived/)).toBeInTheDocument()
     await user.click(within(dialog).getByRole('button', { name: 'Archive' }))
 
     await waitFor(() => expect(updateTeam).toHaveBeenCalledWith('engineering', { is_active: false }))
@@ -324,12 +353,17 @@ describe('TeamsPanel - archive flow', () => {
     expect(updateTeam).not.toHaveBeenCalled()
   })
 
-  it('hides the Archive action for inactive teams', async () => {
+  it('offers Restore instead of Archive for an archived team', async () => {
     listTeams.mockResolvedValue([team({ is_active: false })])
-    renderWithUser(<TeamsPanel />)
+    const { user } = renderWithUser(<TeamsPanel />)
     await screen.findByText('Engineering')
     expect(screen.queryByRole('button', { name: 'Archive' })).not.toBeInTheDocument()
     expect(screen.getByText('Archived')).toBeInTheDocument()
+
+    await user.click(screen.getByRole('button', { name: 'Restore' }))
+
+    await waitFor(() => expect(updateTeam).toHaveBeenCalledWith('engineering', { is_active: true }))
+    expect(await screen.findByText('Restored Engineering')).toBeInTheDocument()
   })
 })
 

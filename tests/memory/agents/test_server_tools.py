@@ -1,6 +1,8 @@
 # pyright: reportFunctionMemberAccess=false
 """The agent_server_* MCP tools and the OAuth callback route."""
 
+from datetime import datetime, timezone
+
 import pytest
 from starlette.requests import Request
 
@@ -238,6 +240,24 @@ async def test_definitions_flag_tools_that_changed_since_they_were_saved(
 
     assert fetched["changed_tools"] == [f"mcp_{server.id}_post"]
     assert listed[0]["changed_tools"] == [f"mcp_{server.id}_post"]
+
+
+@pytest.mark.asyncio
+async def test_saving_an_agent_unchanged_accepts_its_changed_tools(
+    db_session, regular_user, user_session, fake_providers, fake_mcp
+):
+    server = await connect_oauth(db_session, regular_user, fake_mcp)
+    spec = SPEC | {"mcp_servers": [{"server_id": server.id, "tools": ["lookup", "post"]}]}
+    with mcp_auth_context(user_session.token):
+        saved = await agent.upsert.fn(name="digest", spec=spec)
+    server.tools = [t | {"changed_at": datetime.now(timezone.utc).isoformat()} for t in server.tools]
+    db_session.commit()
+
+    with mcp_auth_context(user_session.token):
+        await agent.upsert.fn(name="digest", spec=spec, definition_id=saved["id"])
+        fetched = await agent.fetch.fn(definition_id=saved["id"])
+
+    assert fetched["changed_tools"] == []
 
 
 @pytest.mark.asyncio

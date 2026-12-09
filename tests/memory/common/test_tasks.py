@@ -188,11 +188,25 @@ def test_get_tasks_respects_limit(db_session, sample_tasks):
 
 
 def test_get_tasks_sorted_by_due_date_and_priority(db_session, sample_tasks):
-    """Test that tasks are sorted by due date then priority."""
+    undated = [
+        Task(task_title=f"Undated {p}", priority=p, status="pending", sha256=f"x{p}".encode().ljust(32, b"0"))
+        for p in ["low", "high", None, "urgent"]
+    ]
+    db_session.add_all(undated)
+    db_session.commit()
+
     tasks = get_tasks(db_session)
 
-    # First should be urgent (earliest due + highest priority)
-    assert tasks[0]["task_title"] == "Urgent Task"
+    assert [t["task_title"] for t in tasks] == [
+        "Urgent Task",
+        "High Priority",
+        "Low Priority",
+        "Undated urgent",
+        "Undated high",
+        "No Due Date",
+        "Undated low",
+        "Undated None",
+    ]
 
 
 def test_get_tasks_empty_database(db_session):

@@ -55,16 +55,15 @@ def key(db, user, run_cap=None, daily_cap=None):
 
 
 def spent(db, user, cost, **overrides):
+    fields = {"max_cost_usd": Decimal("1"), "status": "done"} | overrides
     db.add(
         AgentRun(
             user_id=user.id,
             spec=SPEC,
             input="old",
-            max_cost_usd=Decimal("1"),
             trigger_kind="manual",
             cost_usd=Decimal(cost),
-            status="done",
-            **overrides,
+            **fields,
         )
     )
     db.commit()
@@ -82,6 +81,19 @@ def test_enqueue_inserts_pending_and_dispatches(
     assert run.max_cost_usd == Decimal("2.00")
     assert run.provider_key_id == fake_providers.keys["anthropic"].id
     no_celery_dispatch.assert_called_once_with(RUN_AGENT, args=[run.id], task_id=run.id)
+
+
+def test_a_failed_publish_leaves_the_run_pending_for_the_sweep(
+    db_session, regular_user, fake_providers, no_celery_dispatch
+):
+    no_celery_dispatch.side_effect = ConnectionError("broker restarting")
+
+    run = enqueue_run(
+        db_session, user_id=regular_user.id, spec=spec(), input="hi", trigger=MANUAL
+    )
+
+    db_session.expire_all()
+    assert db_session.get(AgentRun, run.id).status == "pending"
 
 
 def test_invalid_spec_is_refused_before_insert(
@@ -139,16 +151,34 @@ def test_run_cap_is_the_strictest_set_value(
     assert run.max_cost_usd == expected
 
 
+@pytest.mark.parametrize(
+    "status, cost, max_cost, expected",
+    [
+        ("done", "5.75", "6", "0.25"),
+        ("done", "1", "5.75", "2.00"),
+        # A live run may still spend its whole cap, so that much is already taken.
+        ("pending", "0", "5.75", "0.25"),
+        ("running", "1", "5.75", "0.25"),
+        ("running", "5.75", "1", "0.25"),
+    ],
+)
 def test_run_cap_shrinks_to_what_is_left_in_the_day(
-    db_session, regular_user, fake_providers
+    db_session, regular_user, fake_providers, status, cost, max_cost, expected
 ):
-    spent(db_session, regular_user, "5.75", provider_key_id=fake_providers.keys["anthropic"].id)
+    spent(
+        db_session,
+        regular_user,
+        cost,
+        status=status,
+        max_cost_usd=Decimal(max_cost),
+        provider_key_id=fake_providers.keys["anthropic"].id,
+    )
 
     run = enqueue_run(
         db_session, user_id=regular_user.id, spec=spec(), input="hi", trigger=MANUAL
     )
 
-    assert run.max_cost_usd == Decimal("0.25")
+    assert run.max_cost_usd == Decimal(expected)
 
 
 @pytest.mark.parametrize(
@@ -185,6 +215,48 @@ def test_spent_pools_refuse_with_the_pool_named(
             trigger=MANUAL,
             **target,
         )
+
+
+@pytest.mark.parametrize(
+    "pool,earlier",
+    [
+        # The key's daily cap equals its run cap, so the root's cap takes the whole pool.
+        ("api_key_pool", "0"),
+        ("key_pool", "4"),
+        ("definition_pool", "0"),
+    ],
+)
+def test_a_child_of_a_root_holding_a_pools_last_dollars_is_paid_from_the_root(
+    db_session, regular_user, fake_providers, no_celery_dispatch, pool, earlier
+):
+    d = definition(db_session, regular_user, max_cost_usd_per_day="2")
+    k = key(db_session, regular_user, run_cap=Decimal("2"), daily_cap=Decimal("2"))
+    spent(db_session, regular_user, earlier, provider_key_id=fake_providers.keys["anthropic"].id)
+    target = {
+        "api_key_pool": {"api_key": k},
+        "key_pool": {},
+        "definition_pool": {"definition": d},
+    }[pool]
+    root = enqueue_run(
+        db_session,
+        user_id=regular_user.id,
+        spec=spec(max_cost_usd_per_day="2"),
+        input="hi",
+        trigger=MANUAL,
+        **target,
+    )
+
+    child = enqueue_run(
+        db_session,
+        user_id=regular_user.id,
+        spec=spec(max_cost_usd_per_day="2"),
+        input="hi",
+        trigger=TriggerInfo(kind="agent"),
+        parent=root,
+        **target,
+    )
+
+    assert (root.max_cost_usd, child.max_cost_usd) == (Decimal("2"), Decimal("1"))
 
 
 def test_extra_api_keys_do_not_multiply_the_provider_keys_daily_cap(
@@ -441,6 +513,20 @@ def test_an_hourly_refusal_credits_the_setting_that_set_the_limit(
     assert f"limit {limit} ({source})" in str(refused.value)
 
 
+@pytest.mark.parametrize("placement", ["runner_first", "server_only", "runner_only"])
+def test_inline_runs_beyond_the_hourly_limit_are_refused(
+    db_session, regular_user, fake_providers, monkeypatch, placement
+):
+    monkeypatch.setattr(settings, "AGENT_MAX_RUNS_PER_HOUR", 2)
+    d = definition(db_session, regular_user)
+    start_definition(db_session, regular_user, d)
+    for _ in range(2):
+        enqueue_run(db_session, user_id=regular_user.id, spec=spec(placement=placement), input="hi", trigger=MANUAL)
+
+    with pytest.raises(CapExceeded, match="inline agent rate: 2 runs in the last hour"):
+        enqueue_run(db_session, user_id=regular_user.id, spec=spec(placement=placement), input="hi", trigger=MANUAL)
+
+
 # --- user provider keys ---------------------------------------------------------
 
 
@@ -480,8 +566,8 @@ def test_a_keys_daily_cap_limits_its_runs(db_session, regular_user):
     run = enqueue_run(
         db_session, user_id=regular_user.id, spec=pinned, input="hi", trigger=MANUAL
     )
-    spent(db_session, regular_user, "0.5", provider_key_id=k.id)
 
+    # The pending run holds the last $0.50, so nothing is left for another.
     assert run.max_cost_usd == Decimal("0.5")
     with pytest.raises(CapExceeded, match=r"provider key pool: spent \$3.00 of \$3.00"):
         enqueue_run(
@@ -636,32 +722,36 @@ def test_enqueue_refuses_what_stops_an_agent(db_session, regular_user, fake_prov
 
 
 @pytest.mark.parametrize(
-    "modules, disabled, expected",
+    "tools, modules, disabled, expected",
     [
         (
+            ["notes_upsert", "teams_fetch", "projects_fetch"],
             frozenset(),
             frozenset(),
             [
-                "tools unavailable, module teams is off: teams_upsert",
+                "tools unavailable, module teams is off: teams_fetch",
                 "tools unavailable, module teams is off: projects_fetch",
             ],
         ),
-        (frozenset({TEAMS}), frozenset(), []),
+        (["notes_upsert", "teams_fetch", "projects_fetch"], frozenset({TEAMS}), frozenset(), []),
         (
+            ["notes_upsert", "teams_fetch", "projects_fetch"],
             frozenset({TEAMS}),
             frozenset({"notes"}),
             ["tools unavailable, server notes is disabled: notes_upsert"],
         ),
-        (frozenset({TEAMS}), frozenset({"people"}), []),
+        (["notes_upsert", "teams_fetch", "projects_fetch"], frozenset({TEAMS}), frozenset({"people"}), []),
+        (["teams_upsert"], frozenset(), frozenset(), ["tool 'teams_upsert' can never be used inside a run"]),
     ],
+    ids=["module-off", "module-on", "server-disabled", "other-server-disabled", "denied-and-module-off"],
 )
 def test_tools_of_a_disabled_server_are_a_problem(
-    db_session, regular_user, fake_providers, set_modules, modules, disabled, expected
+    db_session, regular_user, fake_providers, set_modules, tools, modules, disabled, expected
 ):
     set_modules(modules)
     db_session.add(InstanceSetting(key="disabled_mcp_servers", value=sorted(disabled)))
     db_session.commit()
-    stored = SPEC | {"tools": ["notes_upsert", "teams_upsert", "projects_fetch"]}
+    stored = SPEC | {"tools": tools}
     problems = stored_spec_problems(db_session, regular_user.id, stored)
 
     assert sorted(problems) == sorted(expected)
@@ -676,7 +766,7 @@ def test_enqueue_refuses_tools_of_a_disabled_module(
         enqueue_run(
             db_session,
             user_id=regular_user.id,
-            spec=spec(tools=["teams_upsert"]),
+            spec=spec(tools=["teams_fetch"]),
             input="hi",
             trigger=MANUAL,
         )

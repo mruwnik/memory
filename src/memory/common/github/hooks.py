@@ -33,6 +33,19 @@ def hook_config(account_id: int, secret: str) -> dict[str, str]:
     }
 
 
+def our_hook(hooks: list[dict[str, Any]], url: str) -> dict[str, Any] | None:
+    # A hook added by hand may carry a trailing slash.
+    return next((h for h in hooks if (h.get("config") or {}).get("url", "").rstrip("/") == url), None)
+
+
+def installed_hooks(repos: list[Any]) -> list[str]:
+    """The hooks URLs where installing for ``repos`` left a hook of ours."""
+    orgs = {r.owner.lower(): r.owner for r in repos if r.webhook_status == "org_hook"}
+    return [org_hooks(o) for o in orgs.values()] + [
+        repo_hooks(r.owner, r.name) for r in repos if r.webhook_status == "installed"
+    ]
+
+
 def repo_hooks(owner: str, repo: str) -> str:
     return f"{GITHUB_API_URL}/repos/{owner}/{repo}/hooks"
 
@@ -66,3 +79,10 @@ class HooksMixin(GithubClientCore):
 
     def delete_hook(self, hooks_url: str, hook_id: int) -> None:
         self.session.delete(f"{hooks_url}/{hook_id}", timeout=30).raise_for_status()
+
+    def delete_our_hook(self, hooks_url: str, url: str) -> bool:
+        """Delete the hook at ``hooks_url`` delivering to ``url``; whether there was one."""
+        ours = our_hook(self.list_hooks(hooks_url), url)
+        if ours:
+            self.delete_hook(hooks_url, ours["id"])
+        return ours is not None

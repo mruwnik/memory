@@ -201,8 +201,18 @@ def test_create_meeting_records_uploader(client: TestClient, user):
     assert call_kwargs["task_kwargs"]["creator_id"] == user.id
 
 
-def test_create_meeting_datetime_serialization(client: TestClient, user):
-    """Test that meeting_date is properly serialized."""
+@pytest.mark.parametrize(
+    "meeting_date, queued",
+    [
+        # No offset: the user's wall clock (Berlin is +02:00 in June).
+        ("2024-06-15T14:30:00", "2024-06-15T12:30:00+00:00"),
+        ("2024-06-15T14:30:00Z", "2024-06-15T14:30:00+00:00"),
+        ("2024-06-15T14:30:00+05:00", "2024-06-15T09:30:00+00:00"),
+    ],
+)
+def test_create_meeting_datetime_serialization(client: TestClient, user, db_session, meeting_date, queued):
+    user.timezone = "Europe/Berlin"
+    db_session.commit()
     with patch("memory.api.meetings.dispatch_job") as mock_dispatch:
         mock_job = type("MockJob", (), {"id": 104, "status": "pending"})()
         mock_dispatch.return_value = type("DispatchResult", (), {
@@ -215,11 +225,9 @@ def test_create_meeting_datetime_serialization(client: TestClient, user):
             "/meetings",
             json={
                 "transcript": "content",
-                "meeting_date": "2024-06-15T14:30:00",
+                "meeting_date": meeting_date,
             },
         )
 
     assert response.status_code == 200
-    call_kwargs = mock_dispatch.call_args.kwargs
-    # Should be ISO format string
-    assert call_kwargs["task_kwargs"]["meeting_date"] == "2024-06-15T14:30:00"
+    assert mock_dispatch.call_args.kwargs["task_kwargs"]["meeting_date"] == queued

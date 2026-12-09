@@ -8,12 +8,12 @@ from typing import Any
 
 from memory.common import discord as discord_utils
 from memory.common.db.connection import make_session
-from memory.common.db.models import EmailAccount
-from memory.common.db.models.slack import SlackUserCredentials
+from memory.common.db.models.slack import SlackChannel, SlackUserCredentials
 from memory.common.discord_data import discord_target_is_channel, get_user_bots
 from memory.common.email_sender import (
     PASSWORD_RESET_HEADER,
     get_account_by_address,
+    get_user_email_accounts,
     prepare_send_config,
     send_email,
 )
@@ -103,43 +103,43 @@ async def send_via_slack_async(params: NotificationParams) -> bool:
         return False
 
     with make_session() as session:
-        credentials = (
-            session.query(SlackUserCredentials)
-            .filter(SlackUserCredentials.user_id == params.user_id)
-            .first()
-        )
-        if not credentials or not credentials.access_token:
-            logger.error(f"No Slack credentials for user {params.user_id}")
-            return False
-        slack_token = credentials.access_token
-        base_url = slack_api_base_url(credentials.slack_app)
+        channel = None if slack_target_is_dm(target) else session.get(SlackChannel, target)
+        query = session.query(SlackUserCredentials).filter(SlackUserCredentials.user_id == params.user_id)
+        if channel is not None:
+            query = query.filter(SlackUserCredentials.workspace_id == channel.workspace_id)
+        workspaces = [
+            (credentials.workspace_id, credentials.access_token, slack_api_base_url(credentials.slack_app))
+            for credentials in query.order_by(SlackUserCredentials.id)
+            if credentials.access_token
+        ]
+    if not workspaces:
+        logger.error(f"No Slack credentials for user {params.user_id}")
+        return False
 
+    # A user id doesn't say which workspace it belongs to, and Slack refuses
+    # ids from another workspace, so each of the user's workspaces is tried.
+    for workspace_id, slack_token, base_url in workspaces:
+        if await post_to_slack(slack_token, base_url, target, message, workspace_id):
+            return True
+    logger.error("Failed to send Slack message to %s", target)
+    return False
+
+
+async def post_to_slack(slack_token: str, base_url: str, target: str, message: str, workspace_id: str) -> bool:
     try:
         if slack_target_is_dm(target):
-            data = await async_slack_call(
-                slack_token, "conversations.open", base_url=base_url, users=target
-            )
+            data = await async_slack_call(slack_token, "conversations.open", base_url=base_url, users=target)
             channel_id = data.get("channel", {}).get("id")
             if not channel_id:
                 raise ValueError(f"Failed to open DM with Slack user {target}")
-            label = f"user {target}"
         else:
             channel_id = target
-            label = f"channel {target}"
-
-        await async_slack_call(
-            slack_token,
-            "chat.postMessage",
-            base_url=base_url,
-            channel=channel_id,
-            text=message,
-        )
-
-        logger.info(f"Slack message sent to {label}")
-        return True
+        await async_slack_call(slack_token, "chat.postMessage", base_url=base_url, channel=channel_id, text=message)
     except Exception:
-        logger.exception("Failed to send Slack message")
+        logger.warning("Slack send to %s through workspace %s failed", target, workspace_id, exc_info=True)
         return False
+    logger.info("Slack message sent to %s", target)
+    return True
 
 
 def send_via_slack(params: NotificationParams) -> bool:
@@ -184,20 +184,16 @@ def send_via_email(params: NotificationParams) -> bool:
     from_address = params.data.get("from_address")
 
     with make_session() as session:
+        # Only mailboxes the user enabled sending from, as for email_send.
         if from_address:
             account = get_account_by_address(session, params.user_id, from_address)
         else:
-            account = (
-                session.query(EmailAccount)
-                .filter(
-                    EmailAccount.user_id == params.user_id,
-                    EmailAccount.active.is_(True),
-                )
-                .first()
+            account = next(
+                (a for a in get_user_email_accounts(session, params.user_id) if a.active), None
             )
 
         if not account:
-            logger.error(f"No email account for user {params.user_id}")
+            logger.error(f"No send-enabled email account for user {params.user_id}")
             return False
 
         config = prepare_send_config(session, account)

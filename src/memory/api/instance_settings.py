@@ -10,7 +10,7 @@ from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException
 from pydantic import BaseModel
 from sqlalchemy.orm import Session
 
-from memory.api.auth import require_scope
+from memory.api.auth import get_interactive_user, require_scope
 from memory.api.MCP.servers import HIDDEN_MCP_SERVERS, check_disabled_servers
 from memory.common import embedding, settings
 from memory.common.celery_app import REINGEST_ALL_EMPTY_SOURCE_ITEMS, app as celery_app
@@ -44,7 +44,8 @@ from memory.common.audit import record_audit
 
 logger = logging.getLogger(__name__)
 
-router = APIRouter(prefix="/api/settings", tags=["settings"])
+# Stored secrets and restarts: a person at the web UI only.
+router = APIRouter(prefix="/api/settings", tags=["settings"], dependencies=[Depends(get_interactive_user)])
 
 
 class SettingView(BaseModel):

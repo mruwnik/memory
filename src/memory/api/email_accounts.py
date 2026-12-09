@@ -5,13 +5,16 @@ from typing import Literal, cast
 
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, EmailStr, Field, model_validator
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from memory.api.auth import (
-    assert_project_membership,
+    assert_can_place,
     get_interactive_user,
+    apply_set_fields,
     get_user_account,
-    resolve_user_filter,
+    list_user_accounts,
+    placement_checked,
 )
 from memory.api.llm_keys import LLMKeyInput, LLMKeyView, apply_llm_key, llm_key_view
 from memory.api.sync_status import SyncStatusResponse, sync_status_fields
@@ -19,6 +22,8 @@ from memory.common.celery_app import SYNC_ACCOUNT
 from memory.common.celery_app import app as celery_app
 from memory.common.db.connection import get_session
 from memory.common.db.models import User
+from memory.common.db.models.events import record_removed
+from memory.common.db.models.source_items import EmailAttachment, MailMessage
 from memory.common.db.models.sources import EmailAccount, GoogleAccount
 from memory.common.ssrf import UnsafeURLError, validate_public_hostname
 from memory.common.scopes import StorableSensitivityLiteral
@@ -274,11 +279,7 @@ def list_accounts(
     db: Session = Depends(get_session),
 ) -> list[EmailAccountResponse]:
     """List email accounts. Admins can view any user's accounts or all accounts."""
-    resolved_user_id = resolve_user_filter(user_id, user, db)
-    query = db.query(EmailAccount)
-    if resolved_user_id is not None:
-        query = query.filter(EmailAccount.user_id == resolved_user_id)
-    accounts = query.all()
+    accounts = list_user_accounts(db, EmailAccount, user_id, user)
     return [account_to_response(account, db, user) for account in accounts]
 
 
@@ -314,8 +315,7 @@ def create_account(
         _validate_imap_settings(data.imap_server, data.imap_port)
         _validate_smtp_settings(data.smtp_server, data.smtp_port)
 
-    # Block non-admins from tagging accounts into projects they aren't in.
-    assert_project_membership(db, user, data.project_id)
+    assert_can_place(db, user, data.project_id, data.sensitivity)
 
     account = EmailAccount(
         user_id=user.id,
@@ -355,8 +355,6 @@ def update_account(
     """Update an email account."""
     account = get_user_account(db, EmailAccount, account_id, user)
 
-    if updates.name is not None:
-        account.name = updates.name
     # Same SSRF / port-allowlist guard as create_account, applied
     # whenever the user changes server/port. We validate against the
     # newly-supplied value, not the row's current state.
@@ -364,19 +362,16 @@ def update_account(
         _validate_imap_settings(updates.imap_server, updates.imap_port)
     if updates.smtp_server is not None or updates.smtp_port is not None:
         _validate_smtp_settings(updates.smtp_server, updates.smtp_port)
-    if updates.imap_server is not None:
-        account.imap_server = updates.imap_server
-    if updates.imap_port is not None:
-        account.imap_port = updates.imap_port
-    if updates.username is not None:
-        account.username = updates.username
-    if updates.password is not None:
-        account.password = updates.password
-    if updates.use_ssl is not None:
-        account.use_ssl = updates.use_ssl
-    if updates.smtp_server is not None:
+    apply_set_fields(
+        account,
+        updates,
+        ("name", "imap_server", "imap_port", "username", "password", "use_ssl",
+         "folders", "tags", "check_interval", "active", "send_enabled"),
+    )
+    # Null clears these, back to the server inferred from IMAP and the standard port.
+    if "smtp_server" in updates.model_fields_set:
         account.smtp_server = updates.smtp_server
-    if updates.smtp_port is not None:
+    if "smtp_port" in updates.model_fields_set:
         account.smtp_port = updates.smtp_port
     if updates.google_account_id is not None:
         # Verify Google account belongs to this user
@@ -384,22 +379,20 @@ def update_account(
             google_account = db.get(GoogleAccount, updates.google_account_id)
             if not google_account or google_account.user_id != user.id:
                 raise HTTPException(status_code=400, detail="Google account not found")
+            # Another Google account is another mailbox: the address follows it.
+            if account.account_type == "gmail" and google_account.email != account.email_address:
+                taken = db.query(EmailAccount.id).filter(
+                    EmailAccount.email_address == google_account.email
+                )
+                if taken.first():
+                    raise HTTPException(status_code=400, detail="Email account already exists")
+                account.email_address = google_account.email
         account.google_account_id = updates.google_account_id
-    if updates.folders is not None:
-        account.folders = updates.folders
-    if updates.tags is not None:
-        account.tags = updates.tags
-    if updates.check_interval is not None:
-        account.check_interval = updates.check_interval
-    if updates.active is not None:
-        account.active = updates.active
-    if updates.send_enabled is not None:
-        account.send_enabled = updates.send_enabled
-    if updates.project_id is not None:
-        assert_project_membership(db, user, updates.project_id)
-        account.project_id = updates.project_id
-    if updates.sensitivity is not None:
-        account.sensitivity = updates.sensitivity
+    with placement_checked(db, user, [[account]]):
+        if "project_id" in updates.model_fields_set:
+            account.project_id = updates.project_id
+        if updates.sensitivity is not None:
+            account.sensitivity = updates.sensitivity
     apply_llm_key(db, user, account, updates.llm_key)
 
     db.commit()
@@ -414,12 +407,13 @@ def delete_account(
     user: User = Depends(get_interactive_user),
     db: Session = Depends(get_session),
 ):
-    """Delete an email account."""
+    """Delete an email account with its mail."""
     account = get_user_account(db, EmailAccount, account_id, user)
-
+    messages = select(MailMessage.id).where(MailMessage.email_account_id == account.id)
+    attachments = select(EmailAttachment.id).where(EmailAttachment.mail_message_id.in_(messages))
+    record_removed(db, db.scalars(messages.union(attachments)).all())
     db.delete(account)
     db.commit()
-
     return {"status": "deleted"}
 
 

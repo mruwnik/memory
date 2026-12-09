@@ -3,7 +3,7 @@ from datetime import timedelta
 import pytest
 
 from memory.agents import subscriptions
-from memory.agents.fire import fire_subscription, trip
+from memory.agents.fire import fire_subscription, trip_now
 from memory.agents.subscriptions import content_version
 from memory.common import settings
 from memory.common.celery_app import FIRE_SUBSCRIPTION, RUN_AGENT, SEND_NOTIFICATION
@@ -330,7 +330,7 @@ def test_an_invalid_spec_trips_the_breaker_and_tells_the_owner(
     assert "reasoning" in subscription.state["tripped"]["reason"]
     [notification] = no_celery_dispatch.call_args_list
     assert notification.args[0] == SEND_NOTIFICATION
-    assert "Agent subscription paused: watcher" in notification.kwargs["args"][2]
+    assert "Subscription paused: t" in notification.kwargs["args"][2]
 
 
 def test_a_deleted_key_trips_rather_than_widening(db_session, admin_user, fake_providers, admin_keys):
@@ -350,9 +350,11 @@ def test_only_the_first_trip_disables_and_notifies(
     add_sending_email(admin_user)
     subscription = setup(db_session, admin_user)
 
-    tripped = [trip(db_session, subscription.id, admin_user, "rate") for _ in range(2)]
+    for _ in range(2):
+        trip_now(db_session, subscription.id, "rate")
 
-    assert tripped == [True, False]
+    db_session.refresh(subscription)
+    assert subscription.enabled is False
     assert [c.args[0] for c in no_celery_dispatch.call_args_list] == [SEND_NOTIFICATION]
 
 

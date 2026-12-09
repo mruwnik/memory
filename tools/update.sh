@@ -176,6 +176,11 @@ if [[ ! -f $STATE && $TARGET == "$PREVIOUS_SHA" ]]; then
     exit 0
 fi
 log "Updating $PREVIOUS -> $REF ($APP_VERSION, $TARGET)"
+check_qdrant_back_to "$TARGET"
+if [[ $QDRANT_BACK == copy ]]; then
+    echo "Going back past Qdrant 1.16 puts back Qdrant's storage from before it, which needs the database from then too: use tools/ops/rollback.sh" >&2
+    exit 1
+fi
 
 wait_for_postgres
 if [[ $DRY_RUN == 0 ]]; then
@@ -209,6 +214,7 @@ run $COMPOSE run --rm --no-deps --entrypoint python worker -m memory.common.sett
 
 log "Stopping app services"
 run $COMPOSE stop "${APP_SERVICES[@]}"
+put_qdrant_back
 wait_for_postgres
 
 if [[ -n $BACKUP && -f $BACKUP ]]; then
@@ -263,6 +269,12 @@ dumps=("$BACKUP_DIR"/postgres-*.dump)
 if (( ${#dumps[@]} > KEEP_BACKUPS )); then
     log "Pruning old backups, keeping the newest $KEEP_BACKUPS"
     rm -f -- "${dumps[@]:0:${#dumps[@]}-KEEP_BACKUPS}"
+fi
+
+# Only a rollback to a release running Qdrant before 1.15 needs it.
+if ! runs_qdrant_before_1_15 "$PREVIOUS_SHA"; then
+    run qdrant_exec rm qdrant -rf /qdrant/snapshots/pre-1.15-storage \
+        || log "Could not remove Qdrant's storage copy from before 1.15 (pre-1.15-storage in the qdrant_snapshots volume)"
 fi
 
 log "Updated to $APP_VERSION. Backup kept at $BACKUP"

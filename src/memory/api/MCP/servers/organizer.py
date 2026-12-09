@@ -9,6 +9,7 @@ from datetime import datetime, timezone
 from typing import Any, Literal
 
 from fastmcp import FastMCP
+from sqlalchemy.exc import IntegrityError
 
 from memory.agents.subscription_input import new_tag, preamble, wrap_fields
 from memory.api.MCP.access import (
@@ -25,6 +26,7 @@ from memory.common.access_control import (
 from memory.common.dates import parse_iso_datetime
 from memory.common.scopes import SCOPE_ORGANIZER, SCOPE_ORGANIZER_WRITE
 from memory.common.calendar import EventDict, get_events_in_range, parse_date_range
+from memory.common.celery_app import REINGEST_ITEM, app as celery_app
 from memory.common.db.connection import make_session
 from memory.common.db.models import CalendarEvent, Task
 from memory.common.db.models.events import item_event
@@ -44,6 +46,7 @@ EVENT_TEXT_FIELDS = frozenset(
 )
 TASK_TEXT_FIELDS = frozenset({"task_title", "tags"})
 JOURNAL_TEXT_FIELDS = frozenset({"content"})
+OPEN_TASK_STATUSES = ("pending", "in_progress")
 
 
 @organizer_mcp.tool(annotations=READ_ONLY)
@@ -56,14 +59,16 @@ async def upcoming(
     user_ids: list[int] | None = None,
 ) -> dict[str, Any]:
     """
-    Get calendar events within a time span.
+    Get calendar events that overlap a time span, including ones already under way.
     Use to check the user's schedule, find meetings, or plan around events.
     Automatically expands recurring events to show all occurrences in the range.
 
     Args:
-        start_date: ISO format start date (e.g., "2024-01-15" or "2024-01-15T09:00:00Z").
-                   Defaults to now if not provided.
-        end_date: ISO format end date. Defaults to start_date + days if not provided.
+        start_date: ISO date or datetime (e.g., "2024-01-15" or "2024-01-15T09:00:00Z").
+                   Defaults to now. A bare date starts that day, and a time without
+                   an offset is read, on the user's timezone.
+        end_date: ISO date or datetime; a bare date includes that whole day.
+                  Defaults to start_date + days.
         days: Number of days from start_date if end_date not specified (default 7, max 365)
         limit: Maximum number of events to return (default 50, max 1000)
         user_ids: If provided, only return events from calendars owned by these users.
@@ -86,7 +91,7 @@ async def upcoming(
     if not is_admin and any(uid != user.id for uid in user_ids or []):
         raise PermissionError("Only admins can view other users' calendars")
 
-    range_start, range_end = parse_date_range(start_date, end_date, days)
+    range_start, range_end = parse_date_range(start_date, end_date, days, tz=user.timezone)
     # Expanding recurring events is CPU-bound and can take a while, so it runs
     # in a thread rather than stalling every other request on this server.
     events = await asyncio.to_thread(
@@ -120,6 +125,7 @@ def events_in_range_for(
             limit,
             user_ids,
             access_filter=access_filter,
+            tz=user.timezone,
         )
 
 
@@ -200,18 +206,18 @@ async def fetch(task_id: int, include_journal: bool = False) -> dict:
 
     Returns:
         {untrusted, success, task, journal_entries?} with the task's id, task_title,
-        due_date, priority, status, recurrence, completed_at and tags, or an error
-        dict if not found. untrusted names the tag of the blocks holding text people
+        due_date, priority, status, recurrence, completed_at and tags. Raises when the
+        task is missing or not readable. untrusted names the tag of the blocks holding text people
         wrote (task titles and tags, journal entry content).
     """
     user = get_mcp_current_user()
     if user is None or user.id is None:
-        return {"error": "Authentication required"}
+        raise PermissionError("Authentication required")
 
     with make_session() as session:
         task = session.get(Task, task_id)
         if not task:
-            return {"error": f"Task {task_id} not found"}
+            raise LookupError(f"Task {task_id} not found")
 
         # Enforce per-task access control — tasks inherit the standard
         # SourceItem access model (project_id / sensitivity / creator_id /
@@ -222,7 +228,7 @@ async def fetch(task_id: int, include_journal: bool = False) -> dict:
             if not user_can_access(user, task, project_roles):
                 # Same error string as "not found" so we don't leak the
                 # existence of the row to a user who can't read it.
-                return {"error": f"Task {task_id} not found"}
+                raise LookupError(f"Task {task_id} not found")
 
         tag = new_tag()
         result: dict[str, Any] = {
@@ -285,6 +291,8 @@ async def create_task(
         tags: List of tags for categorization
 
     Returns: The created task with id, task_title, due_date, priority, status, etc.
+        If the user already has a pending or in-progress task with this title, that
+        task is returned unchanged instead.
     """
     parsed_due_date = parse_iso_datetime(due_date)
     if due_date and parsed_due_date is None:
@@ -294,25 +302,20 @@ async def create_task(
     if user is None or user.id is None:
         raise ValueError("Authentication required")
 
-    # Hash based on title - same title means same task
-    task_sha256 = hashlib.sha256(f"task:{title}".encode()).digest()
+    task_sha256 = task_hash(user.id, title)
 
     with make_session() as session:
-        # Check if task with this title already exists. Note: we return the
-        # existing task to the caller regardless of who created it, but ONLY
-        # if the caller can access it — otherwise we re-raise as a sha256
-        # collision is a side channel for task-title enumeration.
-        existing = session.query(Task).filter(Task.sha256 == task_sha256).first()
-        if existing:
-            if not has_admin_scope(user):
-                project_roles = get_project_roles_by_user_id(user.id, session)
-                if not user_can_access(user, existing, project_roles):
-                    # Don't leak that a colliding title exists in someone
-                    # else's project; behave as if creation failed.
-                    raise ValueError(
-                        "Task with this title already exists or cannot be created"
-                    )
+        existing = (
+            session.query(Task)
+            .filter(Task.sha256 == task_sha256, Task.creator_id == user.id)
+            .first()
+        )
+        if existing and existing.status in OPEN_TASK_STATUSES:
             return task_to_dict(existing)
+        if existing:
+            # A finished task keeps its history but frees its title for the next one
+            existing.sha256 = retired_task_hash(existing)
+            session.flush()
 
         task = Task(
             task_title=title,
@@ -328,6 +331,23 @@ async def create_task(
         session.commit()
         session.refresh(task)
         return task_to_dict(task)
+
+
+def task_hash(user_id: int | None, title: str) -> bytes:
+    """The same title from the same user is the same task; the user is part of
+    the hash so another user's titles neither collide nor show through. NULs
+    keep it apart from the title-only "task:<title>" hashes of older rows."""
+    return hashlib.sha256(f"task\0{user_id}\0{title}".encode()).digest()
+
+
+def retired_task_hash(task: Task) -> bytes:
+    """A closed task's hash once a new task takes its title; its id keeps it unique."""
+    return hashlib.sha256(f"task\0{task.creator_id}\0{task.task_title}\0{task.id}".encode()).digest()
+
+
+def indexed(task: Task) -> tuple:
+    """What the task's chunk text and Qdrant payload are built from."""
+    return (task.task_title, task.due_date, task.priority, task.status, list(task.tags or []))
 
 
 @organizer_mcp.tool()
@@ -346,7 +366,7 @@ async def update_task(
 
     Args:
         task_id: ID of the task to update (required)
-        title: New task title
+        title: New task title; refused if another of the creator's tasks has it
         due_date: New due date in ISO format; null removes it, omit to keep it
         priority: New priority (low, medium, high, urgent); null removes it, omit to keep it
         status: New status (pending, in_progress, done, cancelled)
@@ -379,8 +399,14 @@ async def update_task(
                 "You can only update tasks you created"
             )
 
-        if title is not None:
+        before = indexed(task)
+        if title is not None and title != task.task_title:
+            renamed = task_hash(task.creator_id, title)
+            clash = session.query(Task.id).filter(Task.sha256 == renamed, Task.id != task.id).scalar()
+            if clash:
+                raise ValueError(f"Your task {clash} is already titled {title!r}")
             task.task_title = title
+            task.sha256 = renamed
         if due_date is None:
             task.due_date = None
         elif due_date is not _UNSET:
@@ -401,6 +427,13 @@ async def update_task(
         if tags is not None:
             task.tags = tags
 
-        session.commit()
+        try:
+            session.commit()
+        except IntegrityError:
+            # A concurrent rename took the title between the check above and here.
+            session.rollback()
+            raise ValueError(f"Another task is already titled {title!r}")
+        if indexed(task) != before:
+            celery_app.send_task(REINGEST_ITEM, args=[task.id, task.type])
         session.refresh(task)
         return task_to_dict(task)

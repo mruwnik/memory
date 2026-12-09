@@ -16,6 +16,7 @@ import re
 import secrets
 from datetime import datetime, timedelta, timezone
 from typing import Any, cast
+from urllib.parse import urlsplit
 
 from memory.common import settings
 from memory.common.db.connection import make_session
@@ -178,10 +179,11 @@ def confirm_prompt(bot_id: int, user_id: int) -> str | None:
         if bot.created_by_user_id != user_id:
             logger.warning(f"Discord link code of user {user_id} sent to bot {bot_id} of another user; code spent")
             return None
-        person = user.person.display_name if user.person else user.name or user.email
         minutes = int(CONFIRM_TTL.total_seconds() // 60)
+        # Only what the code's user can't choose: a name or email could pose as anyone.
         return (
-            f"This links this Discord account to Memory login {user.email} ({person}). "
+            f"This links this Discord account to Memory account #{user.id} on {urlsplit(settings.SERVER_URL).netloc}. "
+            "Only confirm a code you made yourself in Memory: whoever made it gets this Discord account. "
             f"Reply `confirm` within {minutes} minutes to finish."
         )
 

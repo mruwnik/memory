@@ -9,7 +9,10 @@ import pytest
 
 from memory.api import email_accounts
 from memory.api.email_accounts import EmailAccountCreate, EmailAccountUpdate
-from memory.common.db.models import EmailAccount, GoogleAccount, HumanUser
+from memory.common.db.models import EmailAccount, GoogleAccount, HumanUser, Project
+from memory.common.db.models.events import ITEM, REMOVED, Event
+from memory.common.db.models.source_items import EmailAttachment, MailMessage
+from tests.conftest import unique_sha256
 
 
 @pytest.fixture(autouse=True)
@@ -420,6 +423,29 @@ def test_update_account_fields(client, user, db_session, field, value):
     assert response.json()[field] == value
 
 
+@pytest.mark.parametrize("field", ["smtp_server", "smtp_port"])
+def test_update_account_clears_smtp_field_sent_as_null(client, user, db_session, field):
+    """Null goes back to the default: the server inferred from IMAP, the standard port."""
+    account = EmailAccount(
+        user_id=user.id,
+        name="Test",
+        email_address="test@example.com",
+        account_type="imap",
+        imap_server="imap.example.com",
+        username="user",
+        password="pass",
+        smtp_server="smtp.example.com",
+        smtp_port=465,
+    )
+    db_session.add(account)
+    db_session.commit()
+
+    response = client.patch(f"/email-accounts/{account.id}", json={field: None})
+
+    assert response.status_code == 200
+    assert response.json()[field] is None
+
+
 def test_update_account_multiple_fields(client, user, db_session):
     """Updating multiple fields at once should work."""
     account = EmailAccount(
@@ -447,6 +473,66 @@ def test_update_account_multiple_fields(client, user, db_session):
     assert data["name"] == "Updated"
     assert data["imap_port"] == 143
     assert data["tags"] == ["updated"]
+
+
+@pytest.mark.parametrize("body, keeps_project", [({"project_id": None}, False), ({"name": "Renamed"}, True)])
+def test_update_account_null_clears_project_and_omitted_keeps_it(client, user, db_session, body, keeps_project):
+    account = EmailAccount(
+        user_id=user.id,
+        name="Work",
+        email_address="test@example.com",
+        account_type="imap",
+        imap_server="imap.example.com",
+        username="user",
+        password="pass",
+        project=Project(title="Acme", state="open"),
+    )
+    db_session.add(account)
+    db_session.commit()
+
+    response = client.patch(f"/email-accounts/{account.id}", json=body)
+
+    assert response.status_code == 200
+    db_session.refresh(account)
+    assert (account.project_id is not None) is keeps_project
+
+
+def add_google(db_session, user, email):
+    google = GoogleAccount(
+        user_id=user.id,
+        name=email,
+        email=email,
+        access_token="token",
+        refresh_token="refresh",
+        token_expires_at=datetime.now(timezone.utc),
+        scopes=["mail"],
+    )
+    db_session.add(google)
+    db_session.flush()
+    return google
+
+
+@pytest.mark.parametrize(
+    "others, status, stored",
+    [([], 200, "b@example.com"), (["b@example.com"], 400, "a@example.com")],
+)
+def test_switching_a_gmail_account_to_another_google_account_moves_its_address(
+    client, user, db_session, others, status, stored
+):
+    a, b = add_google(db_session, user, "a@example.com"), add_google(db_session, user, "b@example.com")
+    account = EmailAccount(
+        user_id=user.id, name="Mail", email_address="a@example.com", account_type="gmail", google_account_id=a.id
+    )
+    taken = [EmailAccount(user_id=user.id, name=o, email_address=o, account_type="imap") for o in others]
+    db_session.add_all([account, *taken])
+    db_session.commit()
+
+    response = client.patch(
+        f"/email-accounts/{account.id}", json={"google_account_id": b.id, "email_address": "forged@example.com"}
+    )
+
+    db_session.refresh(account)
+    assert (response.status_code, account.email_address) == (status, stored)
 
 
 def test_update_account_not_owned(regular_client, user, db_session):
@@ -489,8 +575,8 @@ def test_update_account_not_found(client, user, db_session):
 # Test delete_account
 
 
-def test_delete_account_success(client, user, db_session):
-    """Deleting an owned account should succeed."""
+def test_delete_account_removes_its_mail_with_removed_events(client, user, db_session):
+    # The mail goes by database cascade, which the ORM's removed-event hook never sees.
     account = EmailAccount(
         user_id=user.id,
         name="Test",
@@ -500,18 +586,20 @@ def test_delete_account_success(client, user, db_session):
         username="user",
         password="pass",
     )
-    db_session.add(account)
+    message = MailMessage(sha256=unique_sha256("mail"), email_account=account)
+    attachment = EmailAttachment(sha256=unique_sha256("att"), modality="doc", mail_message=message)
+    db_session.add_all([account, message, attachment])
     db_session.commit()
-    account_id = account.id
+    account_id, item_ids = account.id, {message.id, attachment.id}
+    for obj in (attachment, message, account):
+        db_session.expunge(obj)
 
     response = client.delete(f"/email-accounts/{account_id}")
 
-    assert response.status_code == 200
     assert response.json()["status"] == "deleted"
-
-    # Verify deletion
-    deleted = db_session.query(EmailAccount).filter_by(id=account_id).first()
-    assert deleted is None
+    assert db_session.query(EmailAccount).filter_by(id=account_id).first() is None
+    removed = db_session.query(Event.item_id).filter(Event.kind == ITEM, Event.action == REMOVED)
+    assert {i for (i,) in removed} == item_ids
 
 
 def test_delete_account_not_owned(regular_client, user, db_session):

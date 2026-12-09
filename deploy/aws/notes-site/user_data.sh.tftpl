@@ -6,6 +6,8 @@ chmod 600 /swapfile && mkswap /swapfile && swapon /swapfile
 echo '/swapfile none swap defaults 0 0' >> /etc/fstab
 dnf install -y rsync tar
 curl -fsSL -o /tmp/caddy.tar.gz https://github.com/caddyserver/caddy/releases/download/v2.11.9/caddy_2.11.9_linux_arm64.tar.gz
+# Pinned from the release's caddy_2.11.9_checksums.txt: a replaced asset fails the boot.
+echo "9e5e76d7888542924de2c25353ae87c5f77e2a22c5b1198633cae13688922282e05383d142599205c88d8d80eee5e967d291214d7abce4835329a191b20dd6e0  /tmp/caddy.tar.gz" | sha512sum -c -
 tar -xzf /tmp/caddy.tar.gz -C /usr/local/bin caddy
 useradd --system --home /var/lib/caddy --create-home --shell /sbin/nologin caddy
 install -d -o ec2-user -g ec2-user /srv/site

@@ -23,8 +23,8 @@ from memory.api.MCP.visibility import READ_ONLY, require_scopes, visible_when
 from memory.api.search.filters import escape_like
 from memory.api.search.search import search as search_base
 from memory.api.search.types import SearchConfig, SearchFilters
-from memory.common import extract, settings
-from memory.common.dates import parse_iso_datetime_utc
+from memory.common import settings
+from memory.common.dates import parse_local
 from memory.common.db.connection import make_session
 from memory.common.db.models import CodingProject, Session, SessionSegment
 from memory.common.scopes import SCOPE_READ
@@ -76,7 +76,7 @@ def owned_segment_ids(
         if end_time:
             query = query.filter(
                 or_(
-                    SessionSegment.start_time <= end_time,
+                    SessionSegment.start_time < end_time,
                     SessionSegment.start_time.is_(None),
                 )
             )
@@ -85,10 +85,11 @@ def owned_segment_ids(
         return [row[0] for row in query.all()]
 
 
-def parse_time_arg(value: str | None, name: str) -> datetime | None:
+def parse_time_arg(value: str | None, name: str, tz: str, end: bool = False) -> datetime | None:
+    """``value`` read on the user's clock; a bare date ending a range includes its day."""
     if not value:
         return None
-    parsed = parse_iso_datetime_utc(value)
+    parsed = parse_local(value, tz, whole_day=end)
     if parsed is None:
         raise ValueError(f"Invalid {name}: {value!r} (expected ISO format)")
     return parsed
@@ -115,8 +116,10 @@ async def session_search(
     Args:
         query: Natural language description of what you're looking for.
         project: Substring match on the project directory (e.g. "memory").
-        start_date: Only match segments ending at/after this ISO timestamp.
-        end_date: Only match segments starting at/before this ISO timestamp.
+        start_date: Only match segments ending at/after this ISO date or timestamp.
+        end_date: Only match segments starting before this ISO timestamp, or by the
+            end of this ISO date. Dates, and times without an offset, are on the
+            user's timezone.
         role: Only match segments containing this role: "user" or "assistant".
         limit: Maximum hits to return (default 10, max 50).
 
@@ -129,8 +132,8 @@ async def session_search(
     if not user or user.id is None:
         raise ValueError("Not authenticated")
 
-    start_time = parse_time_arg(start_date, "start_date")
-    end_time = parse_time_arg(end_date, "end_date")
+    start_time = parse_time_arg(start_date, "start_date", user.timezone)
+    end_time = parse_time_arg(end_date, "end_date", user.timezone, end=True)
 
     source_ids = owned_segment_ids(user.id, project, start_time, end_time, role)
     if not source_ids:
@@ -145,7 +148,7 @@ async def session_search(
         limit=max(1, min(limit, 50)), useHyde=False, useQueryAnalysis=False
     )
     results = await search_base(
-        extract.extract_text(query, skip_summary=True),
+        [query],
         modalities={"session"},
         filters=filters,
         config=config,
@@ -245,14 +248,15 @@ async def session_fetch(
         session_id: Session UUID (from session_search or the sessions API).
         start_index: Transcript line index to start from (a hit's
             start_index, or a previous call's next_index).
-        around_time: ISO timestamp; returns a window centered on it
-            (overrides start_index).
+        around_time: ISO timestamp (without an offset, on the user's timezone); returns a window centered on it
+            (overrides start_index). One after the last message returns only the
+            last limit//2 messages.
         limit: Maximum messages to return (default 20, max 100).
 
     Returns:
         {session_id, project, summary, messages: [{index, role, timestamp,
         model, text}], next_index} — next_index is null once the transcript
-        is exhausted.
+        is exhausted. A session whose transcript file is gone is an error.
     """
     user = get_mcp_current_user()
     if not user or user.id is None:
@@ -277,17 +281,18 @@ async def session_fetch(
     transcript_file = (
         settings.SESSIONS_STORAGE_DIR / transcript_path if transcript_path else None
     )
-    if transcript_file and transcript_file.exists():
-        if target := parse_time_arg(around_time, "around_time"):
-            messages = window_around_time(transcript_file, target, limit)
-        else:
-            iterator = claude_sessions.iter_transcript_messages(
-                transcript_file, start_index=max(0, start_index)
-            )
-            for message in iterator:
-                messages.append(message)
-                if len(messages) >= limit:
-                    break
+    if not transcript_file or not transcript_file.exists():
+        raise ValueError("This session's transcript is not stored on this server")
+    if target := parse_time_arg(around_time, "around_time", user.timezone):
+        messages = window_around_time(transcript_file, target, limit)
+    else:
+        iterator = claude_sessions.iter_transcript_messages(
+            transcript_file, start_index=max(0, start_index)
+        )
+        for message in iterator:
+            messages.append(message)
+            if len(messages) >= limit:
+                break
 
     return {
         "session_id": session_id,

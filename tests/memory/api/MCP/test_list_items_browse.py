@@ -421,6 +421,9 @@ async def test_no_connection_breakdown_without_one_connection_kind(
     "kwargs, message",
     [
         ({"embed_statuses": {"DONE"}}, "embed_statuses"),
+        # A typo must not read as "there are none".
+        ({"item_types": {"email_message"}}, r"Unknown item_types \['email_message'\]"),
+        ({"modalities": {"email", "mail"}}, r"Unknown modalities \['email'\]"),
         ({"connection_id": "1"}, "connection_id"),
         (
             {"item_types": {"mail_message", "discord_message"}, "connection_id": "1"},

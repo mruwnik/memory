@@ -1,11 +1,7 @@
 """Redis-backed distributed lock helper.
 
-Centralises the SET-NX-EX + Lua-based check-and-delete release pattern
-that was previously duplicated across worker tasks (email sync, git
-notes, Slack channel sync) — and was drifting: the Slack copy was
-releasing locks via plain ``client.delete()``, with no ownership check,
-which meant a slow worker whose lock had already expired could clobber
-another worker's freshly-acquired lock.
+SET-NX-EX to acquire, and a Lua check-and-delete to release, so a slow worker
+whose lock already expired can't delete another worker's fresh one.
 
 Two surfaces:
 
@@ -72,7 +68,7 @@ class Lock:
     def extend(self) -> bool:
         """Reset the lock's TTL if we still own it."""
         result = self.client.eval(
-            _EXTEND_SCRIPT, 1, self.key, self.token, self.ttl_seconds  # type: ignore[arg-type]
+            _EXTEND_SCRIPT, 1, self.key, self.token, self.ttl_seconds
         )
         return bool(result)
 
@@ -86,7 +82,7 @@ class Lock:
     def release(self) -> bool:
         """Release the lock if we still own it. Returns whether a key was deleted."""
         result = self.client.eval(
-            _RELEASE_SCRIPT, 1, self.key, self.token  # type: ignore[arg-type]
+            _RELEASE_SCRIPT, 1, self.key, self.token
         )
         return bool(result)
 

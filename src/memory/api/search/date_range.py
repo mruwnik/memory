@@ -5,22 +5,25 @@ time, a calendar event's start, a forum post's publication), which is usually
 not when it was ingested: backfills insert months of history at once. The
 range is matched against that per-type event time and resolved to source ids,
 which both the Qdrant and BM25 arms already filter on (the Qdrant payload has
-no indexed timestamp to range over).
+no indexed timestamp to range over). Listing and counting items since/until a
+date use the same event times, so both agree on when an item happened.
 """
 
-from collections.abc import Collection
+from collections.abc import Callable, Collection
 from datetime import date, datetime, time, timedelta, timezone
 
-from sqlalchemy import Float, cast, func, or_, select, union
+from sqlalchemy import Float, and_, cast, func, or_, select
 from sqlalchemy.orm import Session
 
 from memory.common.access_control import AccessFilter, apply_access_filter_to_query
 from memory.common.db.models import (
+    BeeperMessage,
     BlogPost,
     CalendarEvent,
     ChatMessage,
     Comic,
     DiscordMessage,
+    EmailAttachment,
     ForumComment,
     ForumPost,
     GitCommit,
@@ -43,6 +46,7 @@ EVENT_TIMES = {
     MailMessage: MailMessage.__table__.c.sent_at,
     ChatMessage: ChatMessage.__table__.c.sent_at,
     DiscordMessage: DiscordMessage.__table__.c.sent_at,
+    BeeperMessage: BeeperMessage.__table__.c.sent_at,
     SlackMessage: func.to_timestamp(cast(SlackMessage.__table__.c.message_ts, Float)),
     GitCommit: GitCommit.__table__.c.author_date,
     GithubItem: GithubItem.__table__.c.created_at,
@@ -52,6 +56,7 @@ EVENT_TIMES = {
     ForumPost: ForumPost.__table__.c.published_at,
     ForumComment: ForumComment.__table__.c.posted_at,
     GoogleDoc: GoogleDoc.__table__.c.google_modified_at,
+    EmailAttachment: EmailAttachment.__table__.c.created_at,
     CalendarEvent: CalendarEvent.__table__.c.start_time,
     Meeting: Meeting.__table__.c.meeting_date,
     SessionSegment: SessionSegment.__table__.c.start_time,
@@ -87,6 +92,25 @@ def in_range(column, start: datetime | None, end: datetime | None) -> list:
     ]
 
 
+def event_time_clause(compare: Callable):
+    """Source items whose event time (inserted_at without one) satisfies ``compare``.
+    The subqueries don't correlate with the outer query, so they compose with any joins."""
+    dated = [
+        SourceItem.id.in_(
+            select(model.__table__.c.id)
+            .join(SourceItem.__table__, SourceItem.id == model.__table__.c.id)
+            .where(compare(func.coalesce(column, SourceItem.inserted_at)))
+            .correlate(None)
+        )
+        for model, column in EVENT_TIMES.items()
+    ]
+    undated = and_(
+        or_(SourceItem.type.is_(None), SourceItem.type.notin_(INSERTED_AT_TYPES_EXCLUDED)),
+        compare(SourceItem.inserted_at),
+    )
+    return or_(*dated, undated)
+
+
 def source_ids_in_range(
     db: Session,
     start: datetime | None,
@@ -104,18 +128,7 @@ def source_ids_in_range(
     if start is None and end is None:
         raise ValueError("source_ids_in_range needs at least one bound")
 
-    by_event_time = [
-        select(model.__table__.c.id)
-        .join(SourceItem.__table__, SourceItem.id == model.__table__.c.id)
-        .where(*in_range(func.coalesce(column, SourceItem.inserted_at), start, end))
-        for model, column in EVENT_TIMES.items()
-    ]
-    by_inserted_at = select(SourceItem.id).where(
-        or_(SourceItem.type.is_(None), SourceItem.type.notin_(INSERTED_AT_TYPES_EXCLUDED)),
-        *in_range(SourceItem.inserted_at, start, end),
-    )
-    in_window = union(*by_event_time, by_inserted_at).subquery()
-    query = db.query(SourceItem.id).filter(SourceItem.id.in_(select(in_window.c.id)))
+    query = db.query(SourceItem.id).filter(event_time_clause(lambda column: and_(*in_range(column, start, end))))
     if modalities:
         query = query.filter(SourceItem.modality.in_(modalities))
     return [source_id for (source_id,) in apply_access_filter_to_query(query, access_filter)]

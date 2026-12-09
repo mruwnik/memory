@@ -1,5 +1,6 @@
 """Tests for the /ingest/upload endpoint and land_and_dispatch helper."""
 
+import hashlib
 import pathlib
 from typing import Any
 from unittest.mock import MagicMock, patch
@@ -110,6 +111,38 @@ def test_upload_rejects_oversize(client, user, monkeypatch):
     token = _mint(user.id)
     resp = client.post(f"/ingest/upload?token={token}", content=b"way too many bytes")
     assert resp.status_code == 413
+
+
+def test_an_upload_is_stored_byte_for_byte_under_its_hash_and_nothing_else(client, user):
+    body = b"%PDF-1.4 fake"
+    token = _mint(user.id)
+    with patch("memory.api.ingest.dispatch_job", return_value=_make_dispatch_result()) as dispatch:
+        resp = client.put(f"/ingest/upload?token={token}", content=body)
+
+    stored = pathlib.Path(dispatch.call_args.kwargs["task_kwargs"]["file_path"])
+    assert resp.status_code == 200
+    assert stored == settings.MISC_STORAGE_DIR / f"{hashlib.sha256(body).hexdigest()[:12]}_{user.id}_doc.pdf"
+    assert stored.read_bytes() == body
+    assert [p for p in settings.FILE_STORAGE_DIR.rglob("*") if p.is_file()] == [stored]
+
+
+@pytest.mark.parametrize(
+    "caps, dispatch_error, status",
+    [
+        ({"MAX_MISC_UPLOAD_BYTES": 4}, None, 413),  # over its bucket's cap, found after the write
+        ({"MAX_MISC_UPLOAD_BYTES": 4, "MAX_BOOK_UPLOAD_BYTES": 4, "MAX_PHOTO_UPLOAD_BYTES": 4}, None, 413),  # mid-stream
+        ({}, RuntimeError("broker down"), 500),
+    ],
+)
+def test_a_failed_upload_leaves_no_file(client, user, monkeypatch, caps, dispatch_error, status):
+    for name, value in caps.items():
+        monkeypatch.setattr(settings, name, value)
+    token = _mint(user.id)
+    with patch("memory.api.ingest.dispatch_job", side_effect=dispatch_error):
+        resp = client.put(f"/ingest/upload?token={token}", content=b"%PDF-1.4 fake")
+
+    assert resp.status_code == status
+    assert [p for p in settings.FILE_STORAGE_DIR.rglob("*") if p.is_file()] == []
 
 
 def test_upload_expired_token(client, user):

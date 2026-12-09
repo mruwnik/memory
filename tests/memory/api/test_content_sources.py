@@ -61,7 +61,6 @@ def test_upload_book_returns_job_id(client: TestClient, mock_dispatch_job, user,
     data = response.json()
     assert data["job_id"] == 100
     assert data["status"] == "queued"
-    assert data["task_id"] == "celery-task-123"
     assert "test_book.epub" in data["message"]
 
     # Verify dispatch_job was called with correct params
@@ -125,11 +124,12 @@ def test_upload_photo_returns_job_id(client: TestClient, mock_dispatch_job, user
     )
 
 
-def test_upload_photo_invalid_extension(client: TestClient, user):
-    """Test that invalid image types are rejected."""
+@pytest.mark.parametrize("filename", ["test.pdf", "IMG_1234.HEIC", "photo.heif"])
+def test_upload_photo_invalid_extension(client: TestClient, user, filename):
+    """Types the image decoder can't open are refused, HEIC/HEIF included."""
     response = client.post(
         "/photos/upload",
-        files={"file": ("test.pdf", BytesIO(b"not an image"), "application/pdf")},
+        files={"file": (filename, BytesIO(b"not an image"), "application/octet-stream")},
     )
 
     assert response.status_code == 400
@@ -156,6 +156,23 @@ def test_upload_report_admin_can_set_allow_scripts(
     assert call_kwargs["task_kwargs"]["allow_scripts"] is True
 
 
+@pytest.mark.parametrize(
+    "html, status",
+    [
+        (b"<p>" + b"x" * 40 + b"</p>", 413),
+        # Script and style bodies are never parsed into a tree, so they don't count.
+        (b"<p>x</p><script>" + b"x" * 400 + b"</script>", 200),
+    ],
+)
+def test_upload_report_refuses_more_markup_than_the_worker_parses(
+    client: TestClient, mock_dispatch_job, user, tmp_path, html, status
+):
+    with patch.object(settings, "MAX_REPORT_MARKUP_CHARS", 30):
+        response = client.post("/reports/upload", files={"file": ("big.html", BytesIO(html), "text/html")})
+
+    assert (response.status_code, mock_dispatch_job.called) == (status, status == 200)
+
+
 def test_upload_report_non_admin_rejected_with_allow_scripts(
     regular_client: TestClient, mock_dispatch_job, user, tmp_path
 ):
@@ -174,38 +191,27 @@ def test_upload_report_non_admin_rejected_with_allow_scripts(
     mock_dispatch_job.assert_not_called()
 
 
-def test_upload_report_non_admin_default_allow_scripts_false(
-    regular_client: TestClient, mock_dispatch_job, user, tmp_path
+@pytest.mark.parametrize(
+    "client_fixture, data, forwarded",
+    [
+        # An admin's re-upload keeps what it leaves out.
+        ("client", {}, (None, None)),
+        # A non-admin's upload turns scripts and connect URLs off, whatever the report had.
+        ("regular_client", {}, (False, [])),
+        ("regular_client", {"allowed_connect_urls": "https://attacker.example.com"}, (False, [])),
+    ],
+)
+def test_upload_report_forwards_scripts_and_connect_urls(
+    request, mock_dispatch_job, user, tmp_path, client_fixture, data, forwarded
 ):
-    """Non-admin upload without allow_scripts works and persists allow_scripts=False."""
-    html = b"<html><body><h1>plain</h1></body></html>"
-
-    response = regular_client.post(
+    response = request.getfixturevalue(client_fixture).post(
         "/reports/upload",
-        files={"file": ("plain.html", BytesIO(html), "text/html")},
+        files={"file": ("plain.html", BytesIO(b"<html><body>x</body></html>"), "text/html")},
+        data=data,
     )
 
-    assert response.status_code == 200
-    call_kwargs = mock_dispatch_job.call_args.kwargs
-    assert call_kwargs["task_kwargs"]["allow_scripts"] is False
-
-
-def test_upload_report_non_admin_allowed_connect_urls_dropped(
-    regular_client: TestClient, mock_dispatch_job, user, tmp_path
-):
-    """Non-admin's allowed_connect_urls is dropped (defense in depth)."""
-    html = b"<html><body>x</body></html>"
-
-    response = regular_client.post(
-        "/reports/upload",
-        files={"file": ("plain.html", BytesIO(html), "text/html")},
-        data={"allowed_connect_urls": "https://attacker.example.com,https://evil.test"},
-    )
-
-    assert response.status_code == 200
-    call_kwargs = mock_dispatch_job.call_args.kwargs
-    # allowed_connect_urls becomes None (empty list parses to None in upload_report)
-    assert call_kwargs["task_kwargs"]["allowed_connect_urls"] is None
+    kwargs = mock_dispatch_job.call_args.kwargs["task_kwargs"]
+    assert (response.status_code, (kwargs["allow_scripts"], kwargs["allowed_connect_urls"])) == (200, forwarded)
 
 
 def test_upload_report_admin_can_set_allowed_connect_urls(
@@ -342,6 +348,42 @@ def test_upload_report_overwrite_names_the_checked_report(
     assert mock_dispatch_job.call_args.kwargs["task_kwargs"]["existing_report_id"] == report.id
 
 
+# ====== Photo listing ======
+
+
+@pytest.mark.parametrize(
+    "query, expected",
+    [
+        ("limit=2", ["mine-1", "mine-2"]),
+        ("limit=2&offset=2", ["mine-3"]),
+        ("limit=1&offset=3", []),
+    ],
+)
+def test_list_photos_pages_through_the_callers_photos_only(
+    member_client: TestClient, db_session, user, other_user, query, expected
+):
+    # Someone else's newer photos must not crowd the caller's out of a page.
+    dated = [(other_user, f"theirs-{n}", 2026) for n in range(1, 8)] + [
+        (user, f"mine-{n}", 2025 - n) for n in range(1, 4)
+    ]
+    db_session.add_all(
+        Photo(
+            sha256=name.encode(),
+            modality="photo",
+            filename=f"photos/{name}.jpg",
+            creator_id=owner.id,
+            exif_taken_at=datetime(year, 1, 1, tzinfo=timezone.utc),
+        )
+        for owner, name, year in dated
+    )
+    db_session.commit()
+
+    response = member_client.get(f"/photos?{query}")
+
+    assert response.status_code == 200
+    assert [p["filename"] for p in response.json()] == [f"{name}.jpg" for name in expected]
+
+
 # ====== Photo delete needs delete rights ======
 
 
@@ -383,6 +425,22 @@ def test_delete_photo_by_creator_or_admin(request, db_session, client_fixture, o
     assert db_session.get(Photo, photo_id) is None
 
 
+def test_delete_photo_keeps_the_photo_when_the_vector_store_refuses(
+    member_client: TestClient, db_session, user
+):
+    photo_id = stored_photo(db_session, user.id)
+
+    with patch(
+        "memory.api.content_sources.clear_item_chunks", side_effect=IOError("refused")
+    ):
+        response = member_client.delete(f"/photos/{photo_id}")
+
+    assert response.status_code == 503
+    assert response.json()["detail"] == "vector store unavailable, try again"
+    db_session.expire_all()
+    assert db_session.get(Photo, photo_id) is not None
+
+
 # ====== Forum sync — admin-gated, rate-limited, max_items capped ======
 
 
@@ -407,7 +465,6 @@ def test_forum_sync_rejects_non_admin(regular_client: TestClient):
             json={"min_karma": 10, "limit": 50, "max_items": 1000},
         )
     assert response.status_code == 403
-    assert "admin" in response.json()["detail"].lower()
     mock_celery.send_task.assert_not_called()
 
 

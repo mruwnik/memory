@@ -3,7 +3,7 @@
 The destination bucket is decided by inspecting the actual bytes, not by
 trusting the caller's declared MIME type — a file mislabelled as an ebook (or
 a PDF mislabelled as epub) would otherwise be ingested as the wrong kind of
-item. Routing therefore happens once the bytes are in hand (in
+item. Routing therefore happens once the upload is on disk (in
 ``land_and_dispatch``); the upload-URL mint path, which has no bytes yet, just
 uses ``max_ingest_bytes()`` as the read cap and routes when the bytes arrive.
 
@@ -13,9 +13,9 @@ Rules, in order:
   3. anything else, PDFs included                         -> MiscDoc
 """
 
-import io
 import pathlib
 from dataclasses import dataclass
+from typing import IO
 
 from PIL import Image
 
@@ -57,8 +57,8 @@ def normalize_mime(mime: str) -> str:
     return (mime or "").split(";", 1)[0].strip().lower()
 
 
-def is_image_bytes(content: bytes) -> bool:
-    """True if PIL can decode the bytes as an image.
+def is_image_file(source: pathlib.Path | IO[bytes]) -> bool:
+    """True if PIL can decode the file as an image.
 
     An oversized image (decompression bomb) is still an image: report it as
     one so it routes to the Photo task rather than falling through to the book
@@ -66,7 +66,7 @@ def is_image_bytes(content: bytes) -> bool:
     of OOM-ing the worker).
     """
     try:
-        with open_image(io.BytesIO(content)) as im:
+        with open_image(source) as im:
             im.verify()
         return True
     except Image.DecompressionBombError:
@@ -98,15 +98,21 @@ def is_ebook_bytes(content: bytes) -> bool:
     return is_epub(content) or palmdb_signature(content) == MOBI_SIGNATURE
 
 
-def detect_bucket(declared_type: str, content: bytes) -> BucketSpec:
-    """Pick the ingestion bucket by inspecting ``content``.
+# Enough for an EPUB's mimetype entry and a PalmDB type field.
+HEADER_BYTES = 128
+
+
+def detect_bucket(declared_type: str, path: pathlib.Path) -> BucketSpec:
+    """Pick the ingestion bucket by inspecting the file at ``path``.
 
     ``declared_type`` only fast-paths the image case (and is later stored as
     the MiscDoc mime); it never forces book/misc routing.
     """
-    if normalize_mime(declared_type).startswith("image/") or is_image_bytes(content):
+    if normalize_mime(declared_type).startswith("image/") or is_image_file(path):
         return image_spec()
-    if is_ebook_bytes(content):
+    with path.open("rb") as f:
+        head = f.read(HEADER_BYTES)
+    if is_ebook_bytes(head):
         return book_spec()
     return misc_spec()
 

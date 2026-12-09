@@ -10,6 +10,7 @@ import {
   Cell,
 } from 'recharts'
 import type { MetricSummaryItem } from '@/hooks/useMetrics'
+import { AXIS_STYLE, ChartFigure } from '@/components/shared/ChartFigure'
 
 interface TaskDurationChartProps {
   data: MetricSummaryItem[]
@@ -43,6 +44,9 @@ export const TaskDurationChart: React.FC<TaskDurationChartProps> = ({ data }) =>
   }
 
   return (
+    <ChartFigure label="Average duration of the slowest tasks, as bars coloured by success rate."
+      columns={['Task', 'Avg duration', 'Calls', 'Success']}
+      rows={chartData.map(t => [t.name, `${t.avgDuration}ms`, t.count, `${t.successRate}%`])}>
     <ResponsiveContainer width="100%" height={300}>
       <BarChart
         data={chartData}
@@ -52,15 +56,14 @@ export const TaskDurationChart: React.FC<TaskDurationChartProps> = ({ data }) =>
         <CartesianGrid strokeDasharray="3 3" stroke="#e2e8f0" />
         <XAxis
           type="number"
-          tick={{ fontSize: 12 }}
-          stroke="#718096"
+          {...AXIS_STYLE}
           tickFormatter={(value) => `${value}ms`}
         />
         <YAxis
           type="category"
           dataKey="shortName"
-          tick={{ fontSize: 11 }}
-          stroke="#718096"
+          stroke={AXIS_STYLE.stroke}
+          tick={{ ...AXIS_STYLE.tick, fontSize: 11 }}
           width={90}
         />
         <Tooltip
@@ -94,6 +97,7 @@ export const TaskDurationChart: React.FC<TaskDurationChartProps> = ({ data }) =>
         </Bar>
       </BarChart>
     </ResponsiveContainer>
+    </ChartFigure>
   )
 }
 

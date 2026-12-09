@@ -175,7 +175,9 @@ def test_walk_window_respects_max_pages():
 def test_fireflies_walk_full_path_paginates(
     db_session, transcript_account, patch_send_task
 ):
-    """The walk paginates until a partial page."""
+    """The walk paginates until a partial page, with no DB transaction open
+    across the Fireflies calls: Postgres kills one idle for a minute."""
+    in_transaction = []
     page_size = transcripts.DEFAULT_PAGE_LIMIT
     pages = [
         [
@@ -188,9 +190,12 @@ def test_fireflies_walk_full_path_paginates(
         ],
     ]
     fake_client = MagicMock()
-    fake_client.list_transcripts.side_effect = lambda **kw: pages.pop(0) if pages else []
-    fake_client.get_transcript.side_effect = lambda mid: _build_full_transcript(
-        mid, "2026-04-15T00:00:00.000Z"
+    fake_client.list_transcripts.side_effect = lambda **kw: (
+        in_transaction.append(db_session.in_transaction()) or (pages.pop(0) if pages else [])
+    )
+    fake_client.get_transcript.side_effect = lambda mid: (
+        in_transaction.append(db_session.in_transaction())
+        or _build_full_transcript(mid, "2026-04-15T00:00:00.000Z")
     )
 
     with patch(
@@ -204,6 +209,7 @@ def test_fireflies_walk_full_path_paginates(
 
     assert count == page_size + 5
     assert fake_client.list_transcripts.call_count == 2
+    assert set(in_transaction) == {False}
 
 
 def test_fireflies_walk_skips_known_external_ids(
@@ -318,17 +324,21 @@ def test_walk_tasks_walk_back_their_lookback(
     db_session, transcript_account, patch_session, patch_send_task, monkeypatch, task, lookback_days
 ):
     monkeypatch.setattr(transcripts.settings, "TRANSCRIPTS_RESCAN_LOOKBACK_DAYS", 30)
+    in_transaction = []
     fake_client = MagicMock()
-    fake_client.list_transcripts.return_value = []
+    fake_client.list_transcripts.side_effect = lambda **kw: in_transaction.append(db_session.in_transaction()) or []
+    account_id = transcript_account.id
+    db_session.expire_all()  # so the task loads the account, as a worker's fresh session does
     with patch(
         "memory.workers.tasks.transcripts.FirefliesClient", return_value=fake_client
     ):
-        result = getattr(transcripts, task)(transcript_account.id)
+        result = getattr(transcripts, task)(account_id)
 
     assert result["status"] == "completed"
     floor = fake_client.list_transcripts.call_args.kwargs["from_date"]
     expected = datetime.now(timezone.utc) - timedelta(days=lookback_days)
     assert abs(floor - expected) < timedelta(minutes=1)
+    assert in_transaction == [False]
 
 
 def test_sync_transcript_account_skips_inactive(

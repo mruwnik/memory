@@ -99,18 +99,34 @@ def caller_can_see_discord_channel(
     return visible_channels(db, caller).filter(DiscordChannel.id == channel.id).first() is not None
 
 
+NAMED_CHANNEL_TYPES = ("text", "news")
+MAX_NAME_MATCHES = 5
+
+
 def find_visible_channel(
     db: DBSession, caller: UserLike, channel_id: str | None, channel_name: str | None
 ) -> DiscordChannel:
     """The caller-visible channel with this id (else name), or ValueError."""
     query = visible_channels(db, caller)
     if channel_id is not None:
-        channel = query.filter(DiscordChannel.id == int(channel_id)).first()
+        channels = query.filter(DiscordChannel.id == int(channel_id)).all()
     else:
-        channel = query.filter(DiscordChannel.name == channel_name).first()
-    if channel is None:
+        # Any member may name a thread, and DMs are named after their peer.
+        channels = (
+            query.filter(
+                DiscordChannel.name == channel_name,
+                DiscordChannel.channel_type.in_(NAMED_CHANNEL_TYPES),
+            )
+            .order_by(DiscordChannel.id)
+            .limit(MAX_NAME_MATCHES)
+            .all()
+        )
+    if not channels:
         raise ValueError(f"Discord channel '{channel_id or channel_name}' not found or not accessible")
-    return channel
+    if len(channels) > 1:
+        ids = ", ".join(str(c.id) for c in channels)
+        raise ValueError(f"Several Discord channels are named '{channel_name}' ({ids}); give the channel id")
+    return channels[0]
 
 
 def get_user_bots(session: DBSession, user_id: int) -> list[DiscordBot]:

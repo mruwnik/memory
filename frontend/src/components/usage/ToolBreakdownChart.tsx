@@ -11,6 +11,7 @@ import {
 } from 'recharts'
 import { ToolUsageResponse, ToolCallStats } from '@/hooks/useUsage'
 import { EmptyState, Select } from '@/components/shared/ui'
+import { AXIS_STYLE, ChartFigure } from '@/components/shared/ChartFigure'
 
 type MetricType = 'total' | 'median' | 'p75' | 'p90' | 'p99' | 'min' | 'max'
 
@@ -79,6 +80,9 @@ export const ToolBreakdownChart: React.FC<ToolBreakdownChartProps> = ({ data }) 
           ))}
         </Select>
       </div>
+      <ChartFigure label={`${metricLabels[metric]} by tool for the top ${chartData.length} tools, as bars.`}
+        columns={['Tool', metricLabels[metric], 'Calls', 'Total tokens']}
+        rows={chartData.map(d => [d.fullName, Math.round(d.value).toLocaleString(), d.call_count, d.total_tokens.toLocaleString()])}>
       <ResponsiveContainer width="100%" height={Math.max(250, chartData.length * 32)}>
       <BarChart
         data={chartData}
@@ -88,16 +92,15 @@ export const ToolBreakdownChart: React.FC<ToolBreakdownChartProps> = ({ data }) 
         <CartesianGrid strokeDasharray="3 3" stroke="#e2e8f0" horizontal={false} />
         <XAxis
           type="number"
-          tick={{ fontSize: 12 }}
-          stroke="#94a3b8"
+          {...AXIS_STYLE}
           tickFormatter={formatNumber}
           domain={[0, maxValue * 1.1]}
         />
         <YAxis
           type="category"
           dataKey="tool"
-          tick={{ fontSize: 11 }}
-          stroke="#94a3b8"
+          stroke={AXIS_STYLE.stroke}
+          tick={{ ...AXIS_STYLE.tick, fontSize: 11 }}
           width={95}
         />
         <Tooltip
@@ -142,6 +145,7 @@ export const ToolBreakdownChart: React.FC<ToolBreakdownChartProps> = ({ data }) 
         </Bar>
       </BarChart>
       </ResponsiveContainer>
+      </ChartFigure>
     </div>
   )
 }

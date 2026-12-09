@@ -1,7 +1,8 @@
-import { describe, it, expect, beforeEach } from 'vitest'
+import { describe, it, expect, beforeEach, afterEach } from 'vitest'
 import { screen, waitFor, within } from '@testing-library/react'
 import { renderWithRouter, mockFetchRoutes, setAuthCookies, clearCookies } from '@/test/utils'
 import { CalendarPanel } from './CalendarPanel'
+import { resetUserTimezone } from '@/utils/timezones'
 
 const authMe = { json: { user_id: 1, name: 'A', email: 'a@b.c', user_type: 'human', scopes: ['*'] } }
 
@@ -45,6 +46,10 @@ const routes = (accounts: unknown[] = [], events: unknown[] = []) => ({
   __default: { json: {} },
 })
 
+const denied = (tool: string) => ({
+  json: { jsonrpc: '2.0', id: 1, result: { isError: true, content: [{ text: `Access denied: ${tool}` }] } },
+})
+
 const field = (container: HTMLElement, labelText: string | RegExp): HTMLElement => {
   const label = within(container).getByText(labelText, { selector: 'label' })
   const control = (label.parentElement as HTMLElement).querySelector('input, select, textarea')
@@ -71,6 +76,19 @@ describe('CalendarPanel load states', () => {
     await waitFor(() => expect(screen.getByText('My CalDAV')).toBeInTheDocument())
     expect(screen.getByText('CalDAV: https://dav.example.com/cal/')).toBeInTheDocument()
     expect(screen.getByText('No events found in the last 30 or next 90 days')).toBeInTheDocument()
+  })
+
+  it.each(['organizer_upcoming', 'projects_list_all'])('lists accounts and offers adding one when %s is refused', async tool => {
+    mockFetchRoutes({ ...routes([caldavAccount]), [`/mcp/${tool}`]: denied(tool) })
+    renderWithRouter(<CalendarPanel />)
+    await waitFor(() => expect(screen.getByText('My CalDAV')).toBeInTheDocument())
+    expect(screen.getByRole('button', { name: 'Add calendar' })).toBeInTheDocument()
+  })
+
+  it('shows a failed project load rather than offering no projects', async () => {
+    mockFetchRoutes({ ...routes([caldavAccount]), '/mcp/projects_list_all': { status: 500, json: {} } })
+    renderWithRouter(<CalendarPanel />)
+    expect(await screen.findByText(/projects_list_all failed \(500\)/)).toBeInTheDocument()
   })
 
   it('renders an error state when the list fetch fails', async () => {
@@ -101,6 +119,47 @@ describe('CalendarPanel load states', () => {
     await user.click(calendarToggle)
     await waitFor(() => expect(screen.getByText('Standup')).toBeVisible())
     expect(screen.getByText('Zoom')).toBeInTheDocument()
+  })
+})
+
+it('says when the event preview was cut, rather than that an account has no events', async () => {
+  const events = Array.from({ length: 500 }, (_, i) => ({
+    id: i, event_title: `Event ${i}`, start_time: '2030-01-01T09:00:00Z', end_time: null, all_day: false, location: null,
+    calendar_name: 'Busy', recurrence_rule: null, calendar_account_id: 3, attendees: null, meeting_link: null,
+  }))
+  mockFetchRoutes(routes([caldavAccount], events))
+  renderWithRouter(<CalendarPanel />)
+  expect(await screen.findByText(/Showing the first 500 events/)).toBeInTheDocument()
+  expect(screen.getByText(/None of the first 500 events/)).toBeInTheDocument()
+  expect(screen.queryByText(/No events found/)).not.toBeInTheDocument()
+})
+
+describe('CalendarPanel event dates', () => {
+  afterEach(() => resetUserTimezone())
+
+  it('shows an all-day event on its own date west of UTC', async () => {
+    const holiday = {
+      id: 12,
+      event_title: 'Holiday',
+      start_time: '2030-12-25T00:00:00+00:00',
+      end_time: '2030-12-26T00:00:00+00:00',
+      all_day: true,
+      location: null,
+      calendar_name: 'Work',
+      recurrence_rule: null,
+      calendar_account_id: 2,
+      attendees: null,
+      meeting_link: null,
+    }
+    mockFetchRoutes({
+      ...routes([caldavAccount], [holiday]),
+      '/auth/me': { json: { ...authMe.json, timezone: 'America/New_York' } },
+    })
+    const { user } = renderWithRouter(<CalendarPanel />)
+    await user.click(await screen.findByText('Work'))
+
+    expect(await screen.findByText(/Dec 25, 2030/)).toBeInTheDocument()
+    expect(screen.queryByText(/Dec 24, 2030/)).not.toBeInTheDocument()
   })
 })
 
@@ -146,9 +205,52 @@ describe('CalendarPanel create flow', () => {
     await user.selectOptions(field(dialog, 'Calendar type'), 'google')
     expect(within(dialog).getByText('cal@gmail.com')).toBeInTheDocument()
   })
+
+  it('points to where Google accounts are connected, and cannot save without one', async () => {
+    mockFetchRoutes({ ...routes([]), '/google-drive/accounts': { json: [] } })
+    const { user } = renderWithRouter(<CalendarPanel />)
+    await user.click((await screen.findAllByRole('button', { name: 'Add calendar' }))[0])
+    const dialog = await screen.findByRole('dialog')
+    await user.selectOptions(field(dialog, 'Calendar type'), 'google')
+    expect(within(dialog).getByRole('link', { name: /Connect a Google account/ })).toHaveAttribute('href', '/sources')
+    expect(within(dialog).getByRole('button', { name: 'Save' })).toBeDisabled()
+  })
 })
 
 describe('CalendarPanel mutate flows', () => {
+  it('keeps the list when a reload after an action fails', async () => {
+    const table: Record<string, { status?: number; json: unknown }> = { '/calendar-accounts/2': { json: {} }, ...routes([caldavAccount]) }
+    mockFetchRoutes(table)
+    const { user } = renderWithRouter(<CalendarPanel />)
+    await screen.findByText('My CalDAV')
+    table['/calendar-accounts'] = { status: 500, json: { detail: 'db down' } }
+
+    await user.click(screen.getByRole('button', { name: 'Pause' }))
+
+    expect(await screen.findByText(/Couldn't refresh the calendar accounts/)).toBeInTheDocument()
+    expect(screen.getByText('My CalDAV')).toBeInTheDocument()
+  })
+
+  it('clears the project by sending null', async () => {
+    const fetchMock = mockFetchRoutes({
+      ...routes([{ ...caldavAccount, project_id: 7 }]),
+      '/mcp/projects_list_all': mcp({ projects: [{ id: 7, title: 'Acme' }], count: 1 }),
+    })
+    const { user } = renderWithRouter(<CalendarPanel />, { modules: new Set(['teams']) })
+    await waitFor(() => expect(screen.getByText('My CalDAV')).toBeInTheDocument())
+    await user.click(screen.getByRole('button', { name: 'Edit' }))
+    const dialog = await screen.findByRole('dialog')
+    await waitFor(() => expect(within(field(dialog, 'Project')).getByRole('option', { name: /Acme/ })).toBeInTheDocument())
+    await user.selectOptions(field(dialog, 'Project'), '')
+    await user.click(within(dialog).getByRole('button', { name: 'Save' }))
+    await waitFor(() => {
+      const patch = fetchMock.mock.calls.find(
+        ([url, init]) => String(url).includes('/calendar-accounts/2') && (init as RequestInit)?.method === 'PATCH',
+      )
+      expect(JSON.parse((patch![1] as RequestInit).body as string)).toHaveProperty('project_id', null)
+    })
+  })
+
   it('pauses an account with a PATCH', async () => {
     const mock = mockFetchRoutes(routes([caldavAccount]))
     const { user } = renderWithRouter(<CalendarPanel />)

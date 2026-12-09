@@ -1,33 +1,10 @@
 import { FilterInput } from './FilterInput'
-import { CollectionMetadata, SchemaArg } from '@/types/mcp'
+import { CollectionMetadata } from '@/types/mcp'
+import { Fields, getCommonFields, getModalityFields } from './filterFields'
 import { Disclosure, Field } from '@/components/shared/ui'
-
-type Fields = [string, SchemaArg][]
 
 const formatFieldLabel = (field: string): string =>
     field.replace(/_/g, ' ').replace(/^\w/, l => l.toUpperCase())
-
-// Tags have their own pickers in the search form.
-const TAG_FILTERS = new Set(['tags', 'exclude_tags'])
-const filtersOf = (metadata: CollectionMetadata): Fields =>
-    Object.entries(metadata.filters).filter(([name]) => !TAG_FILTERS.has(name))
-
-// With a single collection every filter is shared, which says nothing; keep them under that collection.
-const getCommonFields = (schemas: Record<string, CollectionMetadata>): Fields => {
-    const [first, ...rest] = Object.values(schemas)
-    if (!rest.length) return []
-    return filtersOf(first).filter(([name]) => rest.every(metadata => name in metadata.filters))
-}
-
-const getModalityFields = (schemas: Record<string, CollectionMetadata>, selectedModalities: string[], common: Fields): Record<string, Fields> => {
-    const commonNames = new Set(common.map(([name]) => name))
-    return Object.fromEntries(
-        selectedModalities
-            .filter(modality => schemas[modality])
-            .map(modality => [modality, filtersOf(schemas[modality]).filter(([name]) => !commonNames.has(name))] as const)
-            .filter(([, fields]) => fields.length > 0)
-    )
-}
 
 interface DynamicFiltersProps {
     schemas: Record<string, CollectionMetadata>

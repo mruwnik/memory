@@ -10,13 +10,15 @@ from typing import cast
 import pytest
 from celery.backends.database.models import Task as CeleryTaskMeta
 from PIL import Image
-from sqlalchemy import insert, text, update
+from sqlalchemy import insert, select, text, update
 from sqlalchemy.orm import Session
 
 from memory.common import qdrant as qd
 from memory.common.jobs import LOST_JOB_ERROR
+from memory.common.people import find_or_create_person
 from memory.common.redis_lock import distributed_lock
 from memory.common import settings
+from memory.parsers.email import parse_email_message
 from memory.common.db.models import (
     ACCESS_CONTROLLED_SOURCE_MODELS,
     Chunk,
@@ -31,7 +33,10 @@ from memory.common.db.models import (
     ForumPost,
     BlogPost,
     EmailAccount,
+    GithubIssue,
+    GithubItem,
     Meeting,
+    Person,
     Project,
     Task,
     TranscriptAccount,
@@ -40,12 +45,15 @@ from memory.workers.tasks.maintenance import (
     backfill_search_vectors,
     clean_collection,
     clean_mail_headers,
+    reparse_mail_bodies,
+    link_mail_senders,
     delete_orphaned_source_items,
     reingest_chunk,
     check_batch,
     reingest_missing_chunks,
     reingest_item,
     reingest_empty_source_items,
+    reingest_all_empty_source_items,
     update_metadata_for_item,
     update_metadata_for_source_items,
     update_source_access_control,
@@ -248,7 +256,7 @@ def test_reingest_chunk_unsupported_collection(db_session, qdrant, source):
 
 
 def test_check_batch_empty(db_session, qdrant):
-    assert check_batch([]) == {}
+    assert check_batch(db_session, []) == {}
 
 
 @pytest.mark.transactional_db
@@ -256,15 +264,15 @@ def test_check_batch(db_session, qdrant):
     modalities = ["text", "photo", "mail"]
     chunks = [
         Chunk(
-            id=f"00000000-0000-0000-0000-0000000000{i:02d}",
-            source=SourceItem(modality=modality, sha256=f"123{i}".encode()),
+            id=f"00000000-0000-0000-0000-00000000{m}0{i:02d}",
+            source=SourceItem(modality=modality, sha256=f"123{m}{i}".encode()),
             content="Test content",
             file_paths=None,
             embedding_model="test-model",
             collection_name=modality,
             checked_at=datetime(2025, 1, 1),
         )
-        for modality in modalities
+        for m, modality in enumerate(modalities, start=1)
         for i in range(5)
     ]
     db_session.add_all(chunks)
@@ -278,16 +286,16 @@ def test_check_batch(db_session, qdrant):
         qd.upsert_vectors(qdrant, chunk.source.modality, [str(chunk.id)], [[1] * 1024])
 
     with patch.object(reingest_chunk, "delay") as mock_reingest:
-        stats = check_batch(chunks)
+        stats = check_batch(db_session, chunks)
 
     assert mock_reingest.call_args_list == [
-        call("00000000-0000-0000-0000-000000000001", "text"),
-        call("00000000-0000-0000-0000-000000000003", "text"),
-        call("00000000-0000-0000-0000-000000000000", "photo"),
-        call("00000000-0000-0000-0000-000000000002", "photo"),
-        call("00000000-0000-0000-0000-000000000004", "photo"),
-        call("00000000-0000-0000-0000-000000000001", "mail"),
-        call("00000000-0000-0000-0000-000000000003", "mail"),
+        call("00000000-0000-0000-0000-000000001001", "text"),
+        call("00000000-0000-0000-0000-000000001003", "text"),
+        call("00000000-0000-0000-0000-000000002000", "photo"),
+        call("00000000-0000-0000-0000-000000002002", "photo"),
+        call("00000000-0000-0000-0000-000000002004", "photo"),
+        call("00000000-0000-0000-0000-000000003001", "mail"),
+        call("00000000-0000-0000-0000-000000003003", "mail"),
     ]
     assert stats == {
         "mail": {"correct": 3, "missing": 2, "total": 5},
@@ -298,9 +306,9 @@ def test_check_batch(db_session, qdrant):
     # check_batch updates checked_at for *every* chunk it inspects (not only
     # the ones that were found in qdrant) so a chunk waiting in the reingest
     # queue isn't re-dispatched on the next hourly run.
-    for chunk in chunks:
-        assert chunk.checked_at is not None
-        assert chunk.checked_at.isoformat() > start_time.isoformat()
+    checked = db_session.scalars(select(Chunk.checked_at)).all()
+    assert len(checked) == 15
+    assert min(checked).replace(tzinfo=None) > start_time
 
 
 @pytest.mark.parametrize("batch_size", [4, 10, 100])
@@ -370,11 +378,11 @@ def test_reingest_missing_chunks(db_session, qdrant, batch_size):
         assert set(qdrant_ids) == set(db_ids)
 
 
-@pytest.mark.parametrize("item_type", ["MailMessage", "BlogPost"])
+@pytest.mark.parametrize("item_type", ["mail_message", "blog_post"])
 @pytest.mark.transactional_db
 def test_reingest_item_success(db_session, qdrant, item_type):
     """Test successful reingestion of an item with existing chunks."""
-    if item_type == "MailMessage":
+    if item_type == "mail_message":
         item = MailMessage(
             sha256=b"test_hash" + bytes(24),
             tags=["test"],
@@ -456,7 +464,7 @@ def test_reingest_item_success(db_session, qdrant, item_type):
         result = reingest_item(str(item.id), item_type)
 
     assert result["status"] == "processed"
-    assert result[f"{item_type.lower()}_id"] == item.id
+    assert result[f"{type(item).__name__.lower()}_id"] == item.id
     assert result["chunks_count"] == 2
     assert result["embed_status"] == "STORED"
 
@@ -475,18 +483,11 @@ def test_reingest_item_success(db_session, qdrant, item_type):
 def test_reingest_item_not_found(db_session):
     """Test reingesting a non-existent item."""
     non_existent_id = "999"
-    result = reingest_item(non_existent_id, "MailMessage")
+    result = reingest_item(non_existent_id, "mail_message")
 
     assert result == {"status": "error", "error": f"Item {non_existent_id} not found"}
 
 
-def test_reingest_item_invalid_type(db_session):
-    """Test reingesting with an invalid item type."""
-    result = reingest_item("1", "invalid_type")
-
-    assert result["status"] == "error"
-    assert "Unsupported item type invalid_type" in result["error"]
-    assert "Available types:" in result["error"]
 
 
 def test_reingest_item_no_chunks(db_session, qdrant):
@@ -521,7 +522,7 @@ def test_reingest_item_no_chunks(db_session, qdrant):
             ),
         ]
 
-        result = reingest_item(str(item.id), "MailMessage")
+        result = reingest_item(str(item.id), "mail_message")
 
     assert result["status"] == "processed"
     assert result["mailmessage_id"] == item.id
@@ -529,11 +530,11 @@ def test_reingest_item_no_chunks(db_session, qdrant):
     assert result["embed_status"] == "STORED"
 
 
-@pytest.mark.parametrize("item_type", ["MailMessage", "BlogPost"])
+@pytest.mark.parametrize("item_type", ["mail_message", "blog_post"])
 def test_reingest_empty_source_items_success(db_session, item_type):
     """Test reingesting empty source items."""
     # Create items with and without chunks
-    if item_type == "MailMessage":
+    if item_type == "mail_message":
         empty_items = [
             MailMessage(
                 sha256=f"empty_hash_{i}".encode() + bytes(32 - len(f"empty_hash_{i}")),
@@ -660,10 +661,28 @@ def test_reingest_empty_source_items_selection(
     db_session.commit()
 
     with patch.object(reingest_item, "delay") as mock_reingest:
-        result = reingest_empty_source_items("MailMessage")
+        result = reingest_empty_source_items("mail_message")
 
     assert result == {"status": "success", "items": int(requeued)}
-    assert mock_reingest.call_args_list == [call(item.id, "MailMessage")][: int(requeued)]
+    assert mock_reingest.call_args_list == [call(item.id, "mail_message")][: int(requeued)]
+
+
+def test_reingest_all_empty_source_items_queues_each_item_once(db_session):
+    mail = MailMessage(sha256=unique_sha256("mail"), modality="mail", embed_status="FAILED")
+    issue = GithubIssue(sha256=unique_sha256("gh"), modality="github", kind="issue", repo_path="o/r", embed_status="FAILED")
+    # A row of a type that has subtypes, as GitHub items stored before the split are.
+    legacy = GithubItem(sha256=unique_sha256("gh"), modality="github", kind="issue", repo_path="o/r", embed_status="FAILED")
+    db_session.add_all([mail, issue, legacy])
+    db_session.commit()
+
+    with (
+        patch.object(reingest_empty_source_items, "delay", side_effect=reingest_empty_source_items),
+        patch.object(reingest_item, "delay") as mock_reingest,
+    ):
+        reingest_all_empty_source_items()
+
+    queued = [args[0] for args, _ in mock_reingest.call_args_list]
+    assert sorted(queued) == sorted([mail.id, issue.id, legacy.id])
 
 
 @pytest.mark.parametrize(
@@ -734,6 +753,12 @@ def raw_items_mail(**fields) -> MailMessage:
         ("FAILED", 0, 3, PAST, False, True),
         ("FAILED", 0, 3, FUTURE, False, False),
         ("FAILED", 0, MAX_EMBED_ATTEMPTS, PAST, False, False),
+        # Chunks committed, then the worker died before the Qdrant push finished.
+        ("QUEUED", 2, 0, None, False, True),
+        ("QUEUED", 0.5, 0, None, False, False),
+        # A stuck run counts as an attempt, so an item that kills its worker stops being retried.
+        ("QUEUED", 2, 3, FUTURE, False, False),
+        ("QUEUED", 2, MAX_EMBED_ATTEMPTS, None, False, False),
         ("STORED", 2, 0, None, False, False),
         ("SKIPPED", 2, 0, None, False, False),
     ],
@@ -758,17 +783,30 @@ def test_process_raw_items_selection(
     db_session.add(item)
     db_session.commit()
 
-    with (
-        patch.object(maintenance_module.process_raw_item, "delay") as mock_process,
-        patch.object(reingest_item, "delay") as mock_reingest,
-    ):
+    with patch.object(reingest_item, "delay") as mock_reingest:
         result = maintenance_module.process_raw_items(item_type=item_type)
 
     assert result == {"status": "success", "queued": int(raw_queued or failed_queued)}
-    assert mock_process.call_args_list == [call(item.id, "mail_message")][: int(raw_queued)]
-    assert mock_reingest.call_args_list == [call(item.id, "mail_message")][
+    sent = [call(item.id, "mail_message", "RAW")][: int(raw_queued)] + [call(item.id, "mail_message")][
         : int(failed_queued)
     ]
+    assert mock_reingest.call_args_list == sent
+
+
+def test_resending_a_stuck_queued_item_counts_an_attempt(db_session):
+    item = raw_items_mail(
+        embed_status="QUEUED", embed_attempts=1,
+        updated_at=datetime.now(timezone.utc) - timedelta(hours=2),
+    )
+    db_session.add(item)
+    db_session.commit()
+
+    with patch.object(reingest_item, "delay"):
+        maintenance_module.process_raw_items()
+
+    db_session.refresh(item)
+    assert item.embed_attempts == 2
+    assert item.embed_retry_at is not None and item.embed_retry_at > datetime.now(timezone.utc)
 
 
 def test_process_raw_items_retries_newest_failures_first(db_session):
@@ -814,13 +852,32 @@ def test_process_raw_items_waits_for_a_voyage_key(db_session, monkeypatch):
     assert mock_reingest.call_args_list == []
 
 
-def test_reingest_empty_source_items_invalid_type(db_session):
-    """Test reingesting empty source items with invalid type."""
-    result = reingest_empty_source_items("invalid_type")
 
-    assert result["status"] == "error"
-    assert "Unsupported item type invalid_type" in result["error"]
-    assert "Available types:" in result["error"]
+
+def test_reingest_missing_chunks_checks_only_the_given_collection(db_session, qdrant):
+    old = datetime.now() - timedelta(days=2)
+    chunks = [
+        Chunk(
+            id=f"00000000-0000-0000-0000-000000000{n}{i:02d}",
+            source=SourceItem(modality=modality, sha256=f"only-{modality}-{i}".encode()),
+            content="c",
+            embedding_model="test-model",
+            collection_name=modality,
+            checked_at=old,
+        )
+        for n, modality in enumerate(["text", "mail"], start=1)
+        for i in range(3)
+    ]
+    db_session.add_all(chunks)
+    db_session.commit()
+    for modality in ["text", "mail"]:
+        qd.ensure_collection_exists(qdrant, modality, 1024)
+
+    with patch.object(reingest_chunk, "delay") as mock_reingest:
+        result = reingest_missing_chunks(batch_size=2, collection="text", minutes_ago=60)
+
+    assert result == {"text": {"missing": 3, "correct": 0, "total": 3}}
+    assert {c.args[1] for c in mock_reingest.call_args_list} == {"text"}
 
 
 def test_reingest_missing_chunks_no_chunks(db_session):
@@ -861,103 +918,45 @@ def test_payloads_equal(payload1, payload2, expected):
     assert _payloads_equal(payload1, payload2) == expected
 
 
-@pytest.mark.parametrize("item_type", ["MailMessage", "BlogPost"])
-def test_update_metadata_for_item_success(db_session, qdrant, item_type):
-    """Test successful metadata update for an item with chunks."""
-    if item_type == "MailMessage":
-        item = MailMessage(
-            sha256=b"test_hash" + bytes(24),
-            tags=["original", "test"],
-            size=100,
-            mime_type="message/rfc822",
-            embed_status="STORED",
-            message_id="<test@example.com>",
-            subject="Test Subject",
-            sender="sender@example.com",
-            recipients=["recipient@example.com"],
-            content="Test content",
-            folder="INBOX",
-            modality="mail",
-        )
-        modality = "mail"
-    else:
-        item = BlogPost(
-            sha256=b"test_hash" + bytes(24),
-            tags=["original", "test"],
-            size=100,
-            mime_type="text/html",
-            embed_status="STORED",
-            url="https://example.com/post",
-            title="Test Blog Post",
-            author="Author Name",
-            content="Test blog content",
-            modality="blog",
-        )
-        modality = "blog"
-
+def test_update_metadata_for_item_updates_each_chunk_in_its_own_collection(db_session, qdrant):
+    """Chunks need not live in the item's modality collection (an email's attachment
+    text sits in doc); each is read and written where it is, and one missing there is an error."""
+    item = MailMessage(
+        sha256=b"test_hash" + bytes(24),
+        tags=["original", "test"],
+        size=100,
+        mime_type="message/rfc822",
+        embed_status="STORED",
+        message_id="<test@example.com>",
+        subject="Test Subject",
+        sender="sender@example.com",
+        recipients=["recipient@example.com"],
+        content="Test content",
+        folder="INBOX",
+        modality="mail",
+    )
     db_session.add(item)
     db_session.flush()
-
-    # Add chunks to the item
-    chunk_ids = [str(uuid.uuid4()) for _ in range(3)]
-    chunks = [
-        Chunk(
-            id=chunk_id,
-            source=item,
-            content=f"Test chunk content {i}",
-            embedding_model="test-model",
-        )
-        for i, chunk_id in enumerate(chunk_ids)
-    ]
-    db_session.add_all(chunks)
-    db_session.commit()
-
-    # Setup Qdrant with existing payloads
-    qd.ensure_collection_exists(qdrant, modality, 1024)
-
-    existing_payloads = [
-        {"tags": ["existing", "qdrant"], "source_id": item.id, "old_field": "value"}
-        for _ in chunk_ids
-    ]
-    qd.upsert_vectors(
-        qdrant, modality, chunk_ids, [[1] * 1024] * len(chunk_ids), existing_payloads
+    stored = {str(uuid.uuid4()): "mail", str(uuid.uuid4()): "doc"}
+    missing = {str(uuid.uuid4()): "text"}
+    db_session.add_all(
+        Chunk(id=chunk_id, source=item, content="chunk", embedding_model="test-model", collection_name=collection)
+        for chunk_id, collection in (stored | missing).items()
     )
+    db_session.commit()
+    for chunk_id, collection in (stored | missing).items():
+        qd.ensure_collection_exists(qdrant, collection, 1024)
+    for chunk_id, collection in stored.items():
+        qd.upsert_vectors(qdrant, collection, [chunk_id], [[1] * 1024], [{"tags": ["existing"], "source_id": item.id}])
 
-    # Mock the qdrant functions to track calls
-    with (
-        patch(
-            "memory.workers.tasks.maintenance.qdrant.get_payloads"
-        ) as mock_get_payloads,
-        patch(
-            "memory.workers.tasks.maintenance.qdrant.set_payload"
-        ) as mock_set_payload,
-    ):
-        # Return the existing payloads
-        mock_get_payloads.return_value = {
-            chunk_id: payload for chunk_id, payload in zip(chunk_ids, existing_payloads)
-        }
+    result = update_metadata_for_item(str(item.id), "mail_message")
 
-        result = update_metadata_for_item(str(item.id), item_type)
-
-    # Verify result
-    assert result["status"] == "success"
-    assert result["updated_chunks"] == 3
-    assert result["errors"] == 0
-
-    # Verify batch retrieval was called once
-    mock_get_payloads.assert_called_once_with(qdrant, modality, chunk_ids)
-
-    # Verify set_payload was called for each chunk with merged tags
-    assert mock_set_payload.call_count == 3
-    for mock_call in mock_set_payload.call_args_list:
-        args, kwargs = mock_call
-        client, collection, chunk_id, updated_payload = args
-
-        # Check that tags were merged (existing + new)
-        assert set(updated_payload["tags"]) == {"existing", "qdrant", "original", "test"}
-
-        # Check that new metadata is present
-        assert updated_payload["source_id"] == item.id
+    tags = {
+        chunk_id: set(qd.get_payloads(qdrant, collection, [chunk_id])[chunk_id]["tags"])
+        for chunk_id, collection in stored.items()
+    }
+    assert (result["status"], result["updated_chunks"], result["errors"]) == ("success", 2, 1)
+    assert tags == {chunk_id: {"existing", "original", "test"} for chunk_id in stored}
 
 
 def test_update_metadata_for_item_no_changes(db_session, qdrant):
@@ -985,6 +984,7 @@ def test_update_metadata_for_item_no_changes(db_session, qdrant):
         source=item,
         content="Test chunk content",
         embedding_model="test-model",
+        collection_name="mail",
     )
     db_session.add(chunk)
     db_session.commit()
@@ -1003,7 +1003,7 @@ def test_update_metadata_for_item_no_changes(db_session, qdrant):
     ):
         mock_get_payloads.return_value = existing_payload
 
-        result = update_metadata_for_item(str(item.id), "MailMessage")
+        result = update_metadata_for_item(str(item.id), "mail_message")
 
     # Verify no updates were made
     assert result["status"] == "success"
@@ -1033,7 +1033,7 @@ def test_update_metadata_for_item_no_chunks(db_session):
     db_session.add(item)
     db_session.commit()
 
-    result = update_metadata_for_item(str(item.id), "MailMessage")
+    result = update_metadata_for_item(str(item.id), "mail_message")
 
     assert result["status"] == "success"
     assert result["updated_chunks"] == 0
@@ -1043,75 +1043,11 @@ def test_update_metadata_for_item_no_chunks(db_session):
 def test_update_metadata_for_item_not_found(db_session):
     """Test updating metadata for a non-existent item."""
     non_existent_id = "999"
-    result = update_metadata_for_item(non_existent_id, "MailMessage")
+    result = update_metadata_for_item(non_existent_id, "mail_message")
 
     assert result == {"status": "error", "error": f"Item {non_existent_id} not found"}
 
 
-def test_update_metadata_for_item_invalid_type(db_session):
-    """Test updating metadata with an invalid item type."""
-    result = update_metadata_for_item("1", "invalid_type")
-
-    assert result["status"] == "error"
-    assert "Unsupported item type invalid_type" in result["error"]
-    assert "Available types:" in result["error"]
-
-
-def test_update_metadata_for_item_missing_chunks_in_qdrant(db_session, qdrant):
-    """Test when some chunks exist in DB but not in Qdrant."""
-    item = MailMessage(
-        sha256=b"test_hash" + bytes(24),
-        tags=["test"],
-        size=100,
-        mime_type="message/rfc822",
-        embed_status="STORED",
-        message_id="<test@example.com>",
-        subject="Test Subject",
-        sender="sender@example.com",
-        recipients=["recipient@example.com"],
-        content="Test content",
-        folder="INBOX",
-        modality="mail",
-    )
-    db_session.add(item)
-    db_session.flush()
-
-    chunk_ids = [str(uuid.uuid4()) for _ in range(3)]
-    chunks = [
-        Chunk(
-            id=chunk_id,
-            source=item,
-            content=f"Test chunk content {i}",
-            embedding_model="test-model",
-        )
-        for i, chunk_id in enumerate(chunk_ids)
-    ]
-    db_session.add_all(chunks)
-    db_session.commit()
-
-    # Mock qdrant to return payloads for only some chunks
-    with (
-        patch(
-            "memory.workers.tasks.maintenance.qdrant.get_payloads"
-        ) as mock_get_payloads,
-        patch(
-            "memory.workers.tasks.maintenance.qdrant.set_payload"
-        ) as mock_set_payload,
-    ):
-        # Only return payload for first chunk
-        mock_get_payloads.return_value = {
-            chunk_ids[0]: {"tags": ["existing"], "source_id": item.id}
-        }
-
-        result = update_metadata_for_item(str(item.id), "MailMessage")
-
-    # Should only update the chunk that was found in Qdrant
-    assert result["status"] == "success"
-    assert result["updated_chunks"] == 1
-    assert result["errors"] == 0
-
-    # Only one set_payload call for the found chunk
-    assert mock_set_payload.call_count == 1
 
 
 def test_update_metadata_for_item_per_chunk_failure_does_not_abort_loop(
@@ -1149,6 +1085,7 @@ def test_update_metadata_for_item_per_chunk_failure_does_not_abort_loop(
             source=item,
             content=f"Test chunk content {i}",
             embedding_model="test-model",
+            collection_name="mail",
         )
         for i, chunk_id in enumerate(chunk_ids)
     ]
@@ -1177,7 +1114,7 @@ def test_update_metadata_for_item_per_chunk_failure_does_not_abort_loop(
             side_effect=fake_set_payload,
         ) as mock_set_payload,
     ):
-        result = update_metadata_for_item(str(item.id), "MailMessage")
+        result = update_metadata_for_item(str(item.id), "mail_message")
 
     # All 5 chunks were attempted (the loop did not abort on the failure).
     assert mock_set_payload.call_count == 5
@@ -1211,6 +1148,7 @@ def test_update_metadata_for_item_setup_failure_returns_error(db_session):
         source=item,
         content="Test chunk content",
         embedding_model="test-model",
+        collection_name="mail",
     )
     db_session.add(chunk)
     db_session.commit()
@@ -1219,17 +1157,17 @@ def test_update_metadata_for_item_setup_failure_returns_error(db_session):
         "memory.workers.tasks.maintenance.qdrant.get_payloads",
         side_effect=RuntimeError("qdrant unreachable"),
     ):
-        result = update_metadata_for_item(str(item.id), "MailMessage")
+        result = update_metadata_for_item(str(item.id), "mail_message")
 
     assert result["status"] == "error"
     assert result["errors"] == 1
     assert "qdrant unreachable" in result["error"]
 
 
-@pytest.mark.parametrize("item_type", ["MailMessage", "BlogPost"])
+@pytest.mark.parametrize("item_type", ["mail_message", "blog_post"])
 def test_update_metadata_for_source_items_success(db_session, item_type):
     """Test updating metadata for all items of a given type."""
-    if item_type == "MailMessage":
+    if item_type == "mail_message":
         items = [
             MailMessage(
                 sha256=f"test_hash_{i}".encode() + bytes(32 - len(f"test_hash_{i}")),
@@ -1281,77 +1219,39 @@ def test_update_metadata_for_source_items_success(db_session, item_type):
 def test_update_metadata_for_source_items_no_items(db_session):
     """Test when there are no items of the specified type."""
     with patch.object(update_metadata_for_item, "delay") as mock_update:
-        result = update_metadata_for_source_items("MailMessage")
+        result = update_metadata_for_source_items("mail_message")
 
     assert result == {"status": "success", "items": 0}
     mock_update.assert_not_called()
 
 
-def test_update_metadata_for_source_items_invalid_type(db_session):
-    """Test updating metadata for an invalid item type."""
-    result = update_metadata_for_source_items("invalid_type")
-
-    assert result["status"] == "error"
-    assert "Unsupported item type invalid_type" in result["error"]
-    assert "Available types:" in result["error"]
 
 
 # ====== get_item_class lookup tests ======
 
 
-@pytest.fixture(autouse=True)
-def reset_item_class_cache():
-    """Force the item-class lookup map to rebuild between tests."""
-    maintenance_module._ITEM_CLASSES = None
-    yield
-    maintenance_module._ITEM_CLASSES = None
-
-
 @pytest.mark.parametrize(
-    "key",
+    "task,args",
     [
-        # Polymorphic identity (snake_case) — what process_raw_items dispatches with.
-        "mail_message",
-        "blog_post",
-        # Class name (CapsCase), which `run_celery_task.py reingest-item` accepts.
-        "MailMessage",
-        "BlogPost",
+        (reingest_item, ("1", "invalid_type")),
+        (reingest_empty_source_items, ("invalid_type",)),
+        (update_metadata_for_item, ("1", "invalid_type")),
+        (update_metadata_for_source_items, ("invalid_type",)),
     ],
 )
-def test_get_item_class_accepts_both_naming_conventions(key):
-    """get_item_class must resolve both polymorphic identity and class name.
-
-    process_raw_items passes SourceItem.type (the polymorphic discriminator);
-    the reingest-item CLI accepts a class name too.
-    """
-    cls = get_item_class(key)
-    # Both naming conventions must resolve to a real SourceItem subclass.
-    assert issubclass(cls, SourceItem)
+def test_an_unknown_item_type_fails_the_task(task, args):
+    with pytest.raises(ValueError, match="Unsupported item type invalid_type. Available types: .*mail_message"):
+        task(*args)
 
 
-def test_get_item_class_resolves_to_same_class_for_both_keys():
-    """Class-name lookup and polymorphic-identity lookup must agree."""
-    by_identity = get_item_class("mail_message")
-    by_classname = get_item_class("MailMessage")
-    assert by_identity is by_classname is MailMessage
+@pytest.mark.parametrize("key, cls", [("mail_message", MailMessage), ("blog_post", BlogPost)])
+def test_get_item_class_resolves_polymorphic_identities(key, cls):
+    assert get_item_class(key) is cls
 
 
-def test_get_item_class_rejects_unknown_type():
-    """Unknown type raises ValueError listing available types."""
+def test_get_item_class_rejects_class_names():
     with pytest.raises(ValueError, match="Unsupported item type"):
-        get_item_class("definitely_not_a_real_type")
-
-
-def test_get_item_class_does_not_use_private_class_registry():
-    """Regression: lookup must NOT rely on SourceItem.registry._class_registry,
-    which is a SQLAlchemy private attribute that has been reorganised
-    across versions and is keyed only by class name."""
-    # Build the public-API map and assert polymorphic identities are
-    # present — _class_registry only contains class names, so if anyone
-    # reverts to it these polymorphic-identity keys disappear.
-    m = maintenance_module._build_item_class_map()
-    assert "mail_message" in m
-    assert "blog_post" in m
+        get_item_class("MailMessage")
 
 
 def test_update_source_access_control_persists_to_sql_rows(
@@ -1576,6 +1476,46 @@ def test_update_source_access_control_crosses_batch_boundary(
     assert all(r.project_id_inherited is True for r in rows)
 
 
+def test_update_source_access_control_writes_each_collection_in_one_call(db_session, qdrant, test_user):
+    project, account, messages = make_recon_setup(db_session, test_user, 1)
+    chunks = [
+        Chunk(id=str(uuid.uuid4()), source=messages[0], content="chunk", embedding_model="test-model", collection_name=collection)
+        for collection in ("mail", "mail", "mail", "doc")
+    ]
+    db_session.add_all(chunks)
+    db_session.commit()
+
+    with patch("memory.workers.tasks.maintenance.qdrant.set_payloads") as mock_set:
+        result = update_source_access_control("email_account", account.id, account.config_version)
+
+    assert {(c.args[1], frozenset(c.args[2])) for c in mock_set.call_args_list} == {
+        ("mail", frozenset(str(c.id) for c in chunks[:3])),
+        ("doc", frozenset({str(chunks[3].id)})),
+    }
+    assert (result["updated_chunks"], result["errors"]) == (4, 0)
+
+
+def test_update_source_access_control_counts_a_failed_collection_and_leaves_the_item_stale(
+    db_session, qdrant, test_user
+):
+    project, account, messages = make_recon_setup(db_session, test_user, 1)
+    db_session.add_all(
+        Chunk(id=str(uuid.uuid4()), source=messages[0], content="chunk", embedding_model="test-model", collection_name=collection)
+        for collection in ("doc", "mail", "mail")
+    )
+    db_session.commit()
+
+    def set_payloads(client, collection, ids, payload):
+        if collection == "mail":
+            raise RuntimeError("qdrant blip")
+
+    with patch("memory.workers.tasks.maintenance.qdrant.set_payloads", side_effect=set_payloads):
+        result = update_source_access_control("email_account", account.id, account.config_version)
+
+    db_session.expire_all()
+    assert (result["updated_chunks"], result["errors"], messages[0].access_payload_stale) == (1, 1, True)
+
+
 def email_account_with_attachment(db_session, owner, project):
     account = EmailAccount(
         name="Derived",
@@ -1760,32 +1700,27 @@ def test_reconcile_access_control_updates_qdrant_payload(
     db_session, qdrant, test_user
 ):
     """A reconciled item's chunks get their Qdrant payload rewritten with the
-    resolved project_id / sensitivity."""
+    resolved project_id / sensitivity, in one write per collection."""
     project, account, messages = make_recon_setup(db_session, test_user, 1)
-    chunk = Chunk(
-        id=str(uuid.uuid4()),
-        source=messages[0],
-        content="chunk",
-        embedding_model="test-model",
-        collection_name="mail",
-    )
-    db_session.add(chunk)
+    chunks = [
+        Chunk(id=str(uuid.uuid4()), source=messages[0], content="chunk", embedding_model="test-model", collection_name=collection)
+        for collection in ("mail", "mail", "mail", "doc")
+    ]
+    db_session.add_all(chunks)
     db_session.commit()
-    chunk_id = str(chunk.id)
 
-    with patch("memory.workers.tasks.maintenance.qdrant.set_payload") as mock_set:
+    with patch("memory.workers.tasks.maintenance.qdrant.set_payloads") as mock_set:
         result = reconcile_access_control()
 
     assert result["changed"] == 1
-    mock_set.assert_called_once()
-    _client, collection, point_id, payload = mock_set.call_args.args
-    assert collection == "mail"
-    assert point_id == chunk_id
-    assert payload == {
-        "project_id": project.id,
-        "sensitivity": "basic",
-        "creator_id": test_user.id,
+    written = {(call.args[1], frozenset(call.args[2])) for call in mock_set.call_args_list}
+    assert len(mock_set.call_args_list) == 2
+    assert written == {
+        ("mail", frozenset(str(c.id) for c in chunks[:3])),
+        ("doc", frozenset({str(chunks[3].id)})),
     }
+    expected = {"project_id": project.id, "sensitivity": "basic", "creator_id": test_user.id, "people": []}
+    assert [call.args[3] for call in mock_set.call_args_list] == [expected, expected]
 
 
 def test_reconcile_access_control_crosses_batch_boundary(
@@ -1835,22 +1770,23 @@ def test_reconcile_access_control_writes_qdrant_for_explicit_override(
     chunk_id = str(chunk.id)
     assert msg.project_id_inherited is False  # precondition
 
-    with patch("memory.workers.tasks.maintenance.qdrant.set_payload") as mock_set:
+    with patch("memory.workers.tasks.maintenance.qdrant.set_payloads") as mock_set:
         result = reconcile_access_control()
 
     assert result["changed"] == 1
     mock_set.assert_called_once()
-    _client, collection, point_id, payload = mock_set.call_args.args
+    _client, collection, point_ids, payload = mock_set.call_args.args
     assert collection == "mail"
-    assert point_id == chunk_id
+    assert point_ids == [chunk_id]
     assert payload == {
         "project_id": other_project.id,
         "sensitivity": "basic",
         "creator_id": test_user.id,
+        "people": [],
     }
 
     # Once landed, the override is not rewritten by later sweeps of either tier.
-    with patch("memory.workers.tasks.maintenance.qdrant.set_payload") as mock_set:
+    with patch("memory.workers.tasks.maintenance.qdrant.set_payloads") as mock_set:
         reconcile_access_control(updated_within_seconds=second_window)
     mock_set.assert_not_called()
 
@@ -1875,16 +1811,28 @@ def test_reconcile_access_control_retries_a_payload_it_failed_to_write(
     add_mail_chunk(db_session, messages[0])
 
     with patch(
-        "memory.workers.tasks.maintenance.qdrant.set_payload", side_effect=ConnectionError
+        "memory.workers.tasks.maintenance.qdrant.set_payloads", side_effect=ConnectionError
     ):
         reconcile_access_control()
     db_session.refresh(messages[0])
     assert messages[0].access_payload_stale is True
 
-    with patch("memory.workers.tasks.maintenance.qdrant.set_payload") as mock_set:
+    with patch("memory.workers.tasks.maintenance.qdrant.set_payloads") as mock_set:
         reconcile_access_control(updated_within_seconds=3600)
     db_session.refresh(messages[0])
     assert (mock_set.call_count, messages[0].access_payload_stale) == (1, False)
+
+
+def test_reconcile_access_control_writes_the_items_people(db_session, qdrant, test_user):
+    project, account, messages = make_recon_setup(db_session, test_user, 1)
+    person = Person(identifier="recon-person", display_name="Recon Person")
+    messages[0].people = [person]
+    add_mail_chunk(db_session, messages[0])
+
+    with patch("memory.workers.tasks.maintenance.qdrant.set_payloads") as mock_set:
+        reconcile_access_control()
+
+    assert mock_set.call_args.args[3]["people"] == [person.id]
 
 
 @pytest.mark.parametrize(
@@ -1898,7 +1846,7 @@ def test_reconcile_access_control_writes_only_items_whose_vectors_are_stored(
     messages[0].embed_status = embed_status
     add_mail_chunk(db_session, messages[0])
 
-    with patch("memory.workers.tasks.maintenance.qdrant.set_payload") as mock_set:
+    with patch("memory.workers.tasks.maintenance.qdrant.set_payloads") as mock_set:
         reconcile_access_control()
 
     assert mock_set.call_count == writes
@@ -1924,10 +1872,10 @@ def test_reconcile_access_control_rewrite_payloads_writes_unchanged_items(
     )
     db_session.commit()
 
-    with patch("memory.workers.tasks.maintenance.qdrant.set_payload") as mock_set:
+    with patch("memory.workers.tasks.maintenance.qdrant.set_payloads") as mock_set:
         reconcile_access_control(rewrite_payloads=rewrite_payloads)
 
-    expected = {"project_id": project.id, "sensitivity": "basic", "creator_id": test_user.id}
+    expected = {"project_id": project.id, "sensitivity": "basic", "creator_id": test_user.id, "people": []}
     assert [c.args[3] for c in mock_set.call_args_list] == [expected] * rewrite_payloads
 
 
@@ -1970,7 +1918,7 @@ def test_reconcile_access_control_propagates_parent_override_to_derived_items(
     parent.project_id = moved_to.id
     db_session.commit()
 
-    with patch("memory.workers.tasks.maintenance.qdrant.set_payload") as mock_set:
+    with patch("memory.workers.tasks.maintenance.qdrant.set_payloads") as mock_set:
         reconcile_access_control(
             updated_within_seconds=3600, rewrite_payloads=rewrite_payloads
         )
@@ -1979,11 +1927,12 @@ def test_reconcile_access_control_propagates_parent_override_to_derived_items(
     assert (child.project_id, child.creator_id) == (moved_to.id, test_user.id)
     assert [c.args[2:] for c in mock_set.call_args_list] == [
         (
-            str(chunk.id),
+            [str(chunk.id)],
             {
                 "project_id": moved_to.id,
                 "sensitivity": "internal",
                 "creator_id": test_user.id,
+                "people": [],
             },
         )
     ]
@@ -2274,6 +2223,28 @@ def test_delete_orphaned_source_items_removes_rows_and_vectors(db_session, qdran
     assert item_events(db_session) == [(posts["orphan"][0], "removed", None)]
 
 
+def test_link_mail_senders_links_stored_mail_to_the_person_behind_its_from(db_session):
+    alice, _ = find_or_create_person(db_session, name="Alice", email="alice@example.com")
+    mails = [
+        MailMessage(
+            sha256=unique_sha256(sender),
+            modality="mail",
+            sender=sender,
+            recipients=["bob@example.com"],
+        )
+        for sender in ["Alice Smith <alice@example.com>", "Carol <carol@example.com>"]
+    ]
+    db_session.add_all(mails)
+    db_session.commit()
+
+    assert link_mail_senders() == {"status": "success", "linked": 1}
+
+    db_session.expire_all()
+    assert [m.people for m in mails] == [[alice], []]
+    assert [m.access_payload_stale for m in mails] == [True, False]
+    assert link_mail_senders() == {"status": "success", "linked": 0}
+
+
 def test_clean_mail_headers_decodes_rows_and_strips_address_tags(db_session, qdrant):
     raw_sender = "=?UTF-8?Q?Karolina_Wal=C4=99cik?= <karolina@far.ai>"
     message = MailMessage(
@@ -2427,3 +2398,77 @@ def test_get_items_for_source_handles_every_access_controlled_source(
 def test_get_items_for_source_rejects_unknown_source_type(db_session):
     with pytest.raises(ValueError, match="Unknown source type"):
         get_items_for_source(db_session, "not_a_source", 0)
+
+
+LATIN1_RAW = """From: a@example.com
+Subject: Caf\u00e9
+Content-Type: text/plain; charset=iso-8859-1
+Content-Transfer-Encoding: quoted-printable
+
+Caf=E9 cr=E8me"""
+
+
+UTF8_8BIT_RAW = """From: a@example.com
+Subject: x
+Content-Type: text/plain; charset=utf-8
+Content-Transfer-Encoding: 8bit
+
+会議は明日です"""
+
+
+@pytest.mark.parametrize(
+    "content, parsed_body, fixed, reparsed",
+    [
+        # Decoded as UTF-8 before the charset fix.
+        (LATIN1_RAW, "Caf\ufffd cr\ufffdme", "Café crème", True),
+        # 8bit text above U+00FF came out as raw-unicode-escape text.
+        (UTF8_8BIT_RAW, "\\u4f1a\\u8b70\\u306f\\u660e\\u65e5\\u3067\\u3059", "会議は明日です", True),
+        # Above U+FFFF, as \UXXXXXXXX.
+        (UTF8_8BIT_RAW.replace("会議は明日です", "Thanks \U0001f64f"), "Thanks \\U0001f64f", "Thanks \U0001f64f", True),
+        # Already right: no Voyage spend.
+        (LATIN1_RAW, "Café crème", "Café crème", False),
+    ],
+)
+def test_reparse_mail_bodies_fixes_mis_decoded_bodies(db_session, content, parsed_body, fixed, reparsed):
+    message = MailMessage(sha256=b"reparse" + bytes(25), modality="mail", content=content, parsed_body=parsed_body)
+    db_session.add(message)
+    db_session.commit()
+
+    with patch.object(reingest_item, "delay") as reingest:
+        result = reparse_mail_bodies()
+
+    db_session.refresh(message)
+    assert (message.parsed_body, result["reparsed"]) == (fixed, int(reparsed))
+    assert reingest.call_args_list == [call(str(message.id), "mail_message")] * reparsed
+
+
+def test_reparse_mail_bodies_skips_a_message_it_cannot_parse(db_session):
+    messages = [
+        MailMessage(sha256=bytes([n]) * 32, modality="mail", content=LATIN1_RAW, parsed_body="Caf\ufffd cr\ufffdme")
+        for n in (1, 2)
+    ]
+    db_session.add_all(messages)
+    db_session.commit()
+    parsed = [RecursionError(), parse_email_message(LATIN1_RAW)]
+
+    with patch.object(reingest_item, "delay"), patch(
+        "memory.workers.tasks.maintenance.parse_email_message", side_effect=parsed
+    ):
+        result = reparse_mail_bodies()
+
+    assert result["reparsed"] == 1
+
+
+def test_clean_incoming_uploads_removes_only_day_old_staging_files():
+    incoming = settings.FILE_STORAGE_DIR / "incoming"
+    incoming.mkdir(parents=True, exist_ok=True)
+    abandoned, arriving = incoming / "abandoned", incoming / "arriving"
+    abandoned.write_bytes(b"x")
+    arriving.write_bytes(b"x")
+    two_days_ago = time.time() - 2 * 86400
+    os.utime(abandoned, (two_days_ago, two_days_ago))
+
+    result = maintenance_module.clean_incoming_uploads()
+
+    assert (result["deleted"], abandoned.exists(), arriving.exists()) == (1, False, True)
+    arriving.unlink()

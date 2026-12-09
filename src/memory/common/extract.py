@@ -312,10 +312,10 @@ def extract_docx(
         try:
             with tempfile.TemporaryDirectory() as tmp_dir:
                 pdf_path = docx_to_pdf(file_path, pathlib.Path(tmp_dir) / "out.pdf")
-                logger.debug(f"Extracted PDF from {file_path}")
+                logger.debug("Extracted text from a PDF")
                 return extract_pdf(pdf_path, max_image_pages=max_image_pages)
         except Exception as e:
-            logger.warning(f"PDF conversion failed for {file_path}, falling back to text extraction: {e}")
+            logger.warning(f"PDF conversion failed ({type(e).__name__}), falling back to text extraction")
             return extract_docx_text(file_path)
 
 

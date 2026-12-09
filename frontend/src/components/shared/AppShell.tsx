@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useRef, useState, type ReactNode } from 'react'
 import { Link, Outlet, useLocation } from 'react-router-dom'
 import UserMenu from '@/components/common/UserMenu'
 import type { AuthUser } from '@/hooks/useAuth'
@@ -36,6 +36,22 @@ const SectionNav = ({ hasScope }: { hasScope: (scope: string) => boolean }) => {
       ))}
     </div>
   )
+}
+
+/**
+ * The main landmark. When the path changes it takes focus, so a screen reader starts at the new page instead of
+ * wherever the clicked link was; a page that already focused something inside it (autofocus) keeps that.
+ */
+export const Main = ({ className, children }: { className?: string; children: ReactNode }) => {
+  const ref = useRef<HTMLElement>(null)
+  const { pathname } = useLocation()
+  const shown = useRef(pathname)
+  useEffect(() => {
+    if (shown.current === pathname) return
+    shown.current = pathname
+    if (!ref.current?.contains(document.activeElement)) ref.current?.focus({ preventScroll: true })
+  }, [pathname])
+  return <main id="main" ref={ref} tabIndex={-1} className={cx('focus:outline-none', className)}>{children}</main>
 }
 
 /** Top bar and section sidebar shared by every signed-in page; the page itself renders through <Page>. */
@@ -84,9 +100,9 @@ export const AppShell = ({ user, onLogout, hasScope }: AppShellProps) => {
             navOpen ? 'block shadow-xl' : 'hidden')}>
           <SectionNav hasScope={hasScope} />
         </nav>
-        <main id="main" tabIndex={-1} className="flex-1 min-w-0 focus:outline-none">
+        <Main className="flex-1 min-w-0">
           <Outlet />
-        </main>
+        </Main>
       </div>
     </>
   )

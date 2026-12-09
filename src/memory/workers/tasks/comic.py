@@ -1,3 +1,5 @@
+import io
+import hashlib
 import logging
 import mimetypes
 import pathlib
@@ -8,11 +10,12 @@ from urllib.parse import urlparse
 from dateutil import parser as dateutil_parser
 
 import feedparser
-import requests
+import httpx
 
-from memory.common import paths, settings
+from memory.common import instance_settings, paths, settings
 from memory.common.db.connection import make_session
 from memory.common.db.models import Comic, clean_filename
+from memory.common.one_line_logs import log_url
 from memory.common.downloads import safe_get, stream_download_to_bytes
 from memory.common.ssrf import UnsafeURLError
 from memory.parsers import comics
@@ -46,12 +49,15 @@ COMIC_IMAGE_EXTENSIONS = frozenset({".png", ".jpg", ".jpeg", ".gif", ".webp"})
 
 
 def comic_image_path(image_url: str, author: str, title: str) -> pathlib.Path | None:
-    """Where a comic's image is stored: ``<author>/<title><ext>`` under
-    COMIC_STORAGE_DIR, or None when the URL's path has no image extension."""
+    """Where a comic's image is stored: ``<author>/<title>_<url hash><ext>`` under
+    COMIC_STORAGE_DIR, or None when the URL's path has no image extension. Cleaned
+    titles collide (a shared prefix, a non-Latin title), so the image URL keeps
+    each comic's file its own."""
     extension = pathlib.PurePosixPath(urlparse(image_url).path).suffix.lower()
     if extension not in COMIC_IMAGE_EXTENSIONS:
         return None
-    name = f"{clean_filename(author) or 'unknown'}/{clean_filename(title) or 'untitled'}{extension}"
+    url_hash = hashlib.sha256(image_url.encode()).hexdigest()[:12]
+    name = f"{clean_filename(author) or 'unknown'}/{clean_filename(title) or 'untitled'}_{url_hash}{extension}"
     return paths.validate_path_within_directory(settings.COMIC_STORAGE_DIR, name)
 
 
@@ -63,11 +69,12 @@ def find_new_urls(base_url: str, rss_url: str) -> set[str]:
         # each redirect target.
         response = safe_get(rss_url, timeout=30)
         response.raise_for_status()
-        feed = feedparser.parse(response.content)
+        # A stream, because feedparser opens bytes that name a file path.
+        feed = feedparser.parse(io.BytesIO(response.content))
     except UnsafeURLError:
         logger.exception("Refusing to fetch an unsafe comic RSS URL")
         return set()
-    except requests.RequestException:
+    except httpx.HTTPError:
         logger.exception("Failed to fetch a comic RSS feed")
         return set()
     except Exception:
@@ -92,12 +99,24 @@ def find_new_urls(base_url: str, rss_url: str) -> set[str]:
 def fetch_new_comics(
     base_url: str, rss_url: str, parser: Callable[[str], comics.ComicInfo]
 ) -> set[str]:
-    new_urls = find_new_urls(base_url, rss_url)
-
-    for url in new_urls:
-        data = parser(url) | {"author": base_url, "url": url}
+    """Queue each new comic the feed lists; returns the URLs queued. A page that
+    fails to parse, or has no image to store, is skipped: the feed offers it
+    again until it drops off."""
+    queued = set()
+    for url in find_new_urls(base_url, rss_url):
+        try:
+            info = parser(url)
+            data = info | {"author": base_url, "url": url}
+            storable = comic_image_path(info["image_url"], base_url, info["title"]) is not None
+        except Exception:
+            logger.exception("Failed to parse a comic page")
+            continue
+        if not storable:
+            logger.info("Comic page has no image to store")
+            continue
         sync_comic.delay(**data)
-    return new_urls
+        queued.add(url)
+    return queued
 
 
 @app.task(name=SYNC_COMIC)
@@ -110,7 +129,7 @@ def sync_comic(
     published_date: datetime | str | None = None,
 ):
     """Synchronize a comic from a URL."""
-    logger.info(f"syncing comic {url}")
+    logger.info(f"syncing comic {log_url(url)}")
     if isinstance(published_date, str):
         # Treat blank/whitespace strings as missing — Postgres rejects "" on
         # a DateTime column. Only parse non-empty values.
@@ -175,7 +194,9 @@ def sync_xkcd() -> set[str]:
 @app.task(name=SYNC_ALL_COMICS)
 @tracked_task
 def sync_all_comics():
-    """Synchronize all active comics."""
+    """Synchronize all comics, once an admin has turned comics on."""
+    if not instance_settings.value(instance_settings.SYNC_COMICS):
+        return {"status": "disabled"}
     sync_smbc.delay()
     sync_xkcd.delay()
     return {"status": "dispatched", "sources": ["smbc", "xkcd"]}
@@ -192,13 +213,13 @@ def trigger_comic_sync():
         response = safe_get(url, timeout=30)
         soup = BeautifulSoup(response.text, "html.parser")
         if link := soup.find("a", attrs={"class": "cc-prev"}):
-            return link.attrs["href"]  # type: ignore
+            return link.attrs["href"]  # pyright: ignore[reportReturnType]
         return None
 
     next_url = "https://www.smbc-comics.com"
     urls = []
     max_iterations = 10000  # Prevent infinite loop on malformed links
-    logger.info(f"syncing {next_url}")
+    logger.info(f"syncing {log_url(next_url)}")
     while (next_url := prev_smbc_comic(next_url)) and len(urls) < max_iterations:
         if len(urls) % 10 == 0:
             logger.info(f"got {len(urls)}")
@@ -211,7 +232,7 @@ def trigger_comic_sync():
             logger.exception(f"failed to sync SMBC comic {len(urls)}")
         urls.append(next_url)
 
-    logger.info(f"syncing {BASE_XKCD_URL}")
+    logger.info(f"syncing {log_url(BASE_XKCD_URL)}")
     for i in range(1, 308):
         if i % 10 == 0:
             logger.info(f"got {i}")

@@ -12,6 +12,7 @@ from sqlalchemy.dialects.postgresql import ARRAY
 from sqlalchemy.orm import selectinload
 from sqlalchemy.orm.query import RowReturningQuery
 
+from memory.agents.mcp_client import in_run, refuse_in_run
 from memory.agents.subscription_input import new_tag, preamble, wrap_fields
 from memory.api.MCP.access import (
     ALLOWED_SENSITIVITIES,
@@ -281,7 +282,7 @@ def link_discord_from_contact_info(
         is_snowflake = identifier.isdecimal() and int(identifier) < 2**63
         discord_user = session.get(DiscordUser, int(identifier)) if is_snowflake else None
         if not discord_user:
-            logger.debug(f"Discord user not found for identifier: {identifier}")
+            logger.debug("Discord user not found for a person")
             continue
 
         # Already attached to this Person — nothing to do, just report it.
@@ -296,7 +297,7 @@ def link_discord_from_contact_info(
             logger.info(f"Moved Discord user {discord_user.id} from person {previous.id} to person {person.id}")
         discord_user.person_id = person.id
         logger.info(
-            f"Linked Discord user {discord_user.username} ({discord_user.id}) "
+            f"Linked Discord user {discord_user.id} "
             f"to person {person.identifier}"
         )
         links.linked.append(discord_user.id)
@@ -370,14 +371,17 @@ async def upsert(
     A person is linked to a user only through user_id.
 
     Returns:
-        Person data with status "created" or "updated"; `linked_discord_users`, the
-        Discord ids attached, and `moved_discord_users` ({id, from}), those taken
-        from another Person, whose contact_info loses the id.
+        status ("created" or "updated"), person_id and identifier; linked_user_id
+        when a user was linked; tidbit_task_id when content queued a tidbit;
+        `linked_discord_users`, the Discord ids attached, and `moved_discord_users`
+        ({id, from}), those taken from another Person, whose contact_info loses the id.
     """
     # Get current user for creator_id
     user = get_mcp_current_user()
     creator_id = user.id if user else None
-    caller_is_admin = has_admin_scope(user) if user else False
+    # A run's input may be anyone's content, so in a run even an admin can't
+    # change who a Person is, which decides who sees what.
+    caller_is_admin = bool(user) and has_admin_scope(user) and not in_run()
     if (user_id is not None or clear_user_id) and not caller_is_admin:
         raise PermissionError("Only an admin can set or clear a person's user link")
     if user_id is not None and clear_user_id:
@@ -393,7 +397,7 @@ async def upsert(
 
         if existing:
             # Update mode
-            logger.info(f"MCP: Updating person: {identifier}")
+            logger.info("MCP: Updating a person")
             person = existing
             # Ingest links content to the Person whose identity fields match
             # (find_person), so changing them redirects other people's content.
@@ -422,7 +426,7 @@ async def upsert(
             status = "updated"
         else:
             # Create mode - display_name is required
-            logger.info(f"MCP: Creating person: {identifier}")
+            logger.info("MCP: Creating a person")
             if not display_name:
                 raise ValueError("display_name is required when creating a new person")
 
@@ -509,7 +513,8 @@ async def fetch(
     include_projects: bool = False,
 ) -> dict | None:
     """
-    Fetch a person by their identifier.
+    Fetch a person by their identifier, or failing that by an exact alias, which
+    may belong to a person with a different identifier: check the returned one.
 
     Returns the person's identity info and optionally their tidbits, teams,
     and projects (filtered by the caller's access permissions).
@@ -525,7 +530,7 @@ async def fetch(
         Its untrusted field names the tag of the blocks holding text people wrote
         (display_name, aliases, contact_info, user_name, tidbit content and tags).
     """
-    logger.info(f"MCP: Fetching person: {identifier}")
+    logger.info("MCP: Fetching a person")
 
     # Fetch project_roles before opening main session to avoid nested session issues
     user_proxy = get_mcp_current_user()
@@ -547,7 +552,7 @@ async def fetch(
         person = query.filter(Person.identifier == identifier).first()
         if not person:
             # Fall back to searching aliases
-            person = query.filter(Person.aliases.contains([identifier])).first()  # type: ignore[union-attr]
+            person = query.filter(Person.aliases.contains([identifier])).first()
         if not person:
             return None
 
@@ -661,7 +666,7 @@ def person_search_clause(
     """
     pattern = f"%{escape_like(search)}%"
     tidbit_match = readable_tidbits(session, tidbit_filter).filter(
-        PersonTidbit.content.ilike(pattern, escape="\\")  # type: ignore[union-attr]
+        PersonTidbit.content.ilike(pattern, escape="\\")
     )
     return or_(
         Person.display_name.ilike(pattern, escape="\\"),
@@ -741,8 +746,12 @@ async def delete(identifier: str) -> dict:
     """
     Delete a person by their identifier.
 
-    This permanently removes the person and all associated tidbits.
-    Observations about this person (with subject "person:<identifier>") will remain.
+    This permanently removes the person, their tidbits, their team memberships
+    and their links to items. A user linked to this person loses the project
+    access those teams and item links gave them. Discord, GitHub and Beeper
+    accounts, deadlines and poll responses linked to the person are kept but
+    unlinked. Observations about this person (with subject "person:<identifier>")
+    remain. To fold a duplicate into another person, use people_merge instead.
 
     Only admins can delete people. Regular users cannot delete people,
     even ones they created, since Person records may be referenced by
@@ -754,7 +763,8 @@ async def delete(identifier: str) -> dict:
     Returns:
         Confirmation of deletion
     """
-    logger.info(f"MCP: Deleting person: {identifier}")
+    refuse_in_run()
+    logger.info("MCP: Deleting a person")
 
     # Only admins can delete people
     user = get_mcp_current_user()
@@ -815,7 +825,8 @@ async def merge(
     Returns:
         Summary of the merge operation including counts of updated records.
     """
-    logger.info(f"MCP: Merging people: {identifiers} -> {primary_identifier or identifiers[0]}")
+    refuse_in_run()
+    logger.info(f"MCP: Merging {len(identifiers)} people")
 
     if len(identifiers) < 2:
         raise ValueError("At least 2 identifiers are required for merging")
@@ -887,9 +898,11 @@ async def tidbit_add(
             project_id, your team role on the project caps the level.
 
     Returns:
-        Task status with task_id
+        task_id and status "queued": a worker creates the tidbit, so it may not be
+        listed yet. Your identical tidbit (same person, type, project and sensitivity)
+        is not stored twice.
     """
-    logger.info(f"MCP: Adding tidbit for person: {identifier}")
+    logger.info("MCP: Adding a tidbit to a person")
 
     with make_session() as session:
         person = session.query(Person).filter(Person.identifier == identifier).first()
@@ -942,7 +955,8 @@ async def tidbit_update(
         content: New content (replaces existing)
         tidbit_type: New type
         tags: New tags (replaces existing)
-        project_id: New project ID
+        project_id: New project ID; None leaves it unchanged, so a tidbit can't be
+            moved back to creator-only
         sensitivity: New sensitivity level
 
     Returns:
@@ -987,13 +1001,16 @@ async def tidbit_update(
                 f"{sorted(ALLOWED_SENSITIVITIES)}."
             )
 
+        # The chunk text and its payload carry these, so re-embed on a change.
         if content is not None:
             tidbit.content = content
-            tidbit.embed_status = "RAW"  # Re-embed with new content
+            tidbit.embed_status = "RAW"
         if tidbit_type is not None:
             tidbit.tidbit_type = tidbit_type
+            tidbit.embed_status = "RAW"
         if tags is not None:
             tidbit.tags = list(tags)
+            tidbit.embed_status = "RAW"
         if project_id is not None:
             tidbit.project_id = project_id
         if sensitivity is not None:
@@ -1060,7 +1077,7 @@ async def tidbit_list(
         {untrusted, tidbits}: the tidbits you have access to. untrusted names the
         tag of the blocks holding text people wrote (content and tags).
     """
-    logger.info(f"MCP: Listing tidbits for person: {identifier}")
+    logger.info("MCP: Listing a person's tidbits")
 
     limit = min(max(limit, 1), 200)
     offset = min(max(offset, 0), 10000)
@@ -1073,7 +1090,7 @@ async def tidbit_list(
 
     # Fetch project_roles BEFORE opening session to avoid nested session issues
     # (get_project_roles_by_user_id opens its own session which would conflict)
-    project_roles = get_project_roles_by_user_id(user.id)
+    access_filter = build_access_filter(user, get_project_roles_by_user_id(user.id))
 
     with make_session() as session:
         person = session.query(Person).filter(Person.identifier == identifier).first()
@@ -1089,10 +1106,9 @@ async def tidbit_list(
         if tidbit_type:
             query = query.filter(PersonTidbit.tidbit_type == tidbit_type)
 
-        query = query.order_by(PersonTidbit.id.desc()).offset(offset).limit(limit)
-        tidbits = query.all()
-
-        tidbits = _filter_tidbits_by_access(tidbits, user, project_roles)
+        # Filtered before paging, so a page of hidden tidbits doesn't come back empty.
+        query = apply_access_filter_to_query(query, access_filter)
+        tidbits = query.order_by(PersonTidbit.id.desc()).offset(offset).limit(limit).all()
 
         # Convert to dicts inside session while relationships are accessible
         return {

@@ -1,16 +1,17 @@
 """API endpoints for listing content sources (books, forum posts, photos)."""
 
-import hashlib
 import logging
 from datetime import datetime
 from pathlib import Path
 
 from fastapi import APIRouter, Depends, Query, UploadFile, File, Form, HTTPException, Request
+from fastapi.concurrency import run_in_threadpool
 from pydantic import BaseModel, Field
 from sqlalchemy import func
 from sqlalchemy.orm import Session as DBSession
 
-from memory.api.auth import assert_project_membership, require_rest_access, request_api_key
+from memory.api.auth import assert_can_place, request_api_key, require_rest_access, require_scope
+from memory.api.request_body import Staged, stage_upload
 from memory.common.access_control import (
     apply_access_filter_to_query,
     build_access_filter,
@@ -22,12 +23,14 @@ from memory.common.access_control import (
     user_can_edit,
 )
 from memory.common.db.connection import get_session
+from memory.common.scopes import SCOPE_ADMIN
 from memory.common.db.models import ForumComment, ForumPost, ForumSyncConfig, User, JobType
 from memory.common.db.models.source_items import Photo
 from memory.common.db.models.sources import LESSWRONG
 from memory.common import paths, settings
 from memory.common.celery_app import SYNC_BOOK, SYNC_LESSWRONG, SYNC_PHOTO, SYNC_REPORT
 from memory.common.celery_app import app as celery_app
+from memory.common.html_text import report_markup_error
 from memory.common.jobs import dispatch_job
 from memory.common.content_processing import clear_item_chunks
 from memory.common.db.models.source_items import Report
@@ -36,68 +39,6 @@ from memory.common.rate_limit import check_rate_limit_spec
 logger = logging.getLogger(__name__)
 
 router = APIRouter(tags=["content-sources"])
-
-
-# Default chunk size for streaming UploadFile reads. Picked to match
-# Starlette's internal SpooledTemporaryFile rollover threshold; large
-# enough that we don't cycle the loop excessively, small enough that
-# a 413 fires within ~1 MiB of the cap rather than after a full read.
-_UPLOAD_READ_CHUNK = 1024 * 1024  # 1 MiB
-
-
-async def read_upload_with_cap(
-    upload: UploadFile,
-    cap_bytes: int,
-    *,
-    request: Request | None = None,
-) -> bytes:
-    """Read the entire UploadFile body but refuse to exceed ``cap_bytes``.
-
-    Like ``request_body.read_request_body_with_cap`` it 413s early and reads
-    in chunks, but it does **not** stream the body to a destination — it buffers
-    every chunk in memory and returns ``bytes``. Peak RAM use is therefore
-    bounded by ``cap_bytes`` (plus a transient ~2× spike during the final
-    ``b"".join``), not by the chunk size; callers that hand the result to
-    ``Path.write_bytes`` will buffer once more on disk-write. The cap is
-    purely a DoS bound, not a streaming guarantee. (See follow-up audit
-    task for a real ``read_upload_streaming_to(destination)`` variant
-    that would let large uploads bypass API RAM entirely.)
-
-    1. If a ``request`` is supplied, do the cheap pre-check on the
-       declared ``Content-Length`` so an honestly-too-large client gets
-       413 before we read any bytes.
-    2. Read in 1 MiB chunks while accumulating a running total. As soon
-       as the running total exceeds ``cap_bytes`` raise a 413 — this
-       catches Transfer-Encoding: chunked uploads and Content-Length-
-       lying clients that the pre-check can't.
-
-    Returns the full body bytes on success.
-    """
-    if request is not None:
-        declared = request.headers.get("content-length")
-        if declared and declared.isdigit() and int(declared) > cap_bytes:
-            raise HTTPException(
-                status_code=413,
-                detail=(
-                    f"Upload too large. Maximum size is "
-                    f"{cap_bytes // (1024 * 1024)} MB"
-                ),
-            )
-
-    chunks: list[bytes] = []
-    total = 0
-    while chunk := await upload.read(_UPLOAD_READ_CHUNK):
-        total += len(chunk)
-        if total > cap_bytes:
-            raise HTTPException(
-                status_code=413,
-                detail=(
-                    f"Upload too large. Maximum size is "
-                    f"{cap_bytes // (1024 * 1024)} MB"
-                ),
-            )
-        chunks.append(chunk)
-    return b"".join(chunks)
 
 
 # === Photos ===
@@ -116,32 +57,19 @@ class PhotoResponse(BaseModel):
 @router.get("/photos")
 def list_photos(
     limit: int = Query(default=100, ge=1, le=500),
+    offset: int = Query(default=0, ge=0),
     user: User = Depends(require_rest_access),
     db: DBSession = Depends(get_session),
 ) -> list[PhotoResponse]:
-    """List photos the user has access to.
-
-    Note: Uses overfetch strategy to avoid loading all photos. If user has access
-    to fewer than `limit` photos in the first batch, fewer results are returned.
-    For guaranteed pagination, use cursor-based pagination (not yet implemented).
-    """
-    project_roles = get_user_project_roles(db, user)
-
-    # Overfetch to account for filtering, then filter by access.
-    # This avoids loading ALL photos into memory while still ensuring we get enough
-    # accessible ones. The multiplier accounts for typical access patterns.
-    # Limitation: may return fewer than `limit` results if user has sparse access.
-    overfetch_multiplier = 3
-    photos = (
-        db.query(Photo)
-        .order_by(Photo.exif_taken_at.desc().nulls_last())
-        .limit(limit * overfetch_multiplier)
+    """The photos the user may see, newest taken first."""
+    access_filter = build_access_filter(user, get_user_project_roles(db, user))
+    accessible_photos = (
+        apply_access_filter_to_query(db.query(Photo), access_filter, model=Photo)
+        .order_by(Photo.exif_taken_at.desc().nulls_last(), Photo.id.desc())
+        .offset(offset)
+        .limit(limit)
         .all()
     )
-
-    accessible_photos = [
-        photo for photo in photos if user_can_access(user, photo, project_roles)
-    ][:limit]
 
     return [
         PhotoResponse(
@@ -185,11 +113,11 @@ def delete_photo(
             detail="Only the photo's creator or an admin can delete it",
         )
 
-    # Delete chunks from Qdrant and PostgreSQL
     try:
         clear_item_chunks(photo, db)
-    except Exception:
+    except IOError:
         logger.exception(f"Error clearing chunks for photo {photo_id}")
+        raise HTTPException(status_code=503, detail="vector store unavailable, try again")
 
     # Delete the physical file if it exists
     if photo.filename:
@@ -197,7 +125,7 @@ def delete_photo(
         if file_path.exists():
             try:
                 file_path.unlink()
-                logger.info(f"Deleted file: {file_path}")
+                logger.info(f"Deleted the file of photo {photo_id}")
             except OSError:
                 logger.exception(f"Error deleting the file of photo {photo_id}")
 
@@ -215,12 +143,67 @@ class UploadResponse(BaseModel):
     status: str
     message: str
     job_id: int | None = None
-    task_id: str | None = None  # Deprecated: use job_id for status tracking
     filename: str | None = None
 
 
 ALLOWED_EBOOK_EXTENSIONS = {".epub", ".pdf", ".mobi", ".azw", ".azw3"}
-ALLOWED_IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".gif", ".webp", ".heic", ".heif"}
+# Types common.images decodes. Leaving HEIC/HEIF out of the form's accept list
+# makes iOS Safari convert them to JPEG on upload.
+ALLOWED_IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".gif", ".webp"}
+
+
+def upload_name(file: UploadFile, allowed_extensions: set[str]) -> str:
+    """The upload's base filename, once it has one with an allowed extension."""
+    if not file.filename:
+        raise HTTPException(status_code=400, detail="No filename provided")
+    if Path(file.filename).suffix.lower() not in allowed_extensions:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Invalid file type. Allowed: {', '.join(allowed_extensions)}",
+        )
+    return Path(file.filename).name
+
+
+async def save_upload(
+    request: Request, file: UploadFile, user: User, allowed_extensions: set[str], max_bytes: int, storage_dir: Path
+) -> tuple[Path, str]:
+    """Store an upload as ``{sha256}_{user id}_{name}``; returns its path and filename."""
+    name = upload_name(file, allowed_extensions)
+    # The cap keeps one user from filling FILE_STORAGE_DIR (shared with the
+    # Postgres/Qdrant volumes) with a multi-GB upload.
+    with Staged(max_bytes) as staged:
+        await stage_upload(file, staged, request)
+        filename = f"{staged.digest}_{user.id}_{name}"
+        path = await run_in_threadpool(staged.keep, storage_dir, filename)
+    return path, filename
+
+
+def comma_list(value: str) -> list[str]:
+    return [part.strip() for part in value.split(",") if part.strip()]
+
+
+def dispatch_upload(
+    db: DBSession, user: User, path: Path, filename: str, task_name: str, task_kwargs: dict, message: str
+) -> UploadResponse:
+    """Queue the ingest job for a stored upload, removing the file if queueing fails."""
+    try:
+        result = dispatch_job(
+            session=db,
+            job_type=JobType.CONTENT_INGEST,
+            task_name=task_name,
+            task_kwargs={"file_path": str(path), **task_kwargs},
+            user_id=user.id,
+        )
+    except Exception:
+        path.unlink(missing_ok=True)
+        logger.warning("Cleaned up orphaned file after dispatch failure")
+        raise
+    return UploadResponse(
+        status="queued" if result.is_new else result.job.status,
+        message=message,
+        job_id=result.job.id,
+        filename=filename,
+    )
 
 
 @router.post("/books/upload")
@@ -238,67 +221,23 @@ async def upload_book(
 
     Returns a job_id that can be used to track processing status via GET /jobs/{job_id}
     """
-    if not file.filename:
-        raise HTTPException(status_code=400, detail="No filename provided")
-
-    # Validate file extension
-    ext = Path(file.filename).suffix.lower()
-    if ext not in ALLOWED_EBOOK_EXTENSIONS:
-        raise HTTPException(
-            status_code=400,
-            detail=f"Invalid file type. Allowed: {', '.join(ALLOWED_EBOOK_EXTENSIONS)}",
-        )
-
-    # Ensure storage directory exists
-    settings.EBOOK_STORAGE_DIR.mkdir(parents=True, exist_ok=True)
-
-    # Generate unique filename to avoid collisions. Streaming-cap read
-    # bounds API memory and disk so a single authenticated user can't
-    # OOM the API container or fill FILE_STORAGE_DIR (shared with
-    # Postgres/Qdrant volumes) with a multi-GB upload.
-    content = await read_upload_with_cap(
-        file, settings.MAX_BOOK_UPLOAD_BYTES, request=request
+    path, filename = await save_upload(
+        request, file, user, ALLOWED_EBOOK_EXTENSIONS, settings.MAX_BOOK_UPLOAD_BYTES, settings.EBOOK_STORAGE_DIR
     )
-    content_hash = hashlib.sha256(content).hexdigest()[:12]
-    safe_filename = f"{content_hash}_{user.id}_{Path(file.filename).name}"
-    file_path = settings.EBOOK_STORAGE_DIR / safe_filename
-
-    # Save the file
-    file_path.write_bytes(content)
-    logger.info(f"Saved ebook to {file_path}")
-
-    # Parse tags
-    tag_list = [t.strip() for t in tags.split(",") if t.strip()] if tags else []
-
-    # Dispatch job with tracking - clean up file on failure
-    try:
-        result = dispatch_job(
-            session=db,
-            job_type=JobType.CONTENT_INGEST,
-            task_name=SYNC_BOOK,
-            task_kwargs={
-                "file_path": str(file_path),
-                "tags": tag_list,
-                "title": title,
-                "author": author,
-                "creator_id": user.id,
-                "creator_scopes": credential_scopes(user, request_api_key(request, db)),
-            },
-            user_id=user.id,
-        )
-    except Exception:
-        # Clean up the uploaded file if job dispatch fails
-        # Use missing_ok=True to avoid race condition if another process deleted it
-        file_path.unlink(missing_ok=True)
-        logger.warning(f"Cleaned up orphaned file after dispatch failure: {file_path}")
-        raise
-
-    return UploadResponse(
-        status="queued" if result.is_new else result.job.status,
-        message=f"Book '{file.filename}' uploaded and queued for processing",
-        job_id=result.job.id,
-        task_id=result.job.celery_task_id,
-        filename=safe_filename,
+    return dispatch_upload(
+        db,
+        user,
+        path,
+        filename,
+        SYNC_BOOK,
+        {
+            "tags": comma_list(tags),
+            "title": title,
+            "author": author,
+            "creator_id": user.id,
+            "creator_scopes": credential_scopes(user, request_api_key(request, db)),
+        },
+        f"Book '{file.filename}' uploaded and queued for processing",
     )
 
 
@@ -315,63 +254,21 @@ async def upload_photo(
 
     Returns a job_id that can be used to track processing status via GET /jobs/{job_id}
     """
-    if not file.filename:
-        raise HTTPException(status_code=400, detail="No filename provided")
-
-    # Validate file extension
-    ext = Path(file.filename).suffix.lower()
-    if ext not in ALLOWED_IMAGE_EXTENSIONS:
-        raise HTTPException(
-            status_code=400,
-            detail=f"Invalid file type. Allowed: {', '.join(ALLOWED_IMAGE_EXTENSIONS)}",
-        )
-
-    # Ensure storage directory exists
-    settings.PHOTO_STORAGE_DIR.mkdir(parents=True, exist_ok=True)
-
-    # Generate unique filename to avoid collisions. See upload_book for
-    # the rationale behind the streaming size cap.
-    content = await read_upload_with_cap(
-        file, settings.MAX_PHOTO_UPLOAD_BYTES, request=request
+    path, filename = await save_upload(
+        request, file, user, ALLOWED_IMAGE_EXTENSIONS, settings.MAX_PHOTO_UPLOAD_BYTES, settings.PHOTO_STORAGE_DIR
     )
-    content_hash = hashlib.sha256(content).hexdigest()[:12]
-    safe_filename = f"{content_hash}_{user.id}_{Path(file.filename).name}"
-    file_path = settings.PHOTO_STORAGE_DIR / safe_filename
-
-    # Save the file
-    file_path.write_bytes(content)
-    logger.info(f"Saved photo to {file_path}")
-
-    # Parse tags
-    tag_list = [t.strip() for t in tags.split(",") if t.strip()] if tags else []
-
-    # Dispatch job with tracking - clean up file on failure
-    try:
-        result = dispatch_job(
-            session=db,
-            job_type=JobType.CONTENT_INGEST,
-            task_name=SYNC_PHOTO,
-            task_kwargs={
-                "file_path": str(file_path),
-                "tags": tag_list,
-                "creator_id": user.id,
-                "creator_scopes": credential_scopes(user, request_api_key(request, db)),
-            },
-            user_id=user.id,
-        )
-    except Exception:
-        # Clean up the uploaded file if job dispatch fails
-        # Use missing_ok=True to avoid race condition if another process deleted it
-        file_path.unlink(missing_ok=True)
-        logger.warning(f"Cleaned up orphaned file after dispatch failure: {file_path}")
-        raise
-
-    return UploadResponse(
-        status="queued" if result.is_new else result.job.status,
-        message=f"Photo '{file.filename}' uploaded and queued for processing",
-        job_id=result.job.id,
-        task_id=result.job.celery_task_id,
-        filename=safe_filename,
+    return dispatch_upload(
+        db,
+        user,
+        path,
+        filename,
+        SYNC_PHOTO,
+        {
+            "tags": comma_list(tags),
+            "creator_id": user.id,
+            "creator_scopes": credential_scopes(user, request_api_key(request, db)),
+        },
+        f"Photo '{file.filename}' uploaded and queued for processing",
     )
 
 
@@ -387,27 +284,20 @@ async def upload_report(
     title: str = Form(default=""),
     tags: str = Form(default=""),
     project_id: int | None = Form(default=None),
-    allow_scripts: bool = Form(default=False),
+    allow_scripts: bool | None = Form(default=None),
     allowed_connect_urls: str = Form(default=""),
     user: User = Depends(require_rest_access),
     db: DBSession = Depends(get_session),
 ) -> UploadResponse:
-    """Upload an HTML or PDF report for indexing.
+    """Upload an HTML or PDF report for indexing. Re-uploading a report keeps
+    the tags, allow_scripts and allowed_connect_urls the upload leaves out; a
+    non-admin's upload always turns scripts and connect URLs off.
 
     Args:
         allowed_connect_urls: Comma-separated list of external URLs allowed for CSP connect-src
     """
-    if not file.filename:
-        raise HTTPException(status_code=400, detail="No filename provided")
-
-    ext = Path(file.filename).suffix.lower()
-    if ext not in ALLOWED_REPORT_EXTENSIONS:
-        raise HTTPException(
-            status_code=400,
-            detail=f"Invalid file type. Allowed: {', '.join(ALLOWED_REPORT_EXTENSIONS)}",
-        )
-
-    report_format = "pdf" if ext == ".pdf" else "html"
+    name = upload_name(file, ALLOWED_REPORT_EXTENSIONS)
+    report_format = "pdf" if Path(name).suffix.lower() == ".pdf" else "html"
 
     # Stored XSS guard: allow_scripts makes serve_report run the uploaded
     # HTML's inline scripts (in an opaque-origin sandbox) under our domain,
@@ -421,93 +311,76 @@ async def upload_report(
             status_code=403,
             detail="allow_scripts=true requires admin scope",
         )
-    # Same logic for allowed_connect_urls: it widens connect-src in the
-    # CSP only when allow_scripts is also on, but a future serve_report
-    # change could honour it independently. Ignore the field for non-admins
-    # rather than 403 — keeps the upload flow usable.
+    # Explicitly off rather than "unchanged": a non-admin overwriting a report
+    # an admin enabled scripts on must not inherit that permission. The
+    # connect URLs widen the CSP connect-src, so they go the same way.
     if not is_admin:
-        allowed_connect_urls = ""
-    assert_project_membership(db, user, project_id)
+        allow_scripts, allowed_connect_urls = False, ""
+    assert_can_place(db, user, project_id, Report.default_sensitivity)
 
-    settings.REPORT_STORAGE_DIR.mkdir(parents=True, exist_ok=True)
-
-    # Streaming size cap, see upload_book for rationale.
-    content = await read_upload_with_cap(
-        file, settings.MAX_REPORT_UPLOAD_BYTES, request=request
-    )
-    content_hash = hashlib.sha256(content).hexdigest()[:12]
-    safe_filename = f"{content_hash}_{Path(file.filename).name}"
-    file_path = settings.REPORT_STORAGE_DIR / safe_filename
-    # Report.filename is FILE_STORAGE_DIR-relative (matches every other
-    # SourceItem subtype).
-    db_filename = paths.to_db_filename(file_path)
-    # Build the prefix directly rather than feeding a synthetic
-    # non-existent path through to_db_filename — clearer for the reader and
-    # doesn't lean on Path.resolve() lex-normalization for non-existent
-    # paths. content_hash is hex-only so safe to use in a LIKE prefix.
-    db_filename_prefix = (
-        paths.to_db_filename(settings.REPORT_STORAGE_DIR) + f"/{content_hash}_"
-    )
-
-    # An upload overwrites the report stored under the same filename; one
-    # with the same content under another name is a duplicate the worker
-    # skips. autoescape=True keeps `%`/`_` literal should the prefix ever
-    # include user-supplied bytes (content_hash is hex-only today).
-    target = db.query(Report).filter(Report.filename == db_filename).one_or_none()
-    duplicate = target or (
-        db.query(Report)
-        .filter(Report.filename.startswith(db_filename_prefix, autoescape=True))
-        .first()
-    )
-    if duplicate:
-        project_roles = get_user_project_roles(db, user) if not is_admin else {}
-        if not user_can_access(user, duplicate, project_roles):
-            raise HTTPException(status_code=403, detail="Cannot overwrite this report")
-    if target and not user_can_edit(user, target):
-        raise HTTPException(
-            status_code=403,
-            detail="Only the report's creator or an admin can overwrite it",
+    # Kept only once the overwrite checks pass, so a refused upload touches no stored report.
+    with Staged(settings.MAX_REPORT_UPLOAD_BYTES) as staged:
+        await stage_upload(file, staged, request)
+        if report_format == "html" and (
+            error := await run_in_threadpool(lambda: report_markup_error(staged.path.read_text(errors="replace")))
+        ):
+            raise HTTPException(status_code=413, detail=error)
+        content_hash = staged.digest
+        safe_filename = f"{content_hash}_{name}"
+        file_path = settings.REPORT_STORAGE_DIR / safe_filename
+        # Report.filename is FILE_STORAGE_DIR-relative (matches every other
+        # SourceItem subtype).
+        db_filename = paths.to_db_filename(file_path)
+        # Build the prefix directly rather than feeding a synthetic
+        # non-existent path through to_db_filename — clearer for the reader and
+        # doesn't lean on Path.resolve() lex-normalization for non-existent
+        # paths. content_hash is hex-only so safe to use in a LIKE prefix.
+        db_filename_prefix = (
+            paths.to_db_filename(settings.REPORT_STORAGE_DIR) + f"/{content_hash}_"
         )
 
-    file_path.write_bytes(content)
-    logger.info(f"Saved report to {file_path}")
-
-    tag_list = [t.strip() for t in tags.split(",") if t.strip()] if tags else []
-    url_list = (
-        [u.strip() for u in allowed_connect_urls.split(",") if u.strip()]
-        if allowed_connect_urls
-        else None
-    )
-
-    try:
-        result = dispatch_job(
-            session=db,
-            job_type=JobType.CONTENT_INGEST,
-            task_name=SYNC_REPORT,
-            task_kwargs={
-                "file_path": str(file_path),
-                "tags": tag_list,
-                "title": title or None,
-                "report_format": report_format,
-                "project_id": project_id,
-                "creator_id": user.id,
-                "existing_report_id": target.id if target else None,
-                "allow_scripts": allow_scripts,
-                "allowed_connect_urls": url_list,
-            },
-            user_id=user.id,
+        # An upload overwrites the report stored under the same filename; one
+        # with the same content under another name is a duplicate the worker
+        # skips. autoescape=True keeps `%`/`_` literal should the prefix ever
+        # include user-supplied bytes (content_hash is hex-only today).
+        target = db.query(Report).filter(Report.filename == db_filename).one_or_none()
+        duplicate = target or (
+            db.query(Report)
+            .filter(Report.filename.startswith(db_filename_prefix, autoescape=True))
+            .first()
         )
-    except Exception:
-        file_path.unlink(missing_ok=True)
-        logger.warning(f"Cleaned up orphaned file after dispatch failure: {file_path}")
-        raise
+        if duplicate:
+            project_roles = get_user_project_roles(db, user) if not is_admin else {}
+            if not user_can_access(user, duplicate, project_roles):
+                raise HTTPException(status_code=403, detail="Cannot overwrite this report")
+        if target and not user_can_edit(user, target):
+            raise HTTPException(
+                status_code=403,
+                detail="Only the report's creator or an admin can overwrite it",
+            )
 
-    return UploadResponse(
-        status="queued" if result.is_new else result.job.status,
-        message=f"Report '{file.filename}' uploaded and queued for processing",
-        job_id=result.job.id,
-        task_id=result.job.celery_task_id,
-        filename=safe_filename,
+        await run_in_threadpool(staged.keep, settings.REPORT_STORAGE_DIR, safe_filename)
+    logger.info("Saved a report")
+
+    url_list = comma_list(allowed_connect_urls) if allowed_connect_urls or not is_admin else None
+    return dispatch_upload(
+        db,
+        user,
+        file_path,
+        safe_filename,
+        SYNC_REPORT,
+        {
+            # None, unlike [], keeps a re-uploaded report's tags.
+            "tags": comma_list(tags) or None,
+            "title": title or None,
+            "report_format": report_format,
+            "project_id": project_id,
+            "creator_id": user.id,
+            "existing_report_id": target.id if target else None,
+            "allow_scripts": allow_scripts,
+            "allowed_connect_urls": url_list,
+        },
+        f"Report '{file.filename}' uploaded and queued for processing",
     )
 
 
@@ -542,31 +415,17 @@ class ForumSyncResponse(BaseModel):
     task_id: str
 
 
-@router.post("/forums/sync")
+@router.post("/forums/sync", dependencies=[require_scope(SCOPE_ADMIN)])
 def trigger_forum_sync(
     request: ForumSyncRequest,
     user: User = Depends(require_rest_access),
 ) -> ForumSyncResponse:
     """Trigger a LessWrong forum sync with the given parameters.
 
-    Restricted to admin scope and rate-limited per-user — the underlying
-    Celery task fans out to a third-party API and runs paid embeddings, so
-    the previous "any authenticated user can call this with max_items=1000"
-    posture was a budget-burn / queue-flood vector.
+    Restricted to admin scope and rate-limited per user: the task fans out to
+    a third-party API and runs paid embeddings.
     """
-    if not has_admin_scope(user):
-        raise HTTPException(
-            status_code=403,
-            detail="Forum sync is restricted to admin users.",
-        )
-
-    # Per-user rate limit: 1/minute. Keyed on user id alone — IP rotation
-    # would otherwise let a single admin mint a fresh bucket per request
-    # against an XFF-trusted proxy. (Earlier version of this concatenated
-    # ``rate_limit_key(http_request)`` to the user id; that compound key
-    # let a single user bypass the cap by rotating IPs/XFF, which is the
-    # opposite of what a per-user limit should do — Parvati flagged in
-    # PR #77.)
+    # Keyed on the user alone: adding the IP would let one user rotate IPs/XFF for fresh buckets.
     bucket_key = f"forum_sync:user:{user.id}"
     if not check_rate_limit_spec(bucket_key, FORUM_SYNC_RATE_LIMIT):
         raise HTTPException(
@@ -666,15 +525,13 @@ def forum_summary(
     )
 
 
-@router.put("/forums/settings")
+@router.put("/forums/settings", dependencies=[require_scope(SCOPE_ADMIN)])
 def update_forum_settings(
     settings_update: ForumSettings,
     user: User = Depends(require_rest_access),
     db: DBSession = Depends(get_session),
 ) -> ForumSettings:
     """Set how often and how much the scheduled forum sync fetches."""
-    if not has_admin_scope(user):
-        raise HTTPException(status_code=403, detail="Forum settings are restricted to admin users.")
     config = ForumSyncConfig.load(db, LESSWRONG)
     for field, value in settings_update.model_dump().items():
         setattr(config, field, value)

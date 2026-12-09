@@ -337,11 +337,16 @@ def test_unbound_legacy_token_is_not_sent(client, user, db_session):
     ("delete", "/notes-source/git/token", None),
     ("post", "/notes-source/sync", None),
 ])
-def test_restricted_admin_key_cannot_mutate_notes_configuration(client, user, db_session, sent, method, path, body):
+def test_admin_keys_cannot_mutate_notes_configuration(
+    client, user, db_session, sent, monkeypatch, method, path, body
+):
     from memory.common.db.models import APIKey
-    key = APIKey.create(user_id=user.id, name="restricted", scopes=["read"])
+    monkeypatch.setattr(settings, "DISABLE_AUTH", False)
+    user.scopes = ["*"]
+    # A key with no scopes of its own carries the admin's `*`
+    key = APIKey.create(user_id=user.id, name="key", scopes=None)
     db_session.add(key)
     db_session.commit()
     response = client.request(method, path, json=body, headers={"Authorization": f"Bearer {key.key}"})
-    assert response.status_code == 403
+    assert (response.status_code, response.json()["detail"]) == (403, "Sign in to the web UI to do this")
     assert sent() == []

@@ -17,6 +17,7 @@ from memory.parsers.html import (
     is_wordpress,
     is_substack,
     is_bloomberg,
+    make_soup,
 )
 
 
@@ -617,7 +618,7 @@ PARSER_REGISTRY = {
 }
 
 
-def get_parser_for_url(url: str, html: str) -> BaseHTMLParser:
+def get_parser_for_url(url: str, soup: BeautifulSoup) -> BaseHTMLParser:
     """Get the appropriate parser for a given URL."""
     domain = urlparse(url).netloc
 
@@ -625,7 +626,6 @@ def get_parser_for_url(url: str, html: str) -> BaseHTMLParser:
         if re.search(pattern, domain):
             return parser_class(url)
 
-    soup = BeautifulSoup(html, "html.parser")
     if is_wordpress(soup):
         return WordPressParser(url)
 
@@ -649,5 +649,5 @@ def parse_webpage(url: str) -> Article:
         Article object with extracted content and metadata
     """
     html = cast(str, fetch_html(url))
-    parser = get_parser_for_url(url, html)
-    return parser.parse(html, url)
+    soup = make_soup(html)
+    return get_parser_for_url(url, soup).parse_soup(soup, url)

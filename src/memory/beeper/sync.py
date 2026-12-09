@@ -2,7 +2,8 @@
 
 The WebSocket delivers at most once with no replay, so the HTTP reads here are
 what make collection complete: each collected chat is read forward from its
-newest cursor and backward from its oldest until Server has no more history.
+newest cursor and backward from its oldest until Server has no more history,
+and its newest page is read again for the edits and deletes it missed.
 Cursors are saved after each stored page, so a run cut short resumes there.
 """
 
@@ -201,6 +202,9 @@ async def sync_chat(chat_pk: int, budget: int, retry_stopped: bool = False) -> d
             save_cursor(chat_pk, "before", page.oldest_cursor, reached_end=not page.has_more)
             oldest, backfilled = page.oldest_cursor, not page.has_more
         else:
+            # Edits and deletes reach Memory only as live events, which a dropped
+            # socket or a failed event task loses: the newest page shows them again.
+            await store_messages(client, chat_pk, (await client.messages(chat_id)).items)
             processed, _, forward = await crawl(client, chat_pk, chat_id, newest, "after", budget)
             caught_up = forward == "end"
         if not backfilled and (retry_stopped or not stopped):

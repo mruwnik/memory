@@ -317,6 +317,29 @@ describe('token refresh', () => {
     },
   )
 
+  it.each([
+    ['a 502', async () => mockResponse({ status: 502 })],
+    ['a network error', async () => { throw new TypeError('Failed to fetch') }],
+  ])('keeps the session when /token fails with %s', async (_, token) => {
+    seedRefreshable()
+    let expired = false
+    mockFetch(async (input) => {
+      if (input.toString().endsWith('/token')) return token()
+      return mockResponse({ status: expired ? 401 : 200, json: me })
+    })
+    const { result } = renderHook(() => useAuth())
+    await waitFor(() => expect(result.current.isAuthenticated).toBe(true))
+
+    expired = true
+    await act(async () => {
+      await expect(result.current.apiCall('/foo')).rejects.toThrow()
+    })
+
+    expect(result.current.isAuthenticated).toBe(true)
+    expect(document.cookie).toContain('refresh_token=r1')
+    expect(document.cookie).toContain('access_token=old')
+  })
+
   it('shares one refresh between concurrent 401s', async () => {
     seedRefreshable()
     let releaseToken!: () => void

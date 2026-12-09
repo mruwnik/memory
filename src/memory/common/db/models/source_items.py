@@ -115,7 +115,7 @@ class MailMessage(SourceItem):
     id: Mapped[int] = mapped_column(
         BigInteger, ForeignKey("source_item.id", ondelete="CASCADE"), primary_key=True
     )
-    message_id: Mapped[str | None] = mapped_column(Text, unique=True)
+    message_id: Mapped[str | None] = mapped_column(Text)
     subject: Mapped[str | None] = mapped_column(Text)
     sender: Mapped[str | None] = mapped_column(Text)
     recipients: Mapped[list[str] | None] = mapped_column(ARRAY(Text))
@@ -133,7 +133,7 @@ class MailMessage(SourceItem):
 
     def __init__(self, **kwargs: Any) -> None:
         if not kwargs.get("modality"):
-            kwargs["modality"] = "email"
+            kwargs["modality"] = "mail"
         super().__init__(**kwargs)
 
     attachments: Mapped[list[EmailAttachment]] = relationship(
@@ -155,8 +155,9 @@ class MailMessage(SourceItem):
         clean_sender = clean_filename(self.sender or "")
         clean_folder = clean_filename(self.folder or "INBOX")
         # Per-message directory, so a sender's recurring "invoice.pdf" doesn't
-        # overwrite the previous one; derived from message_id so reingest reuses it.
-        message_key = self.message_id or (self.sha256 or b"").hex()
+        # overwrite the previous one; derived from account and message_id so
+        # reingest reuses it and another account's copy of the mail can't.
+        message_key = f"{self.email_account_id}:{self.message_id or (self.sha256 or b'').hex()}"
         message_dir = hashlib.sha256(message_key.encode()).hexdigest()[:16]
         return (
             pathlib.Path(settings.EMAIL_STORAGE_DIR)
@@ -176,13 +177,13 @@ class MailMessage(SourceItem):
         sender_emails = mail_addresses([self.sender or ""])
         return MailMessagePayload(
             **base,
-            message_id=self.message_id or "",  # type: ignore[arg-type]
-            subject=self.subject or "",  # type: ignore[arg-type]
-            sender=self.sender or "",  # type: ignore[arg-type]
-            recipients=self.recipients or [],  # type: ignore[arg-type]
+            message_id=self.message_id or "",
+            subject=self.subject or "",
+            sender=self.sender or "",
+            recipients=self.recipients or [],
             sender_email=sender_emails[0] if sender_emails else "",
             recipient_emails=mail_addresses(self.recipients or []),
-            folder=self.folder,  # type: ignore[arg-type]
+            folder=self.folder,  # pyright: ignore[reportArgumentType]
             email_account_id=self.email_account_id,
             date=(self.sent_at and self.sent_at.isoformat() or None),
         )
@@ -197,14 +198,18 @@ class MailMessage(SourceItem):
 
     @property
     def parsed_content(self) -> dict[str, Any]:
-        from memory.parsers.email import parse_email_message
+        from memory.parsers.email import MimeTooDeep, parse_email_message
 
         # A search hit reads the body several times; keyed on content so an edit reparses.
         key = self.content or ""
         cached = getattr(self, "parsed_mail", None)
         if cached is None or cached[0] != key:
-            result = parse_email_message(key, with_attachments=False)
-            cached = (key, dict(result) if result else {})
+            # Mail stored before the depth bound existed must still read, if only by its subject.
+            try:
+                result = dict(parse_email_message(key, with_attachments=False))
+            except MimeTooDeep:
+                result = {}
+            cached = (key, result)
             setattr(self, "parsed_mail", cached)
         return cached[1]
 
@@ -212,7 +217,7 @@ class MailMessage(SourceItem):
     def body(self) -> str:
         if self.parsed_body is not None:
             return self.parsed_body
-        return self.parsed_content["body"]
+        return self.parsed_content.get("body", "")
 
     def format_content(self, content: dict[str, Any]) -> str:
         sender = self.sender or content.get("from") or content.get("sender", "")
@@ -280,6 +285,7 @@ class MailMessage(SourceItem):
         Index("mail_tsv_idx", "tsv", postgresql_using="gin"),
         Index("mail_account_idx", "email_account_id"),
         Index("mail_imap_uid_idx", "email_account_id", "folder", "imap_uid"),
+        Index("mail_account_message_id_key", "email_account_id", "message_id", unique=True),
     )
 
     def get_data_source(self) -> Any:
@@ -355,10 +361,13 @@ class EmailAttachment(SourceItem):
 
     @property
     def display_contents(self) -> dict:
-        base = super().display_contents
+        mail = self.mail_message
         return {
-            **(base or {}),
-            **(self.mail_message.display_contents or {}),
+            **(super().display_contents or {}),
+            "subject": mail.subject,
+            "sender": mail.sender,
+            "recipients": mail.recipients,
+            "date": mail.sent_at and mail.sent_at.isoformat(),
         }
 
     # Add indexes
@@ -746,10 +755,9 @@ class SlackMessage(SourceItem):
 
         Returning the chain rather than a single source lets
         :meth:`resolve_access_control` pick ``project_id`` and
-        ``sensitivity`` independently — a channel with
-        ``sensitivity=confidential`` but no ``project_id`` no longer
-        silently drops its sensitivity intent in favour of the workspace's
-        looser default.
+        ``sensitivity`` independently: a channel with
+        ``sensitivity=confidential`` but no ``project_id`` keeps its
+        sensitivity instead of taking the workspace's looser default.
         """
         if not self.channel:
             return []
@@ -988,7 +996,7 @@ class Comic(SourceItem):
     id: Mapped[int] = mapped_column(
         BigInteger, ForeignKey("source_item.id", ondelete="CASCADE"), primary_key=True
     )
-    title: Mapped[str | None] = mapped_column(Text)  # type: ignore[assignment]
+    title: Mapped[str | None] = mapped_column(Text)  # pyright: ignore[reportIncompatibleMethodOverride]
     author: Mapped[str | None] = mapped_column(Text, nullable=True)
     published: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     volume: Mapped[str | None] = mapped_column(Text, nullable=True)
@@ -1148,7 +1156,7 @@ class BlogPost(SourceItem):
         BigInteger, ForeignKey("source_item.id", ondelete="CASCADE"), primary_key=True
     )
     url: Mapped[str | None] = mapped_column(Text, unique=True)
-    title: Mapped[str | None] = mapped_column(Text)  # type: ignore[assignment]
+    title: Mapped[str | None] = mapped_column(Text)  # pyright: ignore[reportIncompatibleMethodOverride]
     author: Mapped[str | None] = mapped_column(Text, nullable=True)
     published: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
@@ -1228,7 +1236,7 @@ class ForumPost(SourceItem):
         BigInteger, ForeignKey("source_item.id", ondelete="CASCADE"), primary_key=True
     )
     url: Mapped[str | None] = mapped_column(Text, unique=True)
-    title: Mapped[str | None] = mapped_column(Text)  # type: ignore[assignment]
+    title: Mapped[str | None] = mapped_column(Text)  # pyright: ignore[reportIncompatibleMethodOverride]
     description: Mapped[str | None] = mapped_column(Text, nullable=True)
     authors: Mapped[list[str] | None] = mapped_column(ARRAY(Text), nullable=True)
     published_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
@@ -1518,7 +1526,7 @@ class GithubItem(SourceItem):
     parent_number: Mapped[int | None] = mapped_column(Integer)
     commit_sha: Mapped[str | None] = mapped_column(Text)
     state: Mapped[str | None] = mapped_column(Text)
-    title: Mapped[str | None] = mapped_column(Text)  # type: ignore[assignment]
+    title: Mapped[str | None] = mapped_column(Text)  # pyright: ignore[reportIncompatibleMethodOverride]
     labels: Mapped[list[str] | None] = mapped_column(ARRAY(Text))
     author: Mapped[str | None] = mapped_column(Text)
     author_person_id: Mapped[int | None] = mapped_column(
@@ -1874,7 +1882,7 @@ class Report(SourceItem):
 
     @classmethod
     def get_collections(cls) -> list[str]:
-        return ["report"]
+        return ["doc"]
 
     def save_to_file(self, content: str | bytes | None = None) -> None:
         if not self.filename:
@@ -2001,7 +2009,7 @@ class AgentObservation(SourceItem):
         # 1. Semantic chunk - standard content representation
         chunks: list[extract.DataChunk] = []
         # Cast to Evidence type (or None) for type checker
-        evidence: observation.Evidence | None = self.evidence  # type: ignore[assignment]
+        evidence: observation.Evidence | None = self.evidence  # pyright: ignore[reportAssignmentType]
         semantic_text = observation.generate_semantic_text(
             self.subject,
             self.observation_type,
@@ -2109,7 +2117,7 @@ class GoogleDoc(SourceItem):
     )  # For change detection
 
     # Document metadata
-    title: Mapped[str] = mapped_column(Text, nullable=False)  # type: ignore[assignment]
+    title: Mapped[str] = mapped_column(Text, nullable=False)  # pyright: ignore[reportIncompatibleMethodOverride]
     original_mime_type: Mapped[str | None] = mapped_column(
         Text, nullable=True
     )  # e.g., "application/vnd.google-apps.document"
@@ -2316,6 +2324,11 @@ class CalendarEvent(SourceItem):
         BigInteger, ForeignKey("calendar_accounts.id", ondelete="SET NULL"), nullable=True
     )
     calendar_name: Mapped[str | None] = mapped_column(Text, nullable=True)
+    # The provider's ids of the calendars the event was seen in, sorted; empty
+    # for an event stored before they were recorded
+    calendar_ids: Mapped[list[str]] = mapped_column(
+        ARRAY(Text), nullable=False, default=list, server_default="{}"
+    )
     external_id: Mapped[str | None] = mapped_column(Text, nullable=True)  # For dedup/sync
 
     # Relationship
@@ -2437,7 +2450,7 @@ class Meeting(SourceItem):
     )
 
     # Core metadata
-    title: Mapped[str | None] = mapped_column(Text, nullable=True)  # type: ignore[assignment]
+    title: Mapped[str | None] = mapped_column(Text, nullable=True)  # pyright: ignore[reportIncompatibleMethodOverride]
     meeting_date: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     duration_minutes: Mapped[int | None] = mapped_column(Integer, nullable=True)
     source_tool: Mapped[str | None] = mapped_column(Text, nullable=True)  # "fireflies", "granola", etc.
@@ -2487,6 +2500,7 @@ class Meeting(SourceItem):
         ),
         Index("meeting_extraction_status_idx", "extraction_status"),
         Index("meeting_calendar_event_idx", "calendar_event_id"),
+        Index("meeting_transcript_account_idx", "transcript_account_id"),
     )
 
     def __init__(self, **kwargs: Any) -> None:

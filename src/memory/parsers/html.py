@@ -2,19 +2,22 @@ import hashlib
 import logging
 import pathlib
 import re
+import time
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from email.utils import format_datetime
 from typing import Any
 from urllib.parse import urljoin, urlparse
 
+import httpx
 from bs4 import BeautifulSoup, Tag
 from PIL import Image as PILImage
 
 from memory.common import paths, settings
-from memory.common.downloads import safe_get, stream_download_to_path
+from memory.common.downloads import safe_stream, stream_download_to_path
 from memory.common.images import open_image
-from memory.common.html_text import html_to_markdown
+from memory.common.one_line_logs import log_url
+from memory.common.html_text import drop_raw_text_elements, html_to_markdown, split_point
 from memory.common.ssrf import UnsafeURLError, validate_public_url
 
 logger = logging.getLogger(__name__)
@@ -39,15 +42,20 @@ def is_safe_url(url: str) -> bool:
     try:
         validate_public_url(url)
     except UnsafeURLError as e:
-        logger.warning("Blocked unsafe URL %s: %s", url, e)
+        logger.warning("Blocked unsafe URL %s: %s", log_url(url), e)
         return False
     except Exception as e:  # pragma: no cover — defensive
-        logger.warning("Error validating URL %s: %s", url, e)
+        logger.warning("Error validating URL %s: %s", log_url(url), type(e).__name__)
         return False
     return True
 
 
 MAX_HTML_SIZE = 10 * 1024 * 1024  # 10 MB limit for HTML/feed downloads
+# The timeout bounds each read, so a server sending a byte every few seconds
+# would otherwise hold a shared ingest worker until the task's hour runs out.
+HTML_FETCH_SECONDS = 60
+# Across all of a page's images, for the same reason.
+PAGE_IMAGES_SECONDS = 60
 
 
 def fetch_html(
@@ -67,13 +75,15 @@ def fetch_html(
             This is how SSRF-gated feed callers keep feedparser's
             incremental-fetch optimisation: feedparser's own ``modified=``
             shortcut only fires when feedparser does the fetch itself, so
-            once the fetch is routed through ``safe_get`` the conditional
+            once the fetch is routed through ``safe_stream`` the conditional
             request has to be made here instead.
 
     Raises:
-        ValueError: If URL fails SSRF validation
-        requests.RequestException: On network errors
+        ValueError: If URL fails SSRF validation, or the body is over
+            MAX_HTML_SIZE or takes longer than HTML_FETCH_SECONDS
+        httpx.HTTPError: On network errors and error statuses
     """
+    deadline = time.monotonic() + HTML_FETCH_SECONDS
     if validate_url and not is_safe_url(url):
         raise ValueError(f"URL failed SSRF validation: {url}")
 
@@ -88,50 +98,49 @@ def fetch_html(
             as_utc.astimezone(timezone.utc), usegmt=True
         )
 
-    # ``safe_get`` follows redirects manually and re-validates each Location
-    # target — without this an attacker-controlled public URL can 302 to
-    # cloud IMDS or docker-network services. We pass ``validate_url=False``
-    # because the initial URL was already validated above.
     try:
-        response = safe_get(
-            url,
-            validate_url=False,
-            timeout=30,
-            headers=headers,
-            stream=True,
-        )
+        with safe_stream(url, headers=headers, timeout=30) as response:
+            return read_html(response, as_bytes, deadline)
     except UnsafeURLError as e:
         raise ValueError(f"URL failed SSRF validation during redirect: {e}") from e
 
-    try:
-        # 304 Not Modified carries no body — nothing changed since ``modified``.
-        # ``raise_for_status`` would not catch this (304 is not 4xx/5xx), so
-        # short-circuit explicitly rather than iterating an empty stream.
-        if response.status_code == 304:
-            return b"" if as_bytes else ""
 
-        response.raise_for_status()
+def read_html(response: httpx.Response, as_bytes: bool, deadline: float) -> str | bytes:
+    # 304 Not Modified carries no body: nothing changed since ``modified``.
+    if response.status_code == 304:
+        return b"" if as_bytes else ""
 
-        # Check Content-Length header
-        content_length = response.headers.get("Content-Length")
-        if content_length and int(content_length) > MAX_HTML_SIZE:
-            raise ValueError(f"Response too large: {content_length} bytes")
+    response.raise_for_status()
 
-        # Stream download with size limit (using list to avoid O(n^2) concatenation)
-        chunks = []
-        size = 0
-        for chunk in response.iter_content(chunk_size=8192):
-            size += len(chunk)
-            if size > MAX_HTML_SIZE:
-                raise ValueError("Response exceeded size limit during download")
-            chunks.append(chunk)
-        content = b"".join(chunks)
+    content_length = response.headers.get("Content-Length")
+    if content_length and int(content_length) > MAX_HTML_SIZE:
+        raise ValueError(f"Response too large: {content_length} bytes")
 
-        if as_bytes:
-            return content
-        return content.decode("utf-8", errors="replace")
-    finally:
-        response.close()
+    chunks = []
+    size = 0
+    # No chunk size: httpx would hold a trickle back until a full chunk, past the deadline.
+    for chunk in response.iter_bytes():
+        size += len(chunk)
+        if size > MAX_HTML_SIZE:
+            raise ValueError("Response exceeded size limit during download")
+        if time.monotonic() > deadline:
+            raise ValueError(f"Response took longer than {HTML_FETCH_SECONDS}s to download")
+        chunks.append(chunk)
+    content = b"".join(chunks)
+
+    if as_bytes:
+        return content
+    return content.decode("utf-8", errors="replace")
+
+
+def make_soup(html: str) -> BeautifulSoup:
+    """A tree of the first MAX_HTML_PARSE_CHARS characters of `html`, without
+    its scripts and styles."""
+    html = drop_raw_text_elements(html)
+    limit = settings.MAX_HTML_PARSE_CHARS
+    if len(html) > limit:
+        html = html[: split_point(html, limit)]
+    return BeautifulSoup(html, "html.parser")
 
 
 @dataclass
@@ -251,10 +260,12 @@ def extract_content_element(
     return soup.body
 
 
-def process_image(url: str, image_dir: pathlib.Path) -> PILImage.Image | None:
+def process_image(
+    url: str, image_dir: pathlib.Path, max_seconds: float | None = None
+) -> PILImage.Image | None:
     # SSRF protection: validate URL before fetching
     if not is_safe_url(url):
-        logger.warning(f"Blocked potentially unsafe image URL: {url}")
+        logger.warning(f"Blocked potentially unsafe image URL: {log_url(url)}")
         return None
 
     # Use SHA256 instead of MD5 for filename hashing
@@ -275,6 +286,7 @@ def process_image(url: str, image_dir: pathlib.Path) -> PILImage.Image | None:
             local_path,
             MAX_IMAGE_SIZE,
             headers={"User-Agent": "Mozilla/5.0"},
+            max_seconds=max_seconds,
         )
         if not ok:
             return None
@@ -282,7 +294,7 @@ def process_image(url: str, image_dir: pathlib.Path) -> PILImage.Image | None:
     try:
         return open_image(local_path)
     except IOError as e:
-        logger.warning(f"Failed to open image as PIL Image {local_path}: {e}")
+        logger.warning(f"Failed to open a downloaded image: {type(e).__name__}")
         return None
 
 
@@ -293,7 +305,8 @@ def process_images(
     Process the images in content: download them, update URLs, and return PIL Images.
 
     Only the first MAX_DOCUMENT_IMAGES ``<img>`` tags are fetched, and none once
-    MAX_DOCUMENT_IMAGE_BYTES have been stored; the rest keep their remote URLs.
+    MAX_DOCUMENT_IMAGE_BYTES have been stored or PAGE_IMAGES_SECONDS have passed;
+    the rest keep their remote URLs.
 
     Returns:
         Tuple of (updated_content, dict_of_pil_images)
@@ -306,26 +319,28 @@ def process_images(
         tag for tag in content.find_all("img") if isinstance(tag, Tag) and tag.get("src")
     ]
     stored_bytes = 0
+    deadline = time.monotonic() + PAGE_IMAGES_SECONDS
 
     for img_tag in tags[: settings.MAX_DOCUMENT_IMAGES]:
-        if stored_bytes >= settings.MAX_DOCUMENT_IMAGE_BYTES:
+        remaining = deadline - time.monotonic()
+        if stored_bytes >= settings.MAX_DOCUMENT_IMAGE_BYTES or remaining <= 0:
             break
         src = img_tag.get("src", "")
         try:
             url = to_absolute_url(str(src), base_url)
-            image = process_image(url, image_dir)
+            image = process_image(url, image_dir, max_seconds=remaining)
             if not image:
                 continue
 
-            if not image.filename:  # type: ignore
+            if not image.filename:  # pyright: ignore[reportAttributeAccessIssue]
                 continue
 
-            path = pathlib.Path(image.filename)  # type: ignore
+            path = pathlib.Path(image.filename)  # pyright: ignore[reportAttributeAccessIssue]
             stored_bytes += path.stat().st_size
             img_tag["src"] = paths.to_db_filename(path)
             images[img_tag["src"]] = image
         except Exception as e:
-            logger.warning(f"Failed to process image {src}: {e}")
+            logger.warning(f"Failed to process an image: {type(e).__name__}")
             continue
 
     return content, images
@@ -425,9 +440,9 @@ def extract_url(soup: BeautifulSoup, selectors: str, base_url: str = "") -> str 
 
 def is_substack(soup: BeautifulSoup | Tag) -> bool:
     return any(
-        "https://substackcdn.com" == a.attrs.get("href")  # type: ignore
+        "https://substackcdn.com" == a.attrs.get("href")
         for a in soup.find_all("link", {"rel": "preconnect"})
-        if hasattr(a, "attrs")  # type: ignore
+        if hasattr(a, "attrs")
     )
 
 
@@ -446,8 +461,8 @@ def is_bloomberg(soup: BeautifulSoup | Tag) -> bool:
     if contents := soup.select_one("#CONTENT .html"):
         body_select = "#CONTENT .html"
         soup = contents
-    urls = [a.attrs.get("href") for a in soup.select(f"{body_select} a")]  # type: ignore
-    return any(u.endswith("https://www.bloomberg.com/company/") for u in urls[:5] if u)  # type: ignore
+    urls = [a.attrs.get("href") for a in soup.select(f"{body_select} a")]
+    return any(u.endswith("https://www.bloomberg.com/company/") for u in urls[:5] if u)  # pyright: ignore[reportAttributeAccessIssue]
 
 
 class BaseHTMLParser:
@@ -481,7 +496,11 @@ class BaseHTMLParser:
 
     def parse(self, html: str, url: str) -> Article:
         """Parse HTML content and return structured article data."""
-        soup = BeautifulSoup(html, "html.parser")
+        return self.parse_soup(make_soup(html), url)
+
+    def parse_soup(self, soup: BeautifulSoup, url: str) -> Article:
+        """Structured article data from an already parsed page; strips
+        unwanted elements from `soup` in place."""
         self.base_url = self.base_url or get_base_url(url)
 
         metadata = self._extract_metadata(soup)

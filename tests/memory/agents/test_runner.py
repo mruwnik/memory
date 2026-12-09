@@ -1,10 +1,13 @@
 import asyncio
+import logging
 from datetime import datetime, timezone
 from decimal import Decimal
 
+import httpx
 import pytest
+from sqlalchemy.exc import OperationalError
 
-from memory.agents import provider_keys
+from memory.agents import provider_keys, runner
 from memory.agents.enqueue import TriggerInfo, enqueue_run
 from memory.agents.provider_keys import choose_key
 from memory.agents.runner import execute_run
@@ -113,6 +116,90 @@ async def test_answer_mode_returns_the_final_text(
         "web_searches": 0,
         "web_fetches": 0,
     }
+
+
+# A key's queued runs must not outlive its revocation or expiry.
+@pytest.mark.asyncio
+@pytest.mark.parametrize("dead", [{"revoked": True}, {"expires_at": datetime(2026, 1, 1, tzinfo=timezone.utc)}])
+async def test_a_run_whose_key_died_while_it_waited_never_starts(
+    db_session, regular_user, fake_providers, dead
+):
+    run_id = make_run(db_session, regular_user, FAKE_MODELS[0])
+    key = APIKey.create(user_id=regular_user.id, name="script", scopes=["*"])
+    db_session.add(key)
+    db_session.flush()
+    db_session.get(AgentRun, run_id).api_key_id = key.id
+    for field, value in dead.items():
+        setattr(key, field, value)
+    db_session.commit()
+    fake_providers.script = [reply("42")]
+
+    await execute_run(run_id, hub().factory())
+
+    run, steps = load(db_session, run_id)
+    assert (run.status, run.error, steps, fake_providers.requests) == (
+        "failed", f"the API key that started this run ({key.id}) is no longer valid", [], [],
+    )
+
+
+def revoke(key_id):
+    with make_session() as db:
+        db.get_one(APIKey, key_id).revoked = True
+        db.commit()
+
+
+@pytest.mark.asyncio
+async def test_revoking_the_key_ends_a_running_run_before_its_next_step(db_session, regular_user, fake_providers):
+    run_id = make_run(db_session, regular_user, FAKE_MODELS[0])
+    key = APIKey.create(user_id=regular_user.id, name="script", scopes=["*"])
+    db_session.add(key)
+    db_session.flush()
+    db_session.get(AgentRun, run_id).api_key_id = key.id
+    db_session.commit()
+    h = hub(revoke_me=lambda i: (revoke(key.id), ("ok", False))[1])
+    fake_providers.script = [calls(("t1", "revoke_me", {}), ("t2", "echo", {})), reply("done")]
+
+    await execute_run(run_id, h.factory())
+
+    run, _ = load(db_session, run_id)
+    assert (run.status, run.error, h.calls) == (
+        "failed", f"the API key that started this run ({key.id}) is no longer valid", ["revoke_me"],
+    )
+
+
+def db_dropped():
+    return OperationalError("COMMIT", {}, Exception("server closed the connection unexpectedly"))
+
+
+def failing_first(real, failures):
+    """``real``, raising a lost-connection error on its first ``failures`` calls."""
+    calls = []
+
+    def call(*args):
+        calls.append(args)
+        if len(calls) <= failures:
+            raise db_dropped()
+        return real(*args)
+
+    return call
+
+
+# The run's result is the one write it can't lose; its session expires by itself.
+@pytest.mark.asyncio
+@pytest.mark.parametrize("finish_failures, session_failures", [(0, 1), (2, 0)])
+async def test_a_database_blip_at_the_end_still_records_the_result(
+    db_session, regular_user, fake_providers, monkeypatch, finish_failures, session_failures
+):
+    run_id = make_run(db_session, regular_user, FAKE_MODELS[0])
+    fake_providers.script = [reply("42")]
+    monkeypatch.setattr(runner, "finish", failing_first(runner.finish, finish_failures))
+    monkeypatch.setattr(runner, "delete_session", failing_first(runner.delete_session, session_failures))
+    monkeypatch.setattr(runner, "FINISH_RETRY_SECONDS", 0)
+
+    await execute_run(run_id, hub().factory())
+
+    run, _ = load(db_session, run_id)
+    assert (run.status, run.result) == ("done", {"text": "42"})
 
 
 @pytest.mark.asyncio
@@ -595,7 +682,7 @@ async def test_deleting_the_api_key_after_enqueue_does_not_widen_scopes(
 
 @pytest.mark.asyncio
 async def test_unavailable_tools_fail_the_run_with_the_hubs_message(
-    db_session, regular_user, fake_providers
+    db_session, regular_user, fake_providers, caplog
 ):
     run_id = make_run(db_session, regular_user, "anthropic/m")
 
@@ -607,8 +694,30 @@ async def test_unavailable_tools_fail_the_run_with_the_hubs_message(
     await execute_run(run_id, broken)
 
     run, _ = load(db_session, run_id)
-    assert run.status == "failed"
-    assert "core_search (not visible to this user - missing scope?)" in run.error
+    assert (run.status, run.error) == (
+        "failed",
+        "tools unavailable: core_search (not visible to this user - missing scope?)",
+    )
+    # The user's setup, not a bug: nothing for the operator
+    assert [r for r in caplog.records if r.levelno >= logging.ERROR] == []
+
+
+async def provider_timeout():
+    raise httpx.ReadTimeout("the provider took too long")
+
+
+@pytest.mark.asyncio
+async def test_a_providers_failure_fails_the_run_without_an_operator_error(
+    db_session, regular_user, fake_providers, caplog
+):
+    run_id = make_run(db_session, regular_user, "anthropic/m")
+    fake_providers.script = [provider_timeout]
+
+    await execute_run(run_id, hub().factory())
+
+    run, _ = load(db_session, run_id)
+    assert (run.status, run.error) == ("failed", "ReadTimeout: the provider took too long")
+    assert [r for r in caplog.records if r.levelno >= logging.ERROR] == []
 
 
 @pytest.mark.asyncio
@@ -631,6 +740,28 @@ async def test_trimming_stubs_old_results_and_records_a_notice(
     assert last["messages"][2].content[0].text.startswith("[cleared: echo result")
     assert last["replay"] == [None] * len(last["messages"])
     assert steps[2].content[0]["text"] == "x" * 400  # stored transcript untouched
+
+
+@pytest.mark.asyncio
+async def test_a_trimmed_turn_is_priced_at_its_trimmed_size(
+    db_session, regular_user, fake_providers, monkeypatch
+):
+    # Turn 2 reports 40k context tokens ($0.04 at $1/MTok); trimming two of turn 1's
+    # 10k-token results brings the next request to ~20k ($0.02). The $0.03 left of the
+    # cap covers the trimmed request, not the untrimmed one.
+    monkeypatch.setattr(settings, "AGENT_CONTEXT_TRIM_AT_TOKENS", 30_000)
+    monkeypatch.setattr(settings, "AGENT_CONTEXT_TRIM_TO_TOKENS", 25_000)
+    run_id = make_run(db_session, regular_user, "anthropic/m", max_cost="0.07014")
+    fake_providers.script = [
+        calls(*[(f"t{i}", "echo", {"text": "x" * 40_000}) for i in range(4)]),
+        calls(("t4", "echo", {"text": "y"}), usage=AgentUsage(input_tokens=40_000, output_tokens=10)),
+        reply("done"),
+    ]
+
+    await execute_run(run_id, hub().factory())
+
+    run, _ = load(db_session, run_id)
+    assert (run.status, fake_providers.requests[-1]["params"].max_output_tokens) == ("done", 4000)
 
 
 # --- user provider keys ---------------------------------------------------------

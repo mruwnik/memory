@@ -474,8 +474,10 @@ class Delivery(Base):
     coalesced: Mapped[list[int]] = mapped_column(
         ARRAY(BigInteger), nullable=False, default=list, server_default="{}"
     )
-    # Deferred by a cap; one still over it when this passes is shed.
+    # Not sent before this: a cap's deferral, or the wait after a failed claim.
     not_before: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    # A cap deferred it once; still over a cap when not_before passes, it is shed.
+    held_back: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False, server_default="false")
     # Last handed to FIRE_SUBSCRIPTION; the sweep resends it if it's still pending.
     dispatched_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     # Times sent since it was routed or deferred, which spaces out its resends.

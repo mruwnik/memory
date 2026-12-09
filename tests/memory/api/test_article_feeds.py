@@ -318,54 +318,6 @@ def test_trigger_sync_not_found(mock_app, client, db_session, user):
     mock_app.send_task.assert_not_called()
 
 
-# ====== POST /article-feeds/discover tests ======
-
-
-@patch("memory.api.article_feeds.get_feed_parser")
-def test_discover_feed_success(mock_get_parser, client, db_session, user):
-    """Discover feed returns metadata from parser."""
-    mock_parser = MagicMock()
-    mock_parser.title = "Discovered Feed"
-    mock_parser.description = "A discovered feed"
-    mock_get_parser.return_value = mock_parser
-
-    response = client.post(
-        "/article-feeds/discover?url=https://example.com/blog"
-    )
-
-    assert response.status_code == 200
-    data = response.json()
-    assert data["url"] == "https://example.com/blog"
-    assert data["title"] == "Discovered Feed"
-    assert data["description"] == "A discovered feed"
-
-    mock_get_parser.assert_called_once_with("https://example.com/blog")
-
-
-@patch("memory.api.article_feeds.get_feed_parser")
-def test_discover_feed_no_parser_found(mock_get_parser, client, db_session, user):
-    """Discover feed returns 400 when parser cannot be found."""
-    mock_get_parser.return_value = None
-
-    response = client.post(
-        "/article-feeds/discover?url=https://example.com/not-a-feed"
-    )
-
-    assert response.status_code == 400
-    assert "Could not parse" in response.json()["detail"]
-
-
-@patch("memory.api.article_feeds.get_feed_parser")
-def test_discover_feed_invalid_url(mock_get_parser, client, db_session, user):
-    """Discover feed with invalid URL fails validation."""
-    response = client.post(
-        "/article-feeds/discover?url=not-a-url"
-    )
-
-    assert response.status_code == 422  # Validation error
-    mock_get_parser.assert_not_called()
-
-
 # ====== Helper function tests ======
 
 
@@ -454,25 +406,6 @@ def test_create_feed_rejects_ssrf_url(mock_validate, client, db_session, user):
     ]
     # Row must NOT have been written.
     assert db_session.query(ArticleFeed).count() == 0
-
-
-@patch("memory.api.article_feeds.get_feed_parser")
-@patch("memory.api.article_feeds.validate_public_url")
-def test_discover_feed_rejects_ssrf_url(
-    mock_validate, mock_get_parser, client, db_session, user
-):
-    """discover_feed must call the SSRF gate before fetching."""
-    mock_validate.side_effect = UnsafeURLError("targets non-public IP")
-
-    response = client.post(
-        "/article-feeds/discover",
-        params={"url": "http://10.0.0.5/admin"},
-    )
-
-    assert response.status_code == 400
-    assert response.json()["detail"][0]["loc"] == ["query", "url"]
-    # Parser must NOT have been called — the SSRF gate fired first.
-    mock_get_parser.assert_not_called()
 
 
 @patch("memory.api.article_feeds.celery_app")

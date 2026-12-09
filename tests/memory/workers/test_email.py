@@ -1,9 +1,9 @@
 import base64
 import contextlib
-import hashlib
 import imaplib
 import ipaddress
 import pathlib
+import re
 import socket
 import threading
 import time
@@ -16,6 +16,7 @@ import ssl
 
 from memory.common import embedding, paths, settings
 from memory.common.db.connection import make_session
+from memory.common.people import find_or_create_person
 from memory.common.db.models import (
     EmailAccount,
     EmailAttachment,
@@ -39,6 +40,7 @@ from memory.workers.email import (
     fetch_gmail_message,
     fetch_gmail_messages_by_ids,
     find_removed_emails,
+    FolderSearch,
     get_folder_uids,
     get_gmail_label_ids,
     get_gmail_service,
@@ -93,6 +95,7 @@ def test_process_attachment_inline(
         "content_type": "text/plain",
         "size": attachment_size,
         "content": b"a" * attachment_size,
+        "text": "\u00e9" * attachment_size,
     }
     message = MailMessage(
         id=1,
@@ -105,9 +108,7 @@ def test_process_attachment_inline(
         result = process_attachment(cast(Attachment, attachment), message)
 
     assert result is not None
-    assert cast(str, result.content) == attachment["content"].decode(
-        "utf-8", errors="replace"
-    )
+    assert result.content == attachment["text"]
     assert result.filename is None
 
 
@@ -138,15 +139,14 @@ def test_process_attachment_disk(attachment_size, max_inline_size, message_id):
 
     assert result is not None
     assert not cast(str, result.content)
-    message_dir = hashlib.sha256(message_id.encode()).hexdigest()[:16]
-    assert (
-        cast(str, result.filename)
-        == f"emails/sender_example_com/INBOX/{message_dir}/test_with_special_chars.txt"
+    assert re.fullmatch(
+        r"emails/sender_example_com/INBOX/[0-9a-f]{16}/test_with_special_chars\.txt",
+        cast(str, result.filename),
     )
 
 
 def test_process_attachment_same_name_from_same_sender_kept_apart():
-    def store(message_id: str, content: bytes) -> EmailAttachment | None:
+    def store(message_id: str, content: bytes, account_id: int = 1) -> EmailAttachment | None:
         attachment = {
             "filename": "invoice.pdf",
             "content_type": "application/pdf",
@@ -154,17 +154,19 @@ def test_process_attachment_same_name_from_same_sender_kept_apart():
             "content": content,
         }
         message = MailMessage(
-            message_id=message_id, sender="billing@example.com", folder="INBOX"
+            message_id=message_id, sender="billing@example.com", folder="INBOX", email_account_id=account_id
         )
         return process_attachment(cast(Attachment, attachment), message)
 
     october = store("<october@example.com>", b"october invoice")
     november = store("<november@example.com>", b"november invoice")
     october_again = store("<october@example.com>", b"october invoice")
+    forged = store("<october@example.com>", b"forged invoice", account_id=2)
 
-    assert october and november and october_again
+    assert october and november and october_again and forged
     assert october.filename != november.filename
     assert october_again.filename == october.filename
+    assert forged.filename != october.filename
     assert (settings.FILE_STORAGE_DIR / cast(str, october.filename)).read_bytes() == (
         b"october invoice"
     )
@@ -308,10 +310,9 @@ def test_process_attachments_mixed():
     assert cast(str, results[2].content) == "c" * 30
 
     # Verify large attachment has a path
-    message_dir = hashlib.sha256(b"<test@example.com>").hexdigest()[:16]
-    assert (
-        cast(str, results[1].filename)
-        == f"emails/sender_example_com/INBOX/{message_dir}/large.txt"
+    assert re.fullmatch(
+        r"emails/sender_example_com/INBOX/[0-9a-f]{16}/large\.txt",
+        cast(str, results[1].filename),
     )
 
 
@@ -397,6 +398,28 @@ def test_create_mail_message(db_session):
     }
 
 
+@pytest.mark.parametrize(
+    "sender",
+    [
+        "alice@example.com",
+        "Alice Smith <alice@example.com>",
+        '"Smith, Alice" <Alice@Example.com>',
+    ],
+)
+def test_mail_is_linked_to_its_senders_person(db_session, sender):
+    alice, _ = find_or_create_person(db_session, name="Alice", email="alice@example.com")
+    parsed_email = parse_email_message(
+        f"From: {sender}\nTo: bob@example.com\nSubject: Hi\nMessage-ID: 7\n\nHello\n"
+    )
+
+    mail_message = create_mail_message(
+        db_session=db_session, folder="INBOX", tags=[], parsed_email=parsed_email
+    )
+
+    assert mail_message.people == [alice]
+    assert mail_message.sender == sender
+
+
 def test_fetch_email(email_provider):
     # Configure the provider with sample emails
     email_provider.select("INBOX")
@@ -472,10 +495,16 @@ def test_fetch_emails_skips_messages_over_size_cap():
 
 
 @contextlib.contextmanager
-def scripted_imap_server(untagged: bytes, trickled: bytes = b"", byte_delay: float = 0.0):
+def scripted_imap_server(
+    untagged: bytes,
+    trickled: bytes = b"",
+    byte_delay: float = 0.0,
+    answers: dict[bytes, bytes] | None = None,
+):
     """A one-connection IMAP server on localhost: it greets, then answers every
-    command but CAPABILITY with ``untagged``, then ``trickled`` one byte every
-    ``byte_delay`` seconds, then a tagged OK."""
+    command but CAPABILITY with its untagged lines in ``answers``, else
+    ``untagged``, then ``trickled`` one byte every ``byte_delay`` seconds, then
+    a tagged OK."""
     server = socket.create_server(("127.0.0.1", 0))
 
     def serve():
@@ -487,7 +516,7 @@ def scripted_imap_server(untagged: bytes, trickled: bytes = b"", byte_delay: flo
                 if command == b"CAPABILITY":
                     conn.sendall(b"* CAPABILITY IMAP4rev1\r\n" + tag + b" OK done\r\n")
                     continue
-                conn.sendall(untagged)
+                conn.sendall((answers or {}).get(command, untagged))
                 for byte in trickled:
                     time.sleep(byte_delay)
                     conn.sendall(bytes([byte]))
@@ -514,6 +543,17 @@ def selected_connection(port: int) -> CappedIMAP4:
         conn = CappedIMAP4("127.0.0.1", port, timeout=5)
     conn.state = "SELECTED"  # the scripted server skips SELECT
     return conn
+
+
+def test_search_folder_reports_the_uidvalidity_its_select_received():
+    answers = {
+        b"SELECT": b"* 2 EXISTS\r\n* OK [UIDVALIDITY 42] ok\r\n",
+        b"UID": b"* SEARCH 1 2\r\n",
+    }
+    with scripted_imap_server(b"", answers=answers) as port:
+        result = search_folder(selected_connection(port), "INBOX", "ALL")
+
+    assert result == FolderSearch(uids=["1", "2"], uidvalidity="42")
 
 
 SIZE_WITH_LITERAL = b"* 1 FETCH (UID 1 RFC822.SIZE {2}\r\n99)\r\n"
@@ -678,6 +718,31 @@ def test_process_folder(folder, provider_kwargs, expected):
     assert result == expected
 
 
+def test_process_folder_decodes_an_8bit_part_by_its_own_charset():
+    raw = (
+        b"From: a@example.com\r\nMessage-ID: <latin@example.com>\r\n"
+        b'Content-Type: multipart/mixed; boundary="b"\r\n\r\n'
+        b'--b\r\nContent-Type: text/html; charset="iso-8859-1"\r\n'
+        b"Content-Transfer-Encoding: 8bit\r\n\r\n"
+        b'<meta charset="utf-8">\r\n' + "Café déjà vu".encode("latin-1") + b"\r\n"
+        b'--b\r\nContent-Type: text/plain; charset="utf-8"\r\n\r\n'
+        + "list — footer\r\n--b--\r\n".encode()
+    )
+    provider = cast(imaplib.IMAP4, MockEmailProvider({"INBOX": [{"uid": 1, "raw": raw}]}))
+    account = MagicMock(spec=EmailAccount)
+    account.id = 123
+
+    result = process_folder(
+        provider,
+        "INBOX",
+        account,
+        datetime(1970, 1, 1),
+        lambda messages: {"bodies": [message and message[1] for message in messages]},
+    )
+
+    assert ["Café déjà vu" in body and "list — footer" in body for body in result["bodies"]] == [True]
+
+
 def test_vectorize_email_basic(db_session, qdrant, mock_uuid4):
     mail_message = MailMessage(
         sha256=b"test_hash" + bytes(24),
@@ -828,7 +893,7 @@ def test_vectorize_email_marks_failed_attachment_and_continues(
     db_session.add_all([good, poison])
     db_session.flush()
 
-    def fake_embed(item):
+    def fake_embed(item, before_embed):
         if item is poison:
             raise Image.DecompressionBombError("161MP boom")
         return []
@@ -876,7 +941,7 @@ def test_vectorize_email_skips_attachments_over_embed_size(
     db_session.flush()
     embedded_items = []
 
-    def fake_embed(item):
+    def fake_embed(item, before_embed):
         embedded_items.append(item)
         return []
 
@@ -1001,16 +1066,32 @@ MOVED = "<moved@example.com>"
         ({"Trash": [{"uid": 7, "message_id": MOVED}]}, {}, None),
         ({"INBOX.Junk": [{"uid": 7, "message_id": MOVED}]}, {}, None),
         ({"Bin": [{"uid": 7, "message_id": MOVED}]}, {"Bin": "\\Trash"}, None),
+        # Moved out and back (or a server re-assigned its UID): still here
+        ({"INBOX": [{"uid": 102}, {"uid": 150, "message_id": MOVED}]}, {}, ("INBOX", "150")),
+        # A copy is kept elsewhere too: it stays in the folder it was synced from
+        (
+            {
+                "INBOX": [{"uid": 102}, {"uid": 150, "message_id": MOVED}],
+                "Archive": [{"uid": 7, "message_id": MOVED}],
+            },
+            {},
+            ("INBOX", "150"),
+        ),
         # Expunged: gone
         ({"Archive": []}, {}, None),
     ],
 )
+@pytest.mark.parametrize("uid_after_literal", [False, True])
 def test_delete_removed_emails_keeps_mail_moved_to_another_folder(
-    db_session, gmail_account, qdrant, elsewhere, folder_flags, expected
+    db_session, gmail_account, qdrant, elsewhere, folder_flags, expected, uid_after_literal
 ):
     provider = cast(
         imaplib.IMAP4,
-        MockEmailProvider({"INBOX": [{"uid": 102}], **elsewhere}, folder_flags=folder_flags),
+        MockEmailProvider(
+            {"INBOX": [{"uid": 102}], **elsewhere},
+            folder_flags=folder_flags,
+            uid_after_literal=uid_after_literal,
+        ),
     )
     add_stored_mail(db_session, gmail_account.id, "101", MOVED)
     add_stored_mail(db_session, gmail_account.id, "102", "<test-102@example.com>")
@@ -1026,6 +1107,128 @@ def test_delete_removed_emails_keeps_mail_moved_to_another_folder(
     }
     assert locations.get(MOVED) == expected
     assert locations["<test-102@example.com>"] == ("INBOX", "102")
+
+
+@pytest.mark.parametrize(
+    "stored_id,expected",
+    [
+        # Can't be searched for, so where it went can't be told: kept as it was
+        ("<caf\u00e9@x>", ("INBOX", "101")),
+        ("generated-" + "ab" * 32, ("INBOX", "101")),
+        ("<" + "a" * 300 + "@x>", ("INBOX", "101")),
+        # A folded header stored before ids were unfolded: found by its unfolded form
+        ("<fold\r\n ed@x>", ("Archive", "8")),
+    ],
+)
+def test_delete_removed_emails_handles_ids_that_cannot_be_sent_raw(
+    db_session, gmail_account, qdrant, stored_id, expected
+):
+    provider = MockEmailProvider(
+        {
+            "INBOX": [{"uid": 102}],
+            "Archive": [{"uid": 7, "message_id": MOVED}, {"uid": 8, "message_id": "<fold ed@x>"}],
+            "Trash": [{"uid": 3, "message_id": "<binned@x>"}],
+        }
+    )
+    add_stored_mail(db_session, gmail_account.id, "101", stored_id)
+    add_stored_mail(db_session, gmail_account.id, "103", MOVED)
+    add_stored_mail(db_session, gmail_account.id, "104", "<binned@x>")
+    db_session.commit()
+
+    delete_removed_emails(cast(imaplib.IMAP4, provider), db_session, gmail_account.id, "INBOX")
+
+    locations = {
+        m.message_id: (m.folder, m.imap_uid)
+        for m in db_session.query(MailMessage).filter(
+            MailMessage.email_account_id == gmail_account.id
+        )
+    }
+    # One unusable id doesn't stop the rest of the folder's pass
+    assert locations == {stored_id: expected, MOVED: ("Archive", "7")}
+
+
+def test_delete_removed_emails_remaps_a_folder_whose_uidvalidity_changed(
+    db_session, gmail_account, qdrant
+):
+    # After a mailbox rebuild UIDs restart, so an old UID can name another message
+    gmail_account.imap_uidvalidity = {"INBOX": "1"}
+    add_stored_mail(db_session, gmail_account.id, "101", "<a@x>")
+    add_stored_mail(db_session, gmail_account.id, "102", "<b@x>")
+    db_session.commit()
+    provider = MockEmailProvider(
+        {"INBOX": [{"uid": 1, "message_id": "<a@x>"}, {"uid": 101, "message_id": "<b@x>"}]},
+        uidvalidity={"INBOX": 2},
+    )
+
+    deleted = delete_removed_emails(
+        cast(imaplib.IMAP4, provider), db_session, gmail_account.id, "INBOX"
+    )
+
+    locations = {
+        m.message_id: m.imap_uid
+        for m in db_session.query(MailMessage).filter(
+            MailMessage.email_account_id == gmail_account.id
+        )
+    }
+    assert (deleted, locations) == (0, {"<a@x>": "1", "<b@x>": "101"})
+    db_session.refresh(gmail_account)
+    assert gmail_account.imap_uidvalidity == {"INBOX": "2"}
+
+
+def test_delete_removed_emails_searches_each_folder_in_batches(
+    db_session, gmail_account, qdrant
+):
+    provider = MockEmailProvider({"INBOX": [{"uid": 1}], "Archive": [], "Sent": []})
+    for uid in range(100, 220):
+        add_stored_mail(db_session, gmail_account.id, str(uid), f"<gone-{uid}@x>")
+    db_session.commit()
+
+    deleted = delete_removed_emails(
+        cast(imaplib.IMAP4, provider), db_session, gmail_account.id, "INBOX"
+    )
+
+    # 120 ids in batches of 50, in each of the 3 folders
+    assert (deleted, provider.header_searches) == (120, 9)
+
+
+def test_delete_removed_emails_keeps_search_lines_within_server_limits(
+    db_session, gmail_account, qdrant
+):
+    provider = MockEmailProvider(
+        {"INBOX": [{"uid": 1}], "Archive": [{"uid": 7, "message_id": MOVED}]}
+    )
+    long_ids = [f"<{uid}{'a' * 230}@x>" for uid in range(100, 150)]
+    for uid, message_id in zip(range(100, 150), long_ids):
+        add_stored_mail(db_session, gmail_account.id, str(uid), message_id)
+    add_stored_mail(db_session, gmail_account.id, "150", MOVED)
+    db_session.commit()
+
+    deleted = delete_removed_emails(
+        cast(imaplib.IMAP4, provider), db_session, gmail_account.id, "INBOX"
+    )
+
+    locations = {
+        m.message_id: (m.folder, m.imap_uid)
+        for m in db_session.query(MailMessage).filter(
+            MailMessage.email_account_id == gmail_account.id
+        )
+    }
+    assert (deleted, locations) == (50, {MOVED: ("Archive", "7")})
+
+
+def test_delete_removed_emails_deletes_nothing_once_the_lock_is_lost(
+    db_session, gmail_account, qdrant
+):
+    provider = MockEmailProvider({"INBOX": [{"uid": 1}], "Archive": []})
+    add_stored_mail(db_session, gmail_account.id, "101", "<gone@x>")
+    db_session.commit()
+
+    deleted = delete_removed_emails(
+        cast(imaplib.IMAP4, provider), db_session, gmail_account.id, "INBOX", lambda: False
+    )
+
+    assert deleted == 0
+    assert db_session.query(MailMessage).filter_by(message_id="<gone@x>").count() == 1
 
 
 @pytest.mark.transactional_db
@@ -1311,6 +1514,51 @@ def test_create_mail_message_with_account(db_session, test_user):
     assert mail_message.imap_uid == "456"
 
 
+@pytest.mark.parametrize(
+    "attachment, on_disk",
+    [
+        ("Content-Type: text/plain\n\nTotal: 10", False),
+        # Each account's copy has a file of its own
+        ("Content-Type: application/pdf\nContent-Transfer-Encoding: base64\n\nJVBERi0xLjQK", True),
+    ],
+)
+def test_mail_reaching_two_accounts_keeps_its_attachments_in_both(
+    db_session, test_user, attachment, on_disk
+):
+    accounts = [
+        EmailAccount(
+            name=name, email_address=f"{name}@example.com", account_type="imap",
+            folders=["INBOX"], tags=[], active=True, user_id=test_user.id,
+        )
+        for name in ("a", "b")
+    ]
+    db_session.add_all(accounts)
+    db_session.flush()
+    raw_email = (
+        "From: sender@example.com\nTo: a@example.com, b@example.com\nSubject: Invoice\n"
+        "Message-ID: <invoice@example.com>\nMIME-Version: 1.0\n"
+        'Content-Type: multipart/mixed; boundary="b"\n\n'
+        "--b\nContent-Type: text/plain\n\nSee attached\n"
+        '--b\nContent-Disposition: attachment; filename="invoice"\n'
+        f"{attachment}\n--b--"
+    )
+
+    mails = [
+        create_mail_message(
+            db_session, [], "INBOX", parse_email_message(raw_email), email_account_id=account.id
+        )
+        for account in accounts
+    ]
+    db_session.commit()
+
+    stored = [
+        db_session.query(EmailAttachment).filter_by(mail_message_id=mail.id).one().filename
+        for mail in mails
+    ]
+    assert [f is not None for f in stored] == [on_disk, on_disk]
+    assert len(set(stored)) == len(stored) - (not on_disk)
+
+
 # -----------------------------------------------------------------------------
 # Gmail sync tests
 # -----------------------------------------------------------------------------
@@ -1394,12 +1642,39 @@ def test_get_gmail_label_ids_unknown_label(mock_gmail_service):
         get_gmail_label_ids(mock_gmail_service, ["NonExistent"])
 
 
-def test_fetch_gmail_message(mock_gmail_service):
+@pytest.mark.parametrize(
+    "raw, raw_email",
+    [
+        (b"From: test@example.com\nSubject: Test\n\nBody", "From: test@example.com\nSubject: Test\n\nBody"),
+        ("From: test@example.com\nSubject: Test\n\nCafé 日本".encode(), "From: test@example.com\nSubject: Test\n\nCafé 日本"),
+        (
+            "From: t@example.com\nContent-Type: text/plain; charset=windows-1252\n"
+            "Content-Transfer-Encoding: 8bit\n\nCafé €5".encode("cp1252"),
+            "From: t@example.com\nContent-Type: text/plain; charset=windows-1252\n"
+            "Content-Transfer-Encoding: 8bit\n\nCafé €5",
+        ),
+        # A Latin-1 part beside a UTF-8 list footer: each keeps its own text.
+        (
+            b'From: t@example.com\nContent-Type: multipart/mixed; boundary="b"\n\n'
+            b"--b\nContent-Type: text/plain; charset=iso-8859-1\nContent-Transfer-Encoding: 8bit\n\n"
+            + "Café déjà vu".encode("latin-1")
+            + b"\n--b\nContent-Type: text/plain; charset=utf-8\nContent-Transfer-Encoding: 8bit\n\n"
+            + "list — footer".encode()
+            + b"\n--b--\n",
+            'From: t@example.com\nContent-Type: multipart/mixed; boundary="b"\n\n'
+            "--b\nContent-Type: text/plain; charset=iso-8859-1\nContent-Transfer-Encoding: 8bit\n\n"
+            "Café déjà vu"
+            "\n--b\nContent-Type: text/plain; charset=utf-8\nContent-Transfer-Encoding: 8bit\n\n"
+            "list — footer"
+            "\n--b--\n",
+        ),
+    ],
+)
+def test_fetch_gmail_message(mock_gmail_service, raw, raw_email):
     """Test fetching a raw Gmail message."""
     import base64
 
-    raw_email = "From: test@example.com\nSubject: Test\n\nBody"
-    encoded = base64.urlsafe_b64encode(raw_email.encode()).decode()
+    encoded = base64.urlsafe_b64encode(raw).decode()
 
     mock_gmail_service.users().messages().get().execute.return_value = {
         "raw": encoded,

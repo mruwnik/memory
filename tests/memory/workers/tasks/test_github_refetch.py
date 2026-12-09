@@ -13,7 +13,6 @@ from memory.agents import subscriptions
 from memory.agents.subscriptions import IngestConfig
 from memory.common.celery_app import SEND_NOTIFICATION
 from memory.common.content_processing import create_content_hash
-from memory.common.db import connection as db_connection
 from memory.common.db.models import AgentDefinition, Delivery, Event, GithubItem, PendingJob, Subscription, User
 from memory.common.db.models.sources import CONTENT_FULL, CONTENT_METADATA, GithubAccount, GithubRepo
 from memory.common.github import (
@@ -32,15 +31,6 @@ from memory.workers.tasks import github
 from tests.conftest import item_events, route_item
 
 OWN = "memory-bot"
-
-
-@pytest.fixture(autouse=True)
-def reset_db_cache():
-    db_connection._engine = None
-    db_connection._session_factory = None
-    yield
-    db_connection._engine = None
-    db_connection._session_factory = None
 
 
 def comment(id: int, author: str, at: str) -> GithubComment:
@@ -88,7 +78,7 @@ def pr_data(**overrides) -> GithubIssueData:
         checks_state="PENDING",
         draft=False,
     )
-    return GithubIssueData(**{**data, **overrides})  # type: ignore[typeddict-item]
+    return GithubIssueData(**{**data, **overrides})
 
 
 LATER = "2024-01-07T00:00:00Z"
@@ -172,6 +162,31 @@ def test_item_changes_matches_app_bot_logins_with_or_without_suffix(own):
 
     new = pr_data(comments=[comment(1, "memory-app", LATER)], reviews=[review(5, "memory-app[bot]")])
     assert github.item_changes(existing, new, {own}).tags == []
+
+
+def failing(*args):
+    raise requests.ConnectionError("down")
+
+
+@pytest.mark.parametrize(
+    "auth_type, verified_login, user_login, expected",
+    [
+        ("pat", OWN, failing, {OWN}),
+        # An account whose verification failed still knows itself, or its own
+        # comments would fire its PR subscriptions.
+        ("pat", None, lambda: OWN, {OWN}),
+        ("pat", None, failing, set()),
+        ("app", "testorg", failing, {"testorg", "memory-app[bot]"}),
+    ],
+)
+def test_own_logins(auth_type, verified_login, user_login, expected):
+    account = GithubAccount(id=1, auth_type=auth_type, verified_login=verified_login)
+    client = Mock(
+        get_authenticated_login=Mock(side_effect=user_login),
+        get_app_installation=Mock(return_value={"app_slug": "memory-app"}),
+    )
+
+    assert github.own_logins(account, client) == expected
 
 
 # --- Refetch task against a real DB, GitHub mocked at its HTTP boundary ---
@@ -771,7 +786,7 @@ def text_pr(**overrides) -> GithubIssueData:
             files=FILES,
         ),
     )
-    return GithubIssueData(**{**data, **overrides})  # type: ignore[typeddict-item]
+    return GithubIssueData(**{**data, **overrides})
 
 
 def stored_text(item: GithubItem) -> str:

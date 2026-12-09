@@ -3,6 +3,7 @@
 from unittest.mock import patch
 
 import pytest
+from sqlalchemy.exc import OperationalError
 
 from memory.agents import subscriptions
 from memory.common.db.models import (
@@ -87,6 +88,7 @@ def sample_message_data(discord_bot, discord_user, discord_channel):
     }
 
 
+@pytest.mark.stores_items("discord_message")
 def test_add_discord_message_success(db_session, sample_message_data, qdrant):
     """Test successful Discord message addition."""
     result = discord.add_discord_message(**sample_message_data)
@@ -367,6 +369,22 @@ def test_update_reactions_waits_for_a_message_not_stored_yet(db_session, attempt
         result = discord.update_reactions(999999, "add", emoji="👍", user_id="1", attempt=attempt)
 
     assert (result["status"], retry.called) == (status, retried)
+
+
+# Postgres down or restarting: retried like a missing message, not every second forever.
+@pytest.mark.parametrize(
+    "attempt, status, countdowns",
+    [(0, "retrying", [discord.RETRY_SECONDS]), (discord.RETRIES, "failed", [])],
+)
+def test_update_reactions_backs_off_and_gives_up_on_database_errors(db_session, attempt, status, countdowns):
+    error = OperationalError("SELECT", {}, Exception("server closed the connection unexpectedly"))
+    with (
+        patch.object(discord, "find_message", side_effect=error),
+        patch.object(discord.update_reactions, "apply_async") as retry,
+    ):
+        result = discord.update_reactions(999999, "add", emoji="👍", user_id="1", attempt=attempt)
+
+    assert (result["status"], [c.kwargs["countdown"] for c in retry.call_args_list]) == (status, countdowns)
 
 
 def test_delete_discord_messages_removes_rows(db_session, sample_message_data, qdrant):

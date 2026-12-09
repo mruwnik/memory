@@ -1,8 +1,8 @@
 import { describe, it, expect, beforeEach } from 'vitest'
 import { renderHook } from '@testing-library/react'
 import { useProjects } from './useProjects'
-import { mockFetchRoutes, setAuthCookies, clearCookies } from '@/test/utils'
-import { mcpResult, mcpArgsAt, mcpToolAt } from './mcpEnvelope.testhelper'
+import { mockFetch, mockFetchRoutes, mockResponse, setAuthCookies, clearCookies } from '@/test/utils'
+import { mcpResult, mcpArgsAt, mcpCalls, mcpToolAt, mcpToolError } from './mcpEnvelope.testhelper'
 
 const setup = () => renderHook(() => useProjects()).result.current
 
@@ -47,7 +47,7 @@ describe('useProjects.listProjects', () => {
   })
 
   it('throws when the result carries an error', async () => {
-    mockFetchRoutes({ projects_list_all: mcpResult({ error: 'denied' }) })
+    mockFetchRoutes({ projects_list_all: mcpToolError('denied') })
     const { listProjects } = setup()
     await expect(listProjects()).rejects.toThrow('denied')
   })
@@ -72,9 +72,30 @@ describe('useProjects.getProjectTree', () => {
   })
 
   it('throws on error', async () => {
-    mockFetchRoutes({ projects_list_all: mcpResult({ error: 'nope' }) })
+    mockFetchRoutes({ projects_list_all: mcpToolError('nope') })
     const { getProjectTree } = setup()
     await expect(getProjectTree()).rejects.toThrow('nope')
+  })
+})
+
+// projects_list_all with 502 matching projects: offset 0 holds 500, offset 500 the last 2.
+function mockProjectPages(field: 'projects' | 'tree') {
+  return mockFetch(async (_input, init) => {
+    const { offset, limit } = JSON.parse(String(init?.body)).params.arguments
+    const ids = Array.from({ length: 502 }, (_, i) => i + 1).slice(offset ?? 0, (offset ?? 0) + (limit ?? 100))
+    return mockResponse(mcpResult({ [field]: ids.map(id => ({ id, title: `P${id}`, children: [] })), count: 502 }))
+  })
+}
+
+describe('useProjects fetches every page unless a limit is given', () => {
+  it.each([
+    ['listProjects', 'projects' as const, (h: ReturnType<typeof setup>) => h.listProjects()],
+    ['getProjectTree', 'tree' as const, (h: ReturnType<typeof setup>) => h.getProjectTree()],
+  ])('%s', async (_name, field, call) => {
+    const fetchMock = mockProjectPages(field)
+    const out = await call(setup())
+    expect(out).toHaveLength(502)
+    expect(mcpCalls(fetchMock).map((_c, i) => mcpArgsAt(fetchMock, i).offset)).toEqual([0, 500])
   })
 })
 
@@ -106,7 +127,7 @@ describe('useProjects.getProject', () => {
   })
 
   it('throws on error', async () => {
-    mockFetchRoutes({ projects_fetch: mcpResult({ error: 'forbidden' }) })
+    mockFetchRoutes({ projects_fetch: mcpToolError('forbidden') })
     const { getProject } = setup()
     await expect(getProject(1)).rejects.toThrow('forbidden')
   })
@@ -132,7 +153,7 @@ describe('useProjects.createProject', () => {
   })
 
   it('throws when the result has an error', async () => {
-    mockFetchRoutes({ projects_upsert: mcpResult({ error: 'bad' }) })
+    mockFetchRoutes({ projects_upsert: mcpToolError('bad') })
     const { createProject } = setup()
     await expect(createProject({ title: 'T', team_ids: [1] })).rejects.toThrow('bad')
   })
@@ -156,7 +177,7 @@ describe('useProjects.updateProject', () => {
   })
 
   it('throws on error', async () => {
-    mockFetchRoutes({ projects_upsert: mcpResult({ error: 'conflict' }) })
+    mockFetchRoutes({ projects_upsert: mcpToolError('conflict') })
     const { updateProject } = setup()
     await expect(updateProject(1, { title: 'x' })).rejects.toThrow('conflict')
   })
@@ -173,7 +194,7 @@ describe('useProjects.deleteProject', () => {
   })
 
   it('throws on error', async () => {
-    mockFetchRoutes({ projects_delete: mcpResult({ error: 'in use' }) })
+    mockFetchRoutes({ projects_delete: mcpToolError('in use') })
     const { deleteProject } = setup()
     await expect(deleteProject(4)).rejects.toThrow('in use')
   })

@@ -65,6 +65,7 @@ def test_validate_caldav_url_rejects_private_ip_literals(url):
     assert exc.value.status_code == 400
 
 
+@pytest.mark.real_dns
 def test_validate_caldav_url_rejects_internal_hostname():
     """A hostname that DNS-resolves to an internal IP is rejected even if HTTPS."""
     fake_resolution = [(2, 0, 0, "", ("10.0.0.5", 0))]
@@ -92,6 +93,7 @@ def test_validate_caldav_url_accepts_public_https():
         _validate_caldav_url("https://caldav.example.com/dav/")  # no raise
 
 
+@pytest.mark.real_dns
 def test_validate_caldav_url_rejects_unresolvable_hostname():
     """Default-deny: an unresolvable hostname can't be inspected."""
     import socket

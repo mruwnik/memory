@@ -107,6 +107,8 @@ def error_message(header: dict[str, Any]) -> str:
         return "Not a PDF"
     if reason == "too_many_pages":
         return f"PDF has {header['pages']} pages (limit {settings.MAX_PDF_PAGES})"
+    if reason == "too_much_text":
+        return f"Document has more than {settings.MUPDF_MAX_TEXT_BYTES} bytes of text (MUPDF_MAX_TEXT_BYTES)"
     return f"MuPDF could not read the document ({header.get('type', reason)})"
 
 
@@ -121,6 +123,8 @@ def run_job(job: str, path: pathlib.Path, **params: Any) -> Iterator[Record]:
             "memory_bytes": settings.MUPDF_MEMORY_BYTES,
             "cpu_seconds": settings.MUPDF_CPU_SECONDS,
             "output_bytes": settings.MUPDF_OUTPUT_BYTES,
+            "max_text_bytes": settings.MUPDF_MAX_TEXT_BYTES,
+            "max_pages": settings.MAX_PDF_PAGES,
             **params,
         }
         run_child(request, tmp)
@@ -148,12 +152,12 @@ def pdf_pages(
     ``max_image_pixels`` for the first ``image_pages`` pages (all when None).
 
     Raises ValueError for a file MuPDF doesn't read as a PDF, one of more than
-    MAX_PDF_PAGES pages, or one whose parse breaches the child's limits.
+    MAX_PDF_PAGES pages or MUPDF_MAX_TEXT_BYTES of text, or one whose parse
+    breaches the child's limits.
     """
     records = run_job(
         "pdf_pages",
         path,
-        max_pages=settings.MAX_PDF_PAGES,
         image_pages=image_pages,
         max_image_pixels=max_image_pixels,
     )
@@ -164,8 +168,8 @@ def book_contents(path: pathlib.Path) -> BookContents:
     """The metadata, table of contents and text of every page of the book at
     ``path``, in whatever format MuPDF recognises it as.
 
-    Raises ValueError for a book MuPDF can't read or whose parse breaches the
-    child's limits.
+    Raises ValueError for a book MuPDF can't read, a PDF of more than
+    MAX_PDF_PAGES pages, or one whose parse breaches the child's limits.
     """
     records = run_job("ebook", path)
     first = next(records, None)

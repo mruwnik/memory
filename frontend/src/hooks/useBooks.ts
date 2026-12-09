@@ -43,7 +43,7 @@ export const useBooks = () => {
   }, [mcpCall])
 
   // Upload remains as API call since file uploads aren't MCP operations
-  const uploadBook = useCallback(async (file: File): Promise<{ task_id: string; status: string }> => {
+  const uploadBook = useCallback(async (file: File): Promise<{ job_id: number; status: string }> => {
     const formData = new FormData()
     formData.append('file', file)
 

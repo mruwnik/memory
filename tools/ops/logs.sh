@@ -30,8 +30,12 @@ HEADERS = (
     "During handling of the above exception, another exception occurred:",
     "The above exception was the direct cause of the following exception:",
 )
-FRAME = re.compile(r'  File "[^"]+", line \d+, in [\w<>.]+')
-EXCEPTION_TYPE = re.compile(r"[A-Za-z_][\w.]*(?=:|$)")
+# Any record's start, whatever its level: it ends the error record before it.
+RECORD = re.compile(r"\[\d{4}-\d\d-\d\d [\d:,]+: \w+/|(DEBUG|INFO|WARNING|ERROR|CRITICAL): ")
+# Only the app's and the interpreter's files: any other path names someone's machine.
+FRAME = re.compile(r'  File "/(app|usr/local/lib/python3\.\d+)/[^"]+", line \d+, in [\w<>.]+')
+# A dotted module path, then a CamelCase class.
+EXCEPTION_TYPE = re.compile(r"(?:[a-z_]\w*\.)*[A-Z]\w*(?=: |$)")
 SCRUB = [
     # Celery's "raised unexpected: <repr of the exception>": the type alone.
     (re.compile(r"( raised unexpected: [\w.]+).*"), r"\1"),
@@ -54,22 +58,28 @@ def scrub(text):
 
 
 def keep(lines):
-    in_traceback = False
+    # "record": inside an error record, where its traceback may start;
+    # "traceback": among its frames; None: anywhere else.
+    state = None
     for line in lines:
         ts, _, text = line.rstrip("\n").partition(" ")
         if LEVEL.match(text):
-            in_traceback = False
+            state = "record"
             yield ts, scrub(text)
+        elif RECORD.match(text):
+            state = None
+        elif state is None or not text:
+            continue
         elif text in HEADERS:
-            in_traceback = True
+            state = "traceback"
             yield ts, text
-        elif not in_traceback or not text:
+        elif state != "traceback":
             continue
         elif FRAME.fullmatch(text):
             yield ts, text
         elif not text.startswith(" "):
-            # The exception line closes the traceback.
-            in_traceback = False
+            # The exception line closes the traceback; a chained one may follow.
+            state = "record"
             exception = EXCEPTION_TYPE.match(text)
             if exception:
                 yield ts, exception.group()

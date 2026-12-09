@@ -4,10 +4,16 @@ Pages (the web UI, the OAuth login page) refuse to be framed, so another site ca
 overlay them and steer clicks or a password manager's autofill. Stored reports and
 files may be framed by the web UI itself, so they allow same-origin framing and send
 no referrer, keeping their URLs off any link a report author placed in them.
+
+An HTTPS deployment also pins browsers to HTTPS, so an on-path attacker can't answer
+a later plain-HTTP visit and serve the login form. Subdomains are left alone: they
+may be other services.
 """
 
 from starlette.datastructures import MutableHeaders
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
+
+from memory.common import settings
 
 SAME_ORIGIN_FRAMED_PREFIXES = ("/reports/", "/files/")
 
@@ -39,6 +45,8 @@ def apply_security_headers(headers: MutableHeaders, path: str) -> None:
     route_csp = headers.get("Content-Security-Policy")
     if route_csp:
         wanted["Content-Security-Policy"] = f"{route_csp}; {wanted['Content-Security-Policy']}"
+    if settings.SERVER_URL.startswith("https://"):
+        wanted["Strict-Transport-Security"] = "max-age=31536000"
     headers.update(wanted)
 
 

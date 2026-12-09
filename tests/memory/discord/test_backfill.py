@@ -4,7 +4,12 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import httpx
 import pytest
 
-from memory.common.celery_app import ADD_DISCORD_MESSAGE, BACKFILL_DISCORD_CHANNEL, DELETE_DISCORD_MESSAGES
+from memory.common.celery_app import (
+    ADD_DISCORD_MESSAGE,
+    BACKFILL_DISCORD_CHANNEL,
+    DELETE_DISCORD_MESSAGES,
+    VERIFY_DISCORD_MESSAGES,
+)
 from memory.common.db.models import (
     DiscordBot,
     DiscordBotServer,
@@ -13,6 +18,7 @@ from memory.common.db.models import (
     DiscordServer,
     DiscordUser,
 )
+from memory.common import discord_events
 from memory.discord import backfill, rest
 from memory.discord.backfill import snowflake_at
 from memory.discord.rest import BotAccess
@@ -130,7 +136,7 @@ async def test_backfill_pages_until_the_budget(db_session, fake_api):
     db_session.commit()
     fake = FakeDiscord(range(1, 8), page_size=3)
 
-    with patch.object(rest, "PAGE_SIZE", 3), patch.object(backfill, "PAGE_SIZE", 3), fake_api(fake):
+    with patch.object(rest, "PAGE_SIZE", 3), fake_api(fake):
         result = await backfill.backfill_channel_messages(ACCESS, 10, MagicMock(), max_messages=5)
 
     assert result == {"processed": 5, "done": False, "oldest_message_id": 3}
@@ -144,14 +150,41 @@ async def test_catch_up_and_history_have_separate_budgets(db_session, fake_api):
     add_message(db_session, stored)
     db_session.commit()
     newer = [snowflake_at(now - timedelta(minutes=m)) for m in (1, 2, 3)]
-    older = [stored - 1000, stored - 2000, stored - 3000]
+    window = snowflake_at(now - timedelta(days=2))
+    older = [window - 1000, window - 2000, window - 3000, window - 4000]
     celery_app = MagicMock()
 
+    # The catch-up re-reads the stored message too: 4 of its own, then 4 of history
     with fake_api(FakeDiscord([*newer, stored, *older])):
-        result = await backfill.backfill_channel_messages(ACCESS, 10, celery_app, max_messages=3)
+        result = await backfill.backfill_channel_messages(ACCESS, 10, celery_app, max_messages=4)
 
-    assert queued_ids(celery_app) == [*newer, *older]
+    assert queued_ids(celery_app) == [*newer, stored, *older]
     assert result["oldest_message_id"] == older[-1]
+
+
+@pytest.mark.asyncio
+async def test_a_catch_up_out_of_budget_continues_before_history(db_session, fake_api):
+    """After an outage longer than one budget, the next run resumes the catch-up
+    where it stopped: history starts below the oldest stored message, so the
+    rest of the outage would otherwise never be read."""
+    make_discord_rows(db_session)
+    now = datetime.now(timezone.utc)
+    stored = snowflake_at(now - timedelta(days=5))
+    add_message(db_session, stored)
+    db_session.commit()
+    outage = [snowflake_at(now - timedelta(days=d)) for d in (1, 2, 3, 4)]
+    older = [stored - 1000]
+    fake = FakeDiscord([*outage, stored, *older])
+    first, second = MagicMock(), MagicMock()
+
+    with fake_api(fake):
+        cut = await backfill.backfill_channel_messages(ACCESS, 10, first, max_messages=2)
+        rest_of_it = await backfill.backfill_channel_messages(
+            ACCESS, 10, second, max_messages=10, catch_up=cut["catch_up"]
+        )
+
+    assert (queued_ids(first), cut["done"]) == (outage[:2], False)
+    assert (queued_ids(second), rest_of_it["done"]) == ([*outage[2:], *older], True)
 
 
 @pytest.mark.asyncio
@@ -226,23 +259,59 @@ def sent(celery_app, task: str) -> list:
 
 
 @pytest.mark.asyncio
-async def test_catch_up_deletes_messages_gone_from_a_fully_read_window(db_session, fake_api):
+async def test_catch_up_has_messages_missing_from_a_fully_read_window_checked_one_by_one(
+    db_session, fake_api, monkeypatch
+):
+    monkeypatch.setattr(discord_events, "VERIFY_CHUNK", 2)
     make_discord_rows(db_session)
     now = datetime.now(timezone.utc)
     window = snowflake_at(now - timedelta(days=2))
-    kept, deleted = snowflake_at(now - timedelta(hours=5)), snowflake_at(now - timedelta(hours=6))
+    kept = snowflake_at(now - timedelta(hours=5))
+    missing = [snowflake_at(now - timedelta(hours=h)) for h in (6, 7, 8)]
     outside = window - 1000
-    for message_id in (kept, deleted, outside):
-        add_message(db_session, message_id)
+    rows = {message_id: add_message(db_session, message_id) for message_id in (kept, *missing, outside)}
     db_session.commit()
     celery_app = MagicMock()
 
     with fake_api(FakeDiscord([kept])):
         await backfill.backfill_channel_messages(ACCESS, 10, celery_app, max_messages=100)
 
-    assert [c.kwargs["kwargs"] for c in sent(celery_app, DELETE_DISCORD_MESSAGES)] == [
-        {"message_ids": [deleted], "bot_ids": [42]}
+    ids = sorted(rows[m].id for m in missing)
+    assert sent(celery_app, DELETE_DISCORD_MESSAGES) == []
+    assert [c.kwargs["args"] for c in sent(celery_app, VERIFY_DISCORD_MESSAGES)] == [
+        [42, ids[:2]], [42, ids[2:]]
     ]
+
+
+@pytest.mark.asyncio
+async def test_catch_up_checks_a_window_that_lists_nothing(db_session, fake_api):
+    # A bot without Read Message History is listed nothing; so is a quiet
+    # channel whose only recent message was deleted during an outage.
+    make_discord_rows(db_session)
+    now = datetime.now(timezone.utc)
+    recent = add_message(db_session, snowflake_at(now - timedelta(hours=5)))
+    older = snowflake_at(now - timedelta(days=30))
+    add_message(db_session, older)
+    db_session.commit()
+    celery_app = MagicMock()
+
+    with fake_api(FakeDiscord([older])):
+        await backfill.backfill_channel_messages(ACCESS, 10, celery_app, max_messages=100)
+
+    assert [c.kwargs["args"] for c in sent(celery_app, VERIFY_DISCORD_MESSAGES)] == [[42, [recent.id]]]
+
+
+@pytest.mark.asyncio
+async def test_a_short_page_does_not_end_the_listing(db_session, fake_api):
+    """A Discord-compatible API may cap its pages below the limit asked for."""
+    make_discord_rows(db_session)
+    db_session.commit()
+    celery_app = MagicMock()
+
+    with fake_api(FakeDiscord([5, 4, 3], page_size=2)):
+        result = await backfill.backfill_channel_messages(ACCESS, 10, celery_app, max_messages=100)
+
+    assert (queued_ids(celery_app), result["done"]) == ([5, 4, 3], True)
 
 
 @pytest.mark.asyncio
@@ -257,7 +326,7 @@ async def test_a_partly_read_window_deletes_nothing(db_session, fake_api):
     with fake_api(FakeDiscord(recent)):
         await backfill.backfill_channel_messages(ACCESS, 10, celery_app, max_messages=2)
 
-    assert sent(celery_app, DELETE_DISCORD_MESSAGES) == []
+    assert sent(celery_app, VERIFY_DISCORD_MESSAGES) == []
 
 
 @pytest.mark.asyncio

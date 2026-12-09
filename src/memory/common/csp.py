@@ -9,10 +9,8 @@ contain characters that would let an attacker break out of the directive:
 - Space separates source expressions within a single directive, so a value
   containing one would silently expand to multiple sources.
 
-This module is the single source of truth for that policy. Two call sites
-(``MCP/servers/reports.py`` at write-time, ``api/app.py`` at serve-time)
-previously kept their own copies of the forbidden-set and the predicate;
-keeping them in sync was a maintenance hazard.
+Both the write-time check (``MCP/servers/reports.py``) and the serve-time one
+(``api/app.py``) use this module.
 """
 
 from __future__ import annotations

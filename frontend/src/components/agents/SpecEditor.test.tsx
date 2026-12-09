@@ -44,7 +44,7 @@ const catalog: Catalog = {
       extras_schema: {},
     },
   ],
-  ceilings: { max_timeout_sec: 1800, max_runs_per_hour: 60, default_user_key_run_cost_usd: '2.00' },
+  ceilings: { max_timeout_sec: 1800, max_runs_per_hour: 60, default_user_key_run_cost_usd: '2.00', default_user_key_daily_cost_usd: '20.00' },
   default_model: 'anthropic/claude-sonnet-5-5',
   agents: [],
   subscription_source_types: ['blog_post', 'discord_message'],
@@ -110,6 +110,45 @@ describe('SpecEditor', () => {
   it('leaves max output tokens to the run by default', () => {
     renderWithRouter(<SpecEditor value={defaultSpec('anthropic/claude-sonnet-5-5')} catalog={catalog} onChange={vi.fn()} />)
     expect(screen.getByLabelText('Max output tokens')).toHaveValue(null)
+  })
+
+  it('shows a saved model the catalog no longer has, with its settings, and warns', () => {
+    const spec = { ...defaultSpec('anthropic/claude-retired-1'), reasoning: 'high' as const }
+    renderWithRouter(<SpecEditor value={spec} catalog={catalog} onChange={vi.fn()} />)
+    expect(screen.getByLabelText('Model')).toHaveDisplayValue('anthropic/claude-retired-1 (unavailable)')
+    expect(screen.getByLabelText('Reasoning')).toHaveDisplayValue('High')
+    expect(screen.getByText(/Runs fail until you pick another model/)).toBeInTheDocument()
+  })
+
+  it('filters the tool allowlist and summarises what is selected', async () => {
+    const { user } = renderWithRouter(<SpecEditor value={{ ...sonnet, tools: ['web_fetch'] }} catalog={catalog} onChange={vi.fn()} />)
+    const tools = screen.getByRole('group', { name: 'Tools' })
+    expect(within(tools).getByText('Selected (1): web_fetch')).toBeInTheDocument()
+
+    await user.type(within(tools).getByRole('searchbox', { name: 'Filter tools' }), 'disc')
+
+    expect(within(tools).getAllByRole('checkbox').map(c => c.closest('label')!.textContent)).toEqual(['discord_send_message· side effects'])
+  })
+
+  it('keeps a selected tool the catalog no longer lists, so it can be removed', async () => {
+    const onChange = vi.fn()
+    const { user } = renderWithRouter(<SpecEditor value={{ ...sonnet, tools: ['old_tool'] }} catalog={catalog} onChange={onChange} />)
+    const gone = screen.getByRole('checkbox', { name: /old_tool.*no longer available/ })
+    expect(gone).toBeChecked()
+    await user.click(gone)
+    expect(onChange).toHaveBeenLastCalledWith(expect.objectContaining({ tools: [] }))
+  })
+
+  it.each([
+    ['Temperature', { temperature: 3 }, 'Between 0 and 2'],
+    ['Max output tokens', { max_output_tokens: 200000 }, 'Between 1 and 128000'],
+    ['Max runs per hour (≤ 60)', { max_runs_per_hour: 61 }, 'Between 1 and 60'],
+  ])('flags an out-of-range %s before saving', (label, patch, message) => {
+    const onValidityChange = vi.fn()
+    const openai = { ...catalog, models: catalog.models.map(m => ({ ...m, capabilities: { ...m.capabilities, sampling_params: true } })) }
+    renderWithRouter(<SpecEditor value={{ ...sonnet, ...patch }} catalog={openai} onChange={vi.fn()} onValidityChange={onValidityChange} />)
+    expect(screen.getByLabelText(label)).toHaveAccessibleDescription(message)
+    expect(onValidityChange).toHaveBeenLastCalledWith(false)
   })
 
   it('marks tools with side effects', () => {

@@ -1,13 +1,16 @@
+import contextlib
 from typing import cast
 from celery import Task
 
 import json
 import os
 import subprocess
+import time
 import uuid
 import pytest
 import pathlib
 import redis
+import threading
 from contextlib import ExitStack, contextmanager
 from datetime import datetime, timedelta, timezone
 from unittest.mock import Mock, patch
@@ -83,6 +86,7 @@ def mock_empty_note():
     }
 
 
+@pytest.mark.stores_items("note")
 def test_sync_note_success(mock_note_data, mock_make_session, qdrant):
     """Test successful note synchronization."""
     result = notes.sync_note(**mock_note_data)
@@ -237,7 +241,7 @@ def test_sync_note_edit(mock_note_data, mock_make_session):
     # Verify no duplicate was created
     assert len(mock_make_session.query(Note).all()) == 1
     mock_make_session.refresh(existing_note)
-    assert existing_note.content == "bla bla bla"  # type: ignore
+    assert existing_note.content == "bla bla bla"
     assert existing_note.confidence_dict == {
         "observation_accuracy": 0.8,
         "predictive_value": 0.3,
@@ -509,7 +513,7 @@ def test_sync_note_create_only_refuses_existing_filename(mock_note_data, mock_ma
 
     assert result == {"status": "already_exists", "note_id": existing.id}
     mock_make_session.refresh(existing)
-    assert existing.content == "original"  # type: ignore
+    assert existing.content == "original"
 
 
 @pytest.mark.parametrize(
@@ -532,8 +536,8 @@ def test_sync_note_only_lets_the_owner_or_an_admin_overwrite(
     )
 
     mock_make_session.refresh(existing)
-    assert existing.content == expected  # type: ignore
-    assert existing.creator_id == regular_user.id  # type: ignore
+    assert existing.content == expected
+    assert existing.creator_id == regular_user.id
 
 
 @pytest.mark.parametrize("create_only", [False, True])
@@ -613,6 +617,38 @@ def test_git_notes_lock_waits_for_current_holder():
                 pass
 
     sleep.assert_called_once()
+
+
+def test_git_notes_lock_is_renewed_while_held_and_not_after(monkeypatch):
+    """A holder that outlives the TTL keeps the vault: a second git run would share its worktree."""
+    monkeypatch.setattr(notes, "GIT_NOTES_LOCK_TIMEOUT", 0.3)
+    renewals = []
+    monkeypatch.setattr(notes.Lock, "extend", lambda lock: renewals.append(lock.key) or True)
+
+    with notes.git_notes_lock("tracking"):
+        threading.Event().wait(0.5)
+    held = len(renewals)
+    threading.Event().wait(0.3)
+
+    assert (held >= 2, len(renewals)) == (True, held)
+
+
+def test_git_notes_lock_keeps_renewing_after_one_redis_error(monkeypatch):
+    monkeypatch.setattr(notes, "GIT_NOTES_LOCK_TIMEOUT", 0.3)
+    calls = []
+
+    def extend(lock):
+        calls.append(lock.key)
+        if len(calls) == 1:
+            raise redis.ConnectionError("blip")
+        return True
+
+    monkeypatch.setattr(notes.Lock, "extend", extend)
+
+    with notes.git_notes_lock("tracking") as lost:
+        threading.Event().wait(0.5)
+
+    assert (len(calls) >= 3, lost.is_set()) == (True, False)
 
 
 def test_git_notes_lock_gives_up_after_wait():
@@ -911,6 +947,60 @@ def test_git_tracking_never_writes_into_a_blocked_vault(tmp_path, block, step):
     assert last_status()["failed_step"] == step
 
 
+OLD = notes.GIT_NOTES_LOCK_TIMEOUT + 60
+
+
+@pytest.mark.parametrize(
+    "ages, saved, marker_left",
+    [
+        # A Memory git run killed after it took the lock
+        ({notes.MEMORY_GIT_MARKER: OLD + 10, "index.lock": OLD}, True, False),
+        # The user's own `git commit`, its message editor left open
+        ({"index.lock": OLD}, False, False),
+        ({notes.MEMORY_GIT_MARKER: OLD + 10, "index.lock": OLD + 20}, False, False),
+        # A git the killed worker started may still be running: cleared on a later run
+        ({notes.MEMORY_GIT_MARKER: OLD, "index.lock": 5}, False, True),
+    ],
+)
+def test_git_tracking_clears_only_an_index_lock_a_killed_memory_run_left(
+    tmp_path, ages, saved, marker_left
+):
+    vault, remote = make_vault(tmp_path, "master")
+    for name, age in ages.items():
+        (vault / ".git" / name).touch()
+        then = time.time() - age
+        os.utime(vault / ".git" / name, (then, then))
+
+    with contextlib.suppress(notes.VaultBusy):
+        save_note(vault, "new.md", "new")
+
+    git_dir = vault / ".git"
+    assert (
+        "new.md" in remote_files(remote, "master"),
+        (git_dir / "index.lock").exists(),
+        (git_dir / notes.MEMORY_GIT_MARKER).exists(),
+    ) == (saved, not saved, marker_left)
+
+
+def test_git_tracking_leaves_no_run_marker_when_it_finishes(tmp_path):
+    vault, _ = make_vault(tmp_path, "master")
+
+    save_note(vault, "new.md", "new")
+
+    assert not (vault / ".git" / notes.MEMORY_GIT_MARKER).exists()
+
+
+def test_git_tracking_aborts_a_merge_memory_started_and_never_finished(tmp_path):
+    vault, remote = make_vault(tmp_path, "master")
+    stop_mid_merge(vault, remote, tmp_path)
+    (vault / ".git" / notes.MEMORY_MERGE_MARKER).touch()
+
+    save_note(vault, "new.md", "new")
+
+    assert not (vault / ".git" / "MERGE_HEAD").exists()
+    assert "new.md" in head_files(vault)
+
+
 @pytest.fixture
 def deferred_writes():
     """Arguments of the file writes sync_note deferred while the vault was busy."""
@@ -1029,6 +1119,33 @@ def test_git_tracking_unstages_its_paths_when_commit_fails(tmp_path):
 
     assert git(vault, "status", "--porcelain") == "?? new.md"
     assert last_status()["failed_step"] == "commit"
+
+
+def refuse_extend(lock):
+    return False
+
+
+def fail_extend(lock):
+    raise redis.ConnectionError("redis restarting")
+
+
+@pytest.mark.parametrize("extend", [refuse_extend, fail_extend])
+def test_git_tracking_neither_commits_nor_pushes_once_its_lock_is_lost(tmp_path, monkeypatch, extend):
+    """Another worker may hold the vault by then: committing would run git alongside it."""
+    vault, remote = make_vault(tmp_path, "master")
+    monkeypatch.setattr(notes, "GIT_NOTES_LOCK_TIMEOUT", 0.3)
+    monkeypatch.setattr(notes.Lock, "extend", extend)
+
+    with notes.git_tracking(vault) as sync:
+        sync.track(vault / "new.md")
+        (vault / "new.md").write_text("new")
+        threading.Event().wait(0.5)
+
+    assert (remote_files(remote, "master"), head_files(vault), last_status()["failed_step"]) == (
+        {"existing.md"},
+        {"existing.md"},
+        "lock_lost",
+    )
 
 
 def test_git_tracking_skips_pulled_files_it_cannot_reindex(tmp_path, reindexed, mock_make_session):

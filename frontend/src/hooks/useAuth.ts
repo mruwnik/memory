@@ -46,6 +46,7 @@ const authedFetch = (endpoint: string, options: RequestInit, accessToken: string
   })
 }
 
+// Null when the server rejects the refresh token; throws when it can't answer.
 const requestRefresh = async (): Promise<string | null> => {
   const refreshToken = getCookie('refresh_token')
   const clientId = getClientId()
@@ -60,7 +61,8 @@ const requestRefresh = async (): Promise<string | null> => {
       client_id: clientId,
     }),
   })
-  if (!response.ok) return null
+  if (response.status === 400 || response.status === 401) return null
+  if (!response.ok) throw new Error(`Token refresh failed (${response.status})`)
 
   const tokens = await response.json()
   storeSession(tokens.access_token)
@@ -72,8 +74,9 @@ const requestRefresh = async (): Promise<string | null> => {
 
 // Refresh tokens are single-use and the server revokes the whole family when
 // one is replayed, so concurrent 401s (and tabs, which share the cookies)
-// must not each spend the same refresh token.
-let refreshInFlight: Promise<string | null> | null = null
+// must not each spend the same refresh token. Undefined: the server couldn't
+// answer, so the tokens are kept for the next try.
+let refreshInFlight: Promise<string | null | undefined> | null = null
 
 const refreshOnce = (staleAccessToken: string) => {
   if (refreshInFlight) return refreshInFlight
@@ -85,7 +88,7 @@ const refreshOnce = (staleAccessToken: string) => {
       return await requestRefresh()
     } catch (error) {
       console.error('Token refresh failed:', error)
-      return null
+      return undefined
     }
   }
   const locked = navigator.locks
@@ -94,7 +97,7 @@ const refreshOnce = (staleAccessToken: string) => {
 
   refreshInFlight = locked.then((accessToken) => {
     refreshInFlight = null
-    if (!accessToken) dropAuth()
+    if (accessToken === null) dropAuth()
     return accessToken
   })
   return refreshInFlight
@@ -143,6 +146,8 @@ export const useAuth = () => {
     const response = await authedFetch(endpoint, options, accessToken)
     if (response.status !== 401) return response
     const freshToken = await refreshOnce(accessToken)
+    // Handing back the 401 would read as a lost session to callers like checkAuth.
+    if (freshToken === undefined) throw new Error('Could not reach the server to refresh the session')
     return freshToken ? authedFetch(endpoint, options, freshToken) : response
   }, [])
 

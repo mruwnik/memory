@@ -93,14 +93,33 @@ def page_text(page: pymupdf.Page) -> str | None:
         return None
 
 
+class TextBudget:
+    """Refuses the document once its pages' text passes ``max_bytes``."""
+
+    def __init__(self, max_bytes: int):
+        self.left = max_bytes
+
+    def spend(self, text: str | None) -> str | None:
+        # json.dumps writes a lone surrogate, so counting it must not raise either.
+        self.left -= len(text.encode(errors="surrogatepass")) if text else 0
+        if self.left < 0:
+            raise Refused("too_much_text")
+        return text
+
+
+def check_page_count(doc: pymupdf.Document, max_pages: int) -> None:
+    if doc.page_count > max_pages:
+        raise Refused("too_many_pages", pages=doc.page_count)
+
+
 def pdf_pages(request: dict[str, Any], out: BinaryIO) -> None:
     """One record per page: its geometry, its text, and its render for the
     first ``image_pages`` pages (every page when that is None)."""
     with pymupdf.open(request["input"], filetype="pdf") as doc:
         if not doc.is_pdf:
             raise Refused("not_pdf")
-        if doc.page_count > request["max_pages"]:
-            raise Refused("too_many_pages", pages=doc.page_count)
+        check_page_count(doc, request["max_pages"])
+        budget = TextBudget(request["max_text_bytes"])
         image_pages = request["image_pages"]
         for page in doc.pages():
             header: dict[str, Any] = {
@@ -108,7 +127,7 @@ def pdf_pages(request: dict[str, Any], out: BinaryIO) -> None:
                 "number": page.number,
                 "width": page.rect.width,
                 "height": page.rect.height,
-                "text": page_text(page),
+                "text": budget.spend(page_text(page)),
                 "image": None,
             }
             blob = b""
@@ -119,8 +138,12 @@ def pdf_pages(request: dict[str, Any], out: BinaryIO) -> None:
 
 def ebook(request: dict[str, Any], out: BinaryIO) -> None:
     """A record with the book's metadata, table of contents and page count,
-    then one record with each page's text."""
+    then one record with each page's text. A PDF keeps the PDF page limit."""
     with pymupdf.open(request["input"]) as doc:
+        # MuPDF reads a PDF whatever the file claims to be.
+        if doc.is_pdf:
+            check_page_count(doc, request["max_pages"])
+        budget = TextBudget(request["max_text_bytes"])
         write_record(
             out,
             {
@@ -131,7 +154,7 @@ def ebook(request: dict[str, Any], out: BinaryIO) -> None:
             },
         )
         for number in range(doc.page_count):
-            write_record(out, {"kind": "text", "text": doc[number].get_text()})
+            write_record(out, {"kind": "text", "text": budget.spend(cast(str, doc[number].get_text()))})
 
 
 JOBS = {"pdf_pages": pdf_pages, "ebook": ebook}

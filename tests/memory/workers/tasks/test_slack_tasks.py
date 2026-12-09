@@ -124,6 +124,7 @@ def sample_message_data(slack_workspace, slack_channel, slack_app):
 
 @patch("memory.workers.tasks.slack.get_workspace_credentials")
 @patch("memory.workers.tasks.slack.build_user_cache")
+@pytest.mark.stores_items("slack_message")
 def test_store_slack_message_success(
     mock_build_cache, mock_get_creds, db_session, sample_message_data, slack_credentials, qdrant
 ):
@@ -268,33 +269,64 @@ def test_store_slack_message_with_reactions(
     assert message.reactions == {"thumbsup": ["U1", "U2"], "heart": ["U3"]}
 
 
+@pytest.mark.parametrize(
+    "original, edited, shown",
+    [
+        ("plain text the deploy is at 3pm today", "plain text the deploy is CANCELLED", "plain text the deploy is CANCELLED"),
+        ("<@U1> the deploy is at 3pm, see <https://x/runbook>", "<@U1> the deploy is CANCELLED", "@al the deploy is CANCELLED"),
+        ("plain text the deploy is at 3pm today", "<@U1> the deploy is CANCELLED", "@al the deploy is CANCELLED"),
+        ("<@U1> the deploy is at 3pm today", "plain text the deploy is CANCELLED", "plain text the deploy is CANCELLED"),
+    ],
+)
 @patch("memory.workers.tasks.slack.get_workspace_credentials")
 @patch("memory.workers.tasks.slack.build_user_cache")
 def test_store_slack_message_update_on_edit(
-    mock_build_cache, mock_get_creds, db_session, sample_message_data, slack_credentials, qdrant
+    mock_build_cache, mock_get_creds, db_session, sample_message_data, slack_credentials, qdrant,
+    original, edited, shown,
 ):
-    """Test updating an existing message when edited."""
     mock_get_creds.return_value = slack_credentials
-    mock_build_cache.return_value = {}
+    mock_build_cache.return_value = {"U1": "al"}
+    slack.store_slack_message(**sample_message_data | {"content": original})
 
-    # Add the message first
-    slack.store_slack_message(**sample_message_data)
-
-    # Update with edit
-    sample_message_data["content"] = "Edited content with enough text to be meaningful."
-    sample_message_data["edited_ts"] = "1704067300.000000"
-
-    result = slack.store_slack_message(**sample_message_data)
-
-    assert result["status"] == "updated"
+    result = slack.store_slack_message(
+        **sample_message_data | {"content": edited, "edited_ts": "1704067300.000000"}
+    )
 
     message = (
         db_session.query(SlackMessage)
         .filter_by(message_ts=sample_message_data["message_ts"])
         .first()
     )
-    assert message.content == "Edited content with enough text to be meaningful."
-    assert message.edited_ts == "1704067300.000000"
+    assert result["status"] == "updated"
+    assert (message.content, message.edited_ts) == (edited, "1704067300.000000")
+    assert message.title == f"{message.author_id}: {shown}"
+
+
+@pytest.mark.parametrize(
+    "has_credentials, shown",
+    [
+        (True, "@al the deploy is CANCELLED"),
+        # Without a token the names can't be resolved, so the row is left as it was.
+        (False, "@al the deploy is at 3pm today"),
+    ],
+)
+@patch("memory.workers.tasks.slack.get_workspace_credentials")
+@patch("memory.workers.tasks.slack.build_user_cache")
+def test_refresh_edited_slack_text_repairs_edits_stored_with_their_old_text(
+    mock_build_cache, mock_get_creds, db_session, sample_message_data, slack_credentials, qdrant,
+    has_credentials, shown,
+):
+    mock_get_creds.return_value = slack_credentials if has_credentials else None
+    mock_build_cache.return_value = {"U1": "al"}
+    # An edit stored before edits re-resolved their text.
+    edit = sample_message_data | {"content": "<@U1> the deploy is CANCELLED", "edited_ts": "1704067300.000000"}
+    db_session.add(slack._build_slack_message(edit, None, "@al the deploy is at 3pm today", []))
+    db_session.commit()
+
+    slack.refresh_edited_slack_text()
+
+    db_session.expire_all()
+    assert db_session.query(SlackMessage).one().title == f"U12345678: {shown}"
 
 
 def ts_days_ago(days: float) -> str:
@@ -759,10 +791,9 @@ def _stub_slack_message(content: str = "", edited_ts: str | None = None) -> Slac
         # same message_ts; if it does, take incoming so polling-emitted later
         # corrects a half-applied earlier insert)
         ("differing_content_no_edits", "v1", None, "v2", None, True, "v2", None),
-        # Case 2 (B-pre-2 fix): incoming = original, existing already has edit.
-        # Overwrite content (canonical pre-edit) but PRESERVE existing.edited_ts
-        # so we don't lose the marker that the message has been edited.
-        ("original_arrives_after_edit", "edited_v2", "1700000010.0", "original_v1", None, True, "original_v1", "1700000010.0"),
+        # Case 2: incoming is a read from before the edit; every copy is a read
+        # of Slack's current state, so it's stale and the stored edit stays.
+        ("original_arrives_after_edit", "edited_v2", "1700000010.0", "original_v1", None, False, "edited_v2", "1700000010.0"),
         # Case 3: existing = original, incoming is a normal edit. Adopt new
         # edited_ts and content.
         ("edit_after_original", "v1", None, "v2", "1700000010.0", True, "v2", "1700000010.0"),
@@ -776,13 +807,7 @@ def _stub_slack_message(content: str = "", edited_ts: str | None = None) -> Slac
     ids=lambda c: c[0],
 )
 def test_merge_slack_message_state_ordering(case):
-    """B-pre-2 discriminator: edit-prefer-older-edited_ts semantics.
-
-    Locks the four ordering cases enumerated in slack-changes.md §1.4 so
-    common mutations (e.g., always overwriting edited_ts, dropping the
-    pre-edit content branch, or flipping the older/newer comparator) are
-    detected.
-    """
+    """The latest read of a message wins, however late it arrives."""
     (
         _name,
         existing_content,
@@ -1892,15 +1917,23 @@ def test_pushed_reactions_slack_cannot_serve_yet_are_retried(db_session, two_ten
     assert (result["status"], retry.called) == (status, retried)
 
 
-def test_update_slack_reactions_retries_a_lock_conflict(db_session, two_tenants, fake_slack):
+# A lock conflict, or Postgres down: backed off and capped, not every second forever.
+@pytest.mark.parametrize(
+    "attempt, status, retries",
+    [(0, "retrying", [(slack.REACTION_RETRY_SECONDS, 1)]), (slack.REACTION_RETRIES, "failed", [])],
+)
+def test_update_slack_reactions_retries_a_database_error_a_few_times(
+    db_session, two_tenants, fake_slack, attempt, status, retries
+):
     stored(db_session, two_tenants["A"])
     with (
         patch.object(slack, "store_reactions", side_effect=OperationalError("SELECT", {}, Exception("deadlock detected"))),
         patch.object(slack.update_slack_reactions, "apply_async") as retry,
     ):
-        result = react_pushed(two_tenants["A"], SHARED_CHANNEL)
+        result = react_pushed(two_tenants["A"], SHARED_CHANNEL, attempt=attempt)
 
-    assert (result["status"], retry.call_args.kwargs["kwargs"]["attempt"]) == ("retrying", 1)
+    sent = [(c.kwargs["countdown"], c.kwargs["kwargs"]["attempt"]) for c in retry.call_args_list]
+    assert (result["status"], sent) == (status, retries)
 
 
 def channel_rows(db_session) -> list[tuple]:

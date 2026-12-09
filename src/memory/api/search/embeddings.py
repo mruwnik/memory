@@ -1,5 +1,6 @@
 import logging
 import asyncio
+import contextvars
 from concurrent.futures import ThreadPoolExecutor
 from functools import partial
 from typing import Any, Callable, Final, cast, TYPE_CHECKING
@@ -8,7 +9,7 @@ import httpx
 from qdrant_client.http import models as qdrant_models
 from qdrant_client.http.exceptions import ResponseHandlingException
 
-from memory.common import embedding, extract, qdrant
+from memory.common import chunker, embedding, extract, qdrant
 from memory.common.collections import (
     MULTIMODAL_COLLECTIONS,
     TEXT_COLLECTIONS,
@@ -22,7 +23,7 @@ from memory.api.search.filters import (
     resolve_account_ids,
     resolve_beeper_chat_ids,
 )
-from memory.api.search.types import SearchFilters
+from memory.api.search.types import SearchFilters, max_merge
 from memory.common.db.connection import make_session
 
 # Qdrant accepts every logical filter key. Registry filters become payload
@@ -36,15 +37,17 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
-# Voyage and Qdrant calls get their own threads: a call abandoned by a timed-out
-# wait_for keeps its thread until the client timeout, and on the default
-# executor that would queue the search's database stages behind it.
+# Search's blocking work (Voyage, Qdrant, its database stages) gets its own
+# threads: a call abandoned by a timed-out wait_for keeps its thread until it
+# ends, and on asyncio's small default executor that would queue MCP auth and
+# tool visibility checks behind it.
 SEARCH_IO_EXECUTOR = ThreadPoolExecutor(max_workers=32, thread_name_prefix="search-io")
 
 
-async def run_search_io(fn: Callable, *args, **kwargs):
+async def run_search_io[**P, T](fn: Callable[P, T], *args: P.args, **kwargs: P.kwargs) -> T:
     loop = asyncio.get_running_loop()
-    return await loop.run_in_executor(SEARCH_IO_EXECUTOR, partial(fn, *args, **kwargs))
+    call = partial(contextvars.copy_context().run, fn, *args, **kwargs)
+    return await loop.run_in_executor(SEARCH_IO_EXECUTOR, call)
 
 
 class NoAccess:
@@ -228,19 +231,16 @@ def search_collection(
 
 
 async def query_chunks(
-    upload_data: list[extract.DataChunk],
+    queries: list[str],
     allowed_modalities: set[str],
     embedder: Callable,
     min_score: float = 0.3,
     limit: int = 10,
     filters: dict[str, Any] | None = None,
 ) -> dict[str, list[qdrant_models.ScoredPoint]]:
-    if not upload_data or not allowed_modalities:
-        return {}
-
-    chunks = [chunk for chunk in upload_data if chunk.data]
-    if not chunks:
-        logger.error(f"No chunks to embed for {allowed_modalities}")
+    # One vector per chunk-sized piece: embedding a long query whole would blur it into one point.
+    chunks = [extract.DataChunk(data=[piece]) for q in queries for piece in chunker.chunk_text(q)]
+    if not chunks or not allowed_modalities:
         return {}
 
     # The embedder is a blocking HTTP call; on the loop it would stall every
@@ -265,7 +265,7 @@ async def query_chunks(
 
     for collection, result in zip(collections, search_results):
         if isinstance(result, Exception):
-            logger.error(f"Search failed for collection {collection}: {result}")
+            logger.error(f"Search failed for collection {collection}: {type(result).__name__}")
             continue
 
         # Filter by min_score and add to collection results
@@ -284,7 +284,7 @@ def build_qdrant_special_filters(filters: "SearchFilters") -> list[dict[str, Any
       - min_confidences -> "confidence.{type}" range
 
     access_filter and person_id are NOT handled here — they build compound
-    conditions in :func:`search_chunks`.
+    conditions in :func:`vector_scores`.
 
     min/max_created_at are deliberately NOT emitted as Qdrant conditions: the
     chunk payload (``item_metadata``, built from ``SourceItem.as_payload()``)
@@ -315,6 +315,21 @@ def build_qdrant_special_filters(filters: "SearchFilters") -> list[dict[str, Any
     return result
 
 
+def qdrant_access_filter(access_filter: "AccessFilter | None") -> dict[str, Any] | None:
+    """The access part of a chunk search's Qdrant filter, or None when the
+    caller can see nothing. The "hidden" tombstone is excluded for everyone,
+    admins (``access_filter`` None) included."""
+    conditions = build_access_qdrant_filter(access_filter)
+    # NoAccess is its own type so a refactor can't confuse deny-all with [] (no filter).
+    if isinstance(conditions, NoAccess):
+        return None
+    qdrant_filter: dict[str, Any] = {"must_not": [{"key": "sensitivity", "match": {"value": "hidden"}}]}
+    if conditions:
+        # A nested should: at least one condition must match, ANDed with the rest of must.
+        qdrant_filter["must"] = [{"should": conditions}]
+    return qdrant_filter
+
+
 def require_access_filter(filters: "SearchFilters | None", caller: str) -> "SearchFilters":
     """Fail-closed gate on the documented three-layer access invariant.
 
@@ -341,8 +356,8 @@ def require_access_filter(filters: "SearchFilters | None", caller: str) -> "Sear
     return filters
 
 
-async def search_chunks(
-    data: list[extract.DataChunk],
+async def vector_scores(
+    queries: list[str],
     modalities: set[str] | None = None,
     limit: int = 10,
     min_score: float = 0.3,
@@ -353,7 +368,7 @@ async def search_chunks(
     Search across knowledge base using text query and optional files.
 
     Parameters:
-    - data: List of data to search in (e.g., text, images, files)
+    - queries: The query strings, each embedded separately
     - modalities: List of modalities to search in (e.g., "text", "photo", "doc")
     - limit: Maximum number of results
     - min_score: Minimum score to include in the search results
@@ -373,7 +388,7 @@ async def search_chunks(
             vector-search layer so a future caller that forgets
             ``access_filter`` cannot silently widen results).
     """
-    filters = require_access_filter(filters, "search_chunks")
+    filters = require_access_filter(filters, "vector_scores")
     reject_unknown_filter_keys(filters, allowed=QDRANT_ALLOWED_FILTER_KEYS)
     if modalities is None:
         modalities = set()
@@ -384,18 +399,12 @@ async def search_chunks(
     # compound conditions below.
     search_filters = build_registry_qdrant_filters(filters)
     # The account, network and chat filters resolve to ids with a DB query.
-    search_filters.extend(await asyncio.to_thread(build_qdrant_special_filters, filters))
+    search_filters.extend(await run_search_io(build_qdrant_special_filters, filters))
 
-    # Build the complete Qdrant filter. The "hidden" tombstone sensitivity is
-    # excluded for EVERYONE, including the admin / access_filter-None path: an
-    # always-present must_not guarantees no hidden chunk surfaces regardless of
-    # the access conditions built below.
-    qdrant_filter: dict[str, Any] = {
-        "must_not": [{"key": "sensitivity", "match": {"value": "hidden"}}],
-    }
-
-    if search_filters:
-        qdrant_filter["must"] = search_filters
+    qdrant_filter = qdrant_access_filter(filters.get("access_filter"))
+    if qdrant_filter is None:
+        return {}
+    qdrant_filter.setdefault("must", []).extend(search_filters)
 
     # Add person_id filter if present
     # This matches items where 'people' is null OR contains the person_id
@@ -407,55 +416,23 @@ async def search_chunks(
     # Person associations are populated during ingestion for: Meetings, Emails,
     # Slack/Discord messages, GoogleDocs, Tasks, and CalendarEvents.
     if (person_id := filters.get("person_id")) is not None:
-        person_filter = build_person_filter(person_id)
-        if "must" not in qdrant_filter:
-            qdrant_filter["must"] = []
-        qdrant_filter["must"].append(person_filter)
-
-    # Add access control filter if present
-    # Wrap in a nested Filter inside must for consistent structure
-    access_filter = filters.get("access_filter")
-    access_conditions = build_access_qdrant_filter(access_filter)
-    # Detect "no access" via the type-distinct ``NoAccess`` sentinel.
-    # The deny-all return is a separate type from ``list[...]`` so it
-    # cannot be confused with ``[]`` (superadmin / no filter needed) by
-    # any consumer — ``isinstance`` is the canonical discriminator and
-    # ``==``-based refactors cannot silently turn deny into allow-all.
-    if isinstance(access_conditions, NoAccess):
-        return {}
-    if access_conditions:
-        if "must" not in qdrant_filter:
-            qdrant_filter["must"] = []
-        # Wrap as nested Filter with should. The 'should' clause requires
-        # at least one condition to match by default. This ensures proper
-        # AND semantics with other must conditions.
-        access_nested_filter = {
-            "should": access_conditions,
-        }
-        qdrant_filter["must"].append(access_nested_filter)
+        qdrant_filter["must"].append(build_person_filter(person_id))
+    if not qdrant_filter["must"]:
+        del qdrant_filter["must"]
 
     results = await query_chunks(
-        data,
+        queries,
         modalities,
         embedding.embed_text if not multimodal else embedding.embed_mixed,
         min_score=min_score,
         limit=limit,
         filters=qdrant_filter if qdrant_filter else None,
     )
-    search_results = {k: results.get(k, []) for k in modalities}
-
-    # Return chunk IDs with their scores (take max score if chunk appears multiple times)
-    found_chunks: dict[str, float] = {}
-    for collection_results in search_results.values():
-        for r in collection_results:
-            chunk_id = str(r.id)
-            if chunk_id not in found_chunks or r.score > found_chunks[chunk_id]:
-                found_chunks[chunk_id] = r.score
-    return found_chunks
+    return max_merge({str(r.id): r.score for r in results.get(k, [])} for k in modalities)
 
 
 async def search_chunks_embeddings(
-    data: list[extract.DataChunk],
+    queries: list[str],
     modalities: set[str] | None = None,
     limit: int = 10,
     filters: SearchFilters | None = None,
@@ -478,8 +455,8 @@ async def search_chunks_embeddings(
     # Text embeddings produce lower scores, so we use 0.25.
     all_results = await asyncio.gather(
         asyncio.wait_for(
-            search_chunks(
-                data,
+            vector_scores(
+                queries,
                 modalities & TEXT_COLLECTIONS,
                 limit,
                 0.25,
@@ -489,8 +466,8 @@ async def search_chunks_embeddings(
             timeout,
         ),
         asyncio.wait_for(
-            search_chunks(
-                data,
+            vector_scores(
+                queries,
                 modalities & MULTIMODAL_COLLECTIONS,
                 limit,
                 0.4,
@@ -501,14 +478,7 @@ async def search_chunks_embeddings(
         ),
         return_exceptions=True,
     )
-    # Merge scores, taking max if chunk appears in both. One arm failing or
-    # timing out must not discard the other's results.
-    merged_scores: dict[str, float] = {}
-    for result_dict in all_results:
-        if isinstance(result_dict, BaseException):
-            logger.warning(f"Embedding search arm failed: {result_dict!r}")
-            continue
-        for chunk_id, score in result_dict.items():
-            if chunk_id not in merged_scores or score > merged_scores[chunk_id]:
-                merged_scores[chunk_id] = score
-    return merged_scores
+    # One arm failing or timing out must not discard the other's results.
+    for failure in (r for r in all_results if isinstance(r, BaseException)):
+        logger.warning(f"Embedding search arm failed: {failure!r}")
+    return max_merge(r for r in all_results if not isinstance(r, BaseException))

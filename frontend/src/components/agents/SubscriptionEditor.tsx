@@ -53,12 +53,13 @@ const LIST_FIELDS: [ListField, string][] = [
   ['changed_by_any', 'Only changes by'],
   ['exclude_changed_by', 'Ignore changes by'],
 ]
-type FlagField = 'mentions_me' | 'threads_im_in' | 'dms_to_me' | 'known_people_only'
+type FlagField = 'mentions_me' | 'threads_im_in' | 'dms_to_me' | 'known_people_only' | 'linked_to_me'
 const FLAGS: [FlagField, string][] = [
   ['mentions_me', 'Messages that mention my bots'],
   ['threads_im_in', "Threads I'm in"],
   ['dms_to_me', 'Direct messages to my bots'],
   ['known_people_only', 'Only authors who are known people'],
+  ['linked_to_me', "Also other people's items that name me (meetings, mail)"],
 ]
 // The form's labels for the keys the server names fields by: subscription_test's `failed`, and refusals.
 const FIELD_LABELS: Record<string, string> = Object.fromEntries([

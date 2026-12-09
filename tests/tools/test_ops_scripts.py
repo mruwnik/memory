@@ -57,6 +57,11 @@ case "$*" in
     *"--entrypoint tar qdrant -xzf"*) cat > "$FAKE_LOG.untar"; fails untar && exit 1 ;;
     "stop qdrant") fails qdrant_stop && exit 1 ;;
     *"--entrypoint find qdrant"*) ;;
+    *"--entrypoint bash qdrant -c "*)
+        script=${!#} q=/qdrant
+        fails qdrant_cp && script="cp() { return 1; }; $script"
+        bash -c "${script//$q/${FAKE_QDRANT:?}}" || exit 1 ;;
+    *"--entrypoint rm qdrant "*) path=${!#}; rm "${@: -2:1}" "${FAKE_QDRANT:?}${path#/qdrant}" || exit 1 ;;
     *"--storage-snapshot"*)
         fails qdrant_restore && exit 1
         for a in "$@"; do [[ $a == *:/restore/full.snapshot:ro ]] && cat "${a%%:*}" > "$FAKE_LOG.snapshot"; done
@@ -119,10 +124,11 @@ for path, value in [(dest, p["Value"]), (kms, p["KeyId"])]:
             printf '%s\\t' "$(cat "$f")"
         done
         echo ;;
-    ls) p=$(local_path "$3"); [[ -d $p ]] || exit 1
-        for f in "$p"/*; do
+    ls) p=$(local_path "$3")
+        if [[ -d $p ]]; then entries=("$p"/*); else entries=("$p"*); [[ -e ${entries[0]} ]] || exit 1; fi
+        for f in "${entries[@]}"; do
             [[ -d $f ]] && echo "                           PRE $(basename "$f")/" \\
-                || echo "2025-01-02 03:04:05        123 $(basename "$f")"
+                || echo "$(date -r "$f" '+%Y-%m-%d %H:%M:%S')        123 $(basename "$f")"
         done ;;
     cp) cat "$(local_path "$3")" ;;
     sync) mkdir -p "$4"; cp -a "$(local_path "$3")/." "$4/" ;;
@@ -233,6 +239,17 @@ def snapshot_tar(label: str) -> bytes:
     return out.getvalue()
 
 
+def sql_dump(label: str) -> str:
+    """The shape of a complete pg_dump: tables, then the trailer, then (since 15.14) \\unrestrict."""
+    return (
+        f"CREATE TABLE public.{label} (id integer);\n"
+        "--\n-- PostgreSQL database dump complete\n--\n\n\\unrestrict abc123\n\n"
+    )
+
+
+NEW_SQL = sql_dump("new")
+
+
 def gzip_bytes(plain: bytes) -> bytes:
     return subprocess.run(["gzip", "-c"], input=plain, capture_output=True, check=True).stdout
 
@@ -241,9 +258,9 @@ def gzip_bytes(plain: bytes) -> bytes:
 def backup_set(tmp_path):
     """An S3-shaped tree: a complete 2025-01-02 database set, plus file backups."""
     root = tmp_path / "s3"
-    encrypt(gzip_bytes(b"OLD SQL"), root / "databases/postgres-20250101.sql.gz.enc")
+    encrypt(gzip_bytes(sql_dump("old").encode()), root / "databases/postgres-20250101.sql.gz.enc")
     encrypt(snapshot_tar("old"), root / "databases/qdrant-20250101.snapshot.enc")
-    encrypt(gzip_bytes(b"NEW SQL"), root / "databases/postgres-20250102.sql.gz.enc")
+    encrypt(gzip_bytes(NEW_SQL.encode()), root / "databases/postgres-20250102.sql.gz.enc")
     encrypt(snapshot_tar("new"), root / "databases/qdrant-20250102.snapshot.enc")
     return root
 
@@ -418,6 +435,40 @@ def test_logs_scrubs_error_messages(box, message, expected):
     assert output.splitlines() == ["[api]", f"{TS} {ERROR} {expected}", "[worker]", "[slack-sync-worker]", "[scheduler-worker]"]
 
 
+WARNING = "[2026-10-24 10:00:01,000: WARNING/memory.api.search]"
+INFO = "[2026-10-24 10:00:01,000: INFO/memory.api.search]"
+FRAME = '  File "/app/src/memory/api/search/search.py", line 12, in run'
+
+
+@pytest.mark.parametrize(
+    "lines, expected",
+    [
+        # A WARNING's exc_info traceback isn't an error record's.
+        ([f"{WARNING} slow", "Traceback (most recent call last):", FRAME, "ValueError: x"], []),
+        # A traceback that follows no error record, e.g. one in an INFO line's content.
+        ([f"{INFO} {ITEM_TEXT}", "Traceback (most recent call last):", FRAME, "ValueError: x"], []),
+        # Another process's bare word interleaved in a traceback is no exception type.
+        (
+            [f"{ERROR} failed", "Traceback (most recent call last):", FRAME, "hunter2"],
+            [f"{ERROR} failed", "Traceback (most recent call last):", FRAME],
+        ),
+        # Frames outside the app and the interpreter's own files name someone's machine.
+        (
+            [f"{ERROR} failed", "Traceback (most recent call last):", '  File "/Users/alice/Divorce/plan.py", line 1, in x',
+             '  File "/usr/local/lib/python3.12/site-packages/httpx/_client.py", line 9, in send', "httpx.ConnectError: x"],
+            [f"{ERROR} failed", "Traceback (most recent call last):",
+             '  File "/usr/local/lib/python3.12/site-packages/httpx/_client.py", line 9, in send', "httpx.ConnectError"],
+        ),
+    ],
+    ids=["warning-traceback", "orphan-traceback", "bare-word", "foreign-frame"],
+)
+def test_logs_keeps_only_tracebacks_of_error_records(box, lines, expected):
+    code, output = ops(box, "logs", FAKE_LOGS=write_logs(box, api=lines))
+
+    assert code == 0, output
+    assert output.splitlines()[1:-3] == [f"{TS} {line}" for line in expected]
+
+
 def test_logs_cuts_a_task_exception_to_its_type(box):
     exception = repr(UnicodeDecodeError("utf-8", f"Projects/{ITEM_TEXT} \xff.md".encode("latin-1"), 9, 10, "bad"))
     line = f"{WORKER_LOG[0].split(' raised ')[0]} raised unexpected: {exception}"
@@ -545,7 +596,7 @@ def test_restore_picks_newest_complete_set_and_loads_decrypted_data(box, backup_
 
     assert code == 0, output
     log = calls(box)
-    assert (box.parent / "calls.log.psql").read_text() == "NEW SQL"
+    assert (box.parent / "calls.log.psql").read_text() == NEW_SQL
     assert (box.parent / "calls.log.snapshot").read_bytes() == snapshot_tar("new")
     assert "psql -q -v ON_ERROR_STOP=1 --single-transaction" in log
     assert log.index("--storage-snapshot /restore/full.snapshot --force-snapshot") < log.index("dropdb")
@@ -585,21 +636,75 @@ def test_restore_reads_s3_with_the_instance_role(box, backup_set):
 
     assert code == 0, output
     assert "aws s3 ls s3://bucket/pfx/databases/ --region eu-west-1" in calls(box)
-    assert (box.parent / "calls.log.psql").read_text() == "NEW SQL"
+    assert (box.parent / "calls.log.psql").read_text() == NEW_SQL
 
 
 @pytest.mark.parametrize(
     "missing", ["postgres-20250102.sql.gz.enc", "qdrant-20250102.snapshot.enc"]
 )
-def test_restore_refuses_an_incomplete_set_before_touching_anything(box, backup_set, missing):
+def test_restore_falls_back_to_the_newest_complete_set(box, backup_set, missing):
     (backup_set / "databases" / missing).unlink()
 
     code, output = ops(
         box, "restore-latest-backup", "--yes", **RESTORE_ENV, BACKUP_SOURCE=str(backup_set)
     )
 
+    assert code == 0, output
+    assert "Restoring the backup set of 20250101" in output
+    assert (box.parent / "calls.log.psql").read_text() == sql_dump("old")
+
+
+def test_restore_takes_an_older_set_by_date(box, backup_set):
+    code, output = ops(
+        box, "restore-latest-backup", "--yes", "20250101", **RESTORE_ENV, BACKUP_SOURCE=str(backup_set)
+    )
+
+    assert code == 0, output
+    assert (box.parent / "calls.log.psql").read_text() == sql_dump("old")
+    assert (box.parent / "calls.log.snapshot").read_bytes() == snapshot_tar("old")
+
+
+@pytest.mark.parametrize(
+    "date, message",
+    [
+        ("20250103", "incomplete backup set for 20250103"),
+        ("2025-01-01", "usage"),
+        ("../20250101", "usage"),
+        ("20250101 20250102", "usage"),
+    ],
+)
+def test_restore_refuses_a_date_without_a_complete_set_before_touching_anything(box, backup_set, date, message):
+    (backup_set / "databases" / "qdrant-20250102.snapshot.enc").rename(
+        backup_set / "databases" / "qdrant-20250103.snapshot.enc"
+    )
+
+    code, output = ops(
+        box, "restore-latest-backup", "--yes", *date.split(), **RESTORE_ENV, BACKUP_SOURCE=str(backup_set)
+    )
+
     assert code != 0
-    assert "incomplete" in output
+    assert message in output
+    assert "stop" not in calls(box)
+    assert "dropdb" not in calls(box)
+
+
+@pytest.mark.parametrize(
+    "dump",
+    [
+        "",  # pg_dump failed to connect
+        "CREATE TABLE public.t (id integer);\nCOPY public.t (id) FROM stdin;\n1\n",  # died mid-stream
+        "--\n-- PostgreSQL database dump complete\n--\n",  # complete, but of an empty database
+    ],
+)
+def test_restore_refuses_an_incomplete_dump_before_dropping_the_database(box, backup_set, dump):
+    encrypt(gzip_bytes(dump.encode()), backup_set / "databases/postgres-20250102.sql.gz.enc")
+
+    code, output = ops(
+        box, "restore-latest-backup", "--yes", **RESTORE_ENV, BACKUP_SOURCE=str(backup_set)
+    )
+
+    assert code != 0
+    assert "postgres-20250102.sql.gz.enc" in output
     assert "stop" not in calls(box)
     assert "dropdb" not in calls(box)
 
@@ -696,6 +801,49 @@ def test_restore_extracts_only_archives_of_backed_up_directories(box, backup_set
     assert code == 0, output
     assert not (box / "memory_files" / "emails").exists()
     assert "ignored: 1 entries" in output
+
+
+def test_restore_writes_nothing_of_a_truncated_archive(box, backup_set):
+    src = box.parent / "src"
+    (src / "emails").mkdir(parents=True)
+    (src / "emails" / "a.eml").write_text("mail")
+    (src / "emails" / "b.eml").write_bytes(os.urandom(200_000))
+    tar = subprocess.run(["tar", "-cz", "-C", str(src), "emails"], capture_output=True, check=True).stdout
+    encrypt(tar, backup_set / "emails.tar.gz.ssl")
+    archive = backup_set / "emails.tar.gz.ssl"
+    archive.write_bytes(archive.read_bytes()[:150_000])
+
+    code, output = ops(box, "restore-latest-backup", "--yes", **RESTORE_ENV, BACKUP_SOURCE=str(backup_set))
+
+    assert code != 0
+    assert "RESTORE FAILED in step files" in output
+    assert not (box / "memory_files" / "emails").exists()
+
+
+S3_ENV = {"S3_BACKUP_BUCKET": "bucket", "S3_BACKUP_PREFIX": "pfx"}
+
+
+# A directory crossing the 100 MB line switches cipher and name; the other
+# name stays in the bucket until it expires and must not be laid over the newer.
+@pytest.mark.parametrize("source", ["local", "s3"])
+@pytest.mark.parametrize(
+    "stale, fresh, fernet",
+    [("emails.tar.gz.ssl", "emails.tar.gz.enc", "fernet-bytes"), ("emails.tar.gz.enc", "emails.tar.gz.ssl", "")],
+)
+def test_restore_extracts_only_the_newer_archive_of_a_directory(box, backup_set, source, stale, fresh, fernet):
+    add_file_backups(box, backup_set)
+    (backup_set / "notes.tar.gz.enc").unlink()
+    shutil.copy(backup_set / "emails.tar.gz.ssl", backup_set / "emails.tar.gz.enc")
+    (backup_set / "emails.tar.gz.enc").write_bytes(b"fernet-bytes")
+    os.utime(backup_set / stale, (time.time() - 86400, time.time() - 86400))
+    env = {"local": {"BACKUP_SOURCE": str(backup_set)}, "s3": S3_ENV}[source]
+
+    code, output = ops(box, "restore-latest-backup", "--yes", **RESTORE_ENV, **env)
+
+    assert code == 0, output
+    assert f"files: {fresh}" in output
+    assert (box.parent / "calls.log.fernet").exists() == bool(fernet)
+    assert (box / "memory_files" / "emails").exists() == (not fernet)
 
 
 def test_restore_from_s3_syncs_only_plain_directories_and_never_git(box, backup_set):
@@ -1008,6 +1156,123 @@ def test_rollback_refuses_when_the_last_update_changed_nothing(box):
     assert not state(box, "skip-tags").exists()
 
 
+def release_records_from_qdrant_1_14(box):
+    """release_records, with v1 running Qdrant 1.14 as releases before docker/qdrant did."""
+    (box / "docker-compose.yaml").write_text(
+        "services:\n  qdrant:\n    image: qdrant/qdrant:v1.14.1\n"
+    )
+    git(box, "add", "docker-compose.yaml")
+    git(box, "commit", "--quiet", "-m", "v1 with qdrant 1.14")
+    git(box, "tag", "-f", "v1")
+    return release_records(box)
+
+
+STEPPED = "storage/.memory-past-qdrant-1.15"
+COPIED = "storage/.memory-pre-1.15-copied"
+PUTBACK = "storage/.memory-putback-incomplete"
+COPY = "snapshots/pre-1.15-storage"
+
+
+def qdrant_volume(box, files):
+    root = box.parent / "qdrant"
+    for name in files:
+        (root / name).parent.mkdir(parents=True, exist_ok=True)
+        (root / name).touch()
+    return root
+
+
+def storage_files(root):
+    return sorted(p.relative_to(root / "storage").as_posix() for p in (root / "storage").rglob("*") if p.is_file())
+
+
+@pytest.mark.parametrize(
+    "files, after",
+    [
+        (["storage/collections/c1/old"], ["collections/c1/old"]),
+        ([STEPPED, "storage/raft_state.json"], ["raft_state.json"]),
+        ([STEPPED, "storage/collections/c1/new", f"{COPY}/collections/c1/old"], ["collections/c1/old"]),
+        (
+            [STEPPED, PUTBACK, "storage/collections/c1/half", f"{COPY}/collections/c1/old"],
+            ["collections/c1/old"],
+        ),
+        ([PUTBACK, "storage/collections/c1/half", f"{COPY}/collections/c1/old"], ["collections/c1/old"]),
+        ([STEPPED, PUTBACK, "storage/raft_state.json", f"{COPY}/collections/c1/old"], ["collections/c1/old"]),
+        ([COPIED, "storage/collections/c1/new", f"{COPY}/collections/c1/old"], ["collections/c1/old"]),
+        ([COPIED, "storage/collections/c1/new"], ["collections/c1/new"]),
+    ],
+    ids=[
+        "unstepped",
+        "empty",
+        "copy",
+        "put-back-interrupted-in-delete",
+        "put-back-interrupted-in-copy",
+        "put-back-interrupted-past-collections",
+        "step-started",
+        "step-started-without-a-copy",
+    ],
+)
+def test_rollback_to_qdrant_1_14_puts_back_storage_from_before_1_15(box, files, after):
+    v1, _ = release_records_from_qdrant_1_14(box)
+    root = qdrant_volume(box, files)
+
+    code, output = ops(box, "rollback", "--yes", FAKE_QDRANT=str(root))
+
+    assert code == 0, output
+    assert git(box, "rev-parse", "HEAD") == v1
+    assert storage_files(root) == after
+    assert (root / COPY / "collections/c1/old").exists() is (f"{COPY}/collections/c1/old" in files)
+
+
+def test_interrupted_put_back_is_finished_by_rerunning_rollback(box):
+    v1, _ = release_records_from_qdrant_1_14(box)
+    root = qdrant_volume(box, [STEPPED, "storage/collections/c1/new", f"{COPY}/collections/c1/old"])
+
+    failed, failure = ops(box, "rollback", "--yes", FAKE_QDRANT=str(root), FAKE_FAIL="qdrant_cp")
+    left = storage_files(root)
+    code, output = ops(box, "rollback", "--yes", FAKE_QDRANT=str(root))
+
+    assert failed != 0
+    assert "RESTORE FAILED in step qdrant-back" in failure
+    assert "re-run tools/ops/rollback.sh" in failure
+    assert left == [".memory-putback-incomplete"]
+    assert code == 0, output
+    assert git(box, "rev-parse", "HEAD") == v1
+    assert storage_files(root) == ["collections/c1/old"]
+
+
+@pytest.mark.parametrize(
+    "files",
+    [
+        [STEPPED, "storage/collections/c1/new"],
+        [PUTBACK, "storage/collections/c1/half"],
+    ],
+    ids=["stepped", "put-back-interrupted"],
+)
+def test_rollback_to_qdrant_1_14_without_a_copy_is_refused_before_anything_changes(box, files):
+    _, v2 = release_records_from_qdrant_1_14(box)
+    root = qdrant_volume(box, files)
+    before = storage_files(root)
+
+    code, output = ops(box, "rollback", "--yes", FAKE_QDRANT=str(root))
+
+    assert code != 0
+    assert "re-run tools/update.sh" in output
+    assert git(box, "rev-parse", "HEAD") == v2
+    assert "stop api" not in calls(box)
+    assert "pg_restore" not in calls(box)
+    assert (box / "backups" / "last-good").exists()
+    assert storage_files(root) == before
+
+
+def test_rollback_to_a_release_running_qdrant_1_15_or_later_leaves_qdrant_alone(box):
+    release_records(box)
+
+    code, output = ops(box, "rollback", "--yes")
+
+    assert code == 0, output
+    assert "--entrypoint bash qdrant" not in calls(box)
+
+
 @pytest.mark.parametrize("failing", ["pg_restore", "health"])
 def test_failed_rollback_reports_failure(box, failing):
     release_records(box)
@@ -1233,7 +1498,7 @@ def test_restore_reads_a_backup_under_a_superseded_key(box, backup_set):
     )
 
     assert code == 0, output
-    assert (box.parent / "calls.log.psql").read_text() == "NEW SQL"
+    assert (box.parent / "calls.log.psql").read_text() == NEW_SQL
     assert (box / "memory_files" / "emails" / "a.eml").read_text() == "mail"
     log = calls(box)
     assert log.index("psql") < log.index("memory.common.db.rekey") < log.rindex("up -d")
@@ -1259,7 +1524,7 @@ def test_restore_on_ec2_reads_superseded_keys_from_ssm(box, backup_set):
     )
 
     assert code == 0, output
-    assert (box.parent / "calls.log.psql").read_text() == "NEW SQL"
+    assert (box.parent / "calls.log.psql").read_text() == NEW_SQL
     assert "old-sek" in (box.parent / "calls.log.rekey").read_text()
     # Downloaded once, though the first key tried is the wrong one.
     assert calls(box).count("databases/postgres-20250102.sql.gz.enc") == 1

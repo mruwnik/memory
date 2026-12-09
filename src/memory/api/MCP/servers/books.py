@@ -3,12 +3,11 @@
 import logging
 
 from fastmcp import FastMCP
-from sqlalchemy import Text
+from sqlalchemy import Text, func
 from sqlalchemy import cast as sql_cast
 from sqlalchemy.dialects.postgresql import ARRAY
 
-from memory.api.MCP.access import get_mcp_current_user
-from memory.api.MCP.servers.core import get_current_user_access_filter
+from memory.api.MCP.access import get_current_user_access_filter, get_mcp_current_user
 from memory.api.MCP.visibility import READ_ONLY, has_items, require_scopes, visible_when
 from memory.api.search.filters import escape_like
 from memory.common.access_control import apply_access_filter_to_query
@@ -72,9 +71,15 @@ async def list_books(
         if tags:
             query = query.filter(Book.tags.op("&&")(sql_cast(tags, ARRAY(Text))))
 
-        query = query.order_by(Book.title).offset(offset).limit(limit)
+        query = query.order_by(Book.title, Book.id).offset(offset).limit(limit)
         books = query.all()
-        payloads = [book.as_payload() for book in books]
+        counts = dict(
+            visible.filter(BookSection.book_id.in_([b.id for b in books]))
+            .with_entities(BookSection.book_id, func.count(BookSection.id))
+            .group_by(BookSection.book_id)
+            .all()
+        )
+        payloads = [book.as_payload() | {"section_count": counts.get(book.id, 0)} for book in books]
         if not sections:
             return payloads
 
@@ -105,7 +110,7 @@ def fetch(
         include_journal: Whether to include journal entries (default False)
 
     Returns:
-        List of sections in the book, with contents. In the case of nested sections, only the top-level sections are returned.
+        List of sections in the book, with contents. Of nested sections only the innermost are returned: a section whose child is also returned is left out.
         If include_journal is True, returns a dict with "sections" and "journal_entries".
     """
     with make_session() as session:

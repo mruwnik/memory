@@ -4,7 +4,6 @@ import pytest
 
 from memory.api.MCP.servers.journal import add, list_all
 from memory.common.content_processing import create_content_hash
-from memory.common.db import connection as db_connection
 from memory.common.db.models import APIKey, JournalEntry, SourceItem, Person, Team
 from memory.common.db.models.sources import Project, team_members, project_teams
 from tests.conftest import in_block, mcp_auth_context, unwrapped
@@ -13,16 +12,6 @@ from tests.conftest import in_block, mcp_auth_context, unwrapped
 def get_fn(tool):
     """Extract underlying function from FunctionTool if wrapped."""
     return getattr(tool, "fn", tool)
-
-
-@pytest.fixture(autouse=True)
-def reset_db_cache():
-    """Reset the cached database engine between tests."""
-    db_connection._engine = None
-    db_connection._session_factory = None
-    yield
-    db_connection._engine = None
-    db_connection._session_factory = None
 
 
 @pytest.fixture

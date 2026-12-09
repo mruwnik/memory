@@ -47,6 +47,7 @@ from collections.abc import Awaitable, Callable, Sequence
 
 from mcp.types import ToolAnnotations
 
+from memory.api.MCP.access import user_id_for_token
 from memory.common.db.connection import DBSession, make_session
 from memory.common.scopes import SCOPE_ADMIN
 
@@ -64,6 +65,11 @@ _visibility_checkers: dict[str, tuple[VisibilityCheckerFunc, VisibilityCheckerFu
 
 # Checkers that only decide whether a tool is worth listing, never who may call it.
 _listing_only: set[VisibilityCheckerFunc] = set()
+
+# The scopes each require_scopes checker accepts, and per tool the scope sets
+# its checkers demand, so the tool/scope pairing can be read back and pinned.
+_checker_scopes: dict[VisibilityCheckerFunc, tuple[str, ...]] = {}
+_tool_scopes: dict[str, tuple[tuple[str, ...], ...]] = {}
 
 
 def tool_key(func: Callable) -> str:
@@ -105,6 +111,11 @@ def get_call_checker(tool_name: str) -> VisibilityCheckerFunc | None:
     return entry and entry[1]
 
 
+def get_required_scopes(tool_name: str) -> tuple[tuple[str, ...], ...]:
+    """One tuple per ``require_scopes`` on the tool: the caller needs a scope from each."""
+    return _tool_scopes.get(tool_name, ())
+
+
 # --- Common checker factories ---
 
 
@@ -137,6 +148,7 @@ def require_scopes(*scopes: str) -> VisibilityCheckerFunc:
 
     # Add metadata for debugging
     checker.__name__ = f"require_scopes({', '.join(scopes)})"
+    _checker_scopes[checker] = scopes
     return checker
 
 
@@ -174,6 +186,22 @@ def has_items(model_class: type) -> VisibilityCheckerFunc:
 
 
 # --- Decorator ---
+
+
+def user_has(check: Callable[[DBSession, int], bool]) -> VisibilityCheckerFunc:
+    """A checker that shows tools to a caller for whom ``check(session, user_id)`` holds."""
+
+    def sync_check(token: str) -> bool:
+        # Its own session: the passed one belongs to another thread.
+        with make_session() as local_session:
+            user_id = user_id_for_token(local_session, token)
+            return user_id is not None and check(local_session, user_id)
+
+    async def checker(user_info: dict, session: DBSession | None) -> bool:
+        token = user_info.get("token")
+        return bool(token) and await asyncio.to_thread(sync_check, token)
+
+    return checker
 
 
 def combine(checkers: Sequence[VisibilityCheckerFunc]) -> VisibilityCheckerFunc:
@@ -240,6 +268,9 @@ def visible_when(*checkers: VisibilityCheckerFunc):
             )
         register_visibility(
             tool_key(func), combine(checkers), combine(call_checkers)
+        )
+        _tool_scopes[tool_key(func)] = tuple(
+            _checker_scopes[c] for c in checkers if c in _checker_scopes
         )
         return func
 

@@ -33,6 +33,7 @@ class FakeMCP:
     auth: Auth
     transport: str
     provider: InMemoryOAuthProvider | None
+    server: FastMCP
     calls: list[tuple[str, dict]] = field(default_factory=list)
 
     async def approve(self, authorize_url: str) -> dict[str, str]:
@@ -65,7 +66,7 @@ def register_manual_client(provider: InMemoryOAuthProvider, redirect_uri: str) -
     provider.clients[MANUAL_CLIENT_ID] = OAuthClientInformationFull(
         client_id=MANUAL_CLIENT_ID,
         client_secret=MANUAL_CLIENT_SECRET,
-        redirect_uris=[redirect_uri],  # type: ignore[list-item]
+        redirect_uris=[redirect_uri],  # pyright: ignore[reportArgumentType]
         token_endpoint_auth_method="client_secret_post",
         grant_types=["authorization_code", "refresh_token"],
         response_types=["code"],
@@ -79,7 +80,7 @@ async def run_fake_mcp(
     port = find_available_port()
     base = f"http://127.0.0.1:{port}"
     server, provider = build_server(auth, base)
-    fake = FakeMCP(url="", base=base, auth=auth, transport=transport, provider=provider)
+    fake = FakeMCP(url="", base=base, auth=auth, transport=transport, provider=provider, server=server)
 
     @server.tool(annotations=ToolAnnotations(readOnlyHint=True))
     def lookup(query: str) -> str:

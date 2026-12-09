@@ -57,10 +57,6 @@ def test_report_title_none(db_session):
     assert report.title is None
 
 
-def test_report_get_collections():
-    assert Report.get_collections() == ["report"]
-
-
 def test_report_polymorphic_identity(db_session):
     report = Report(
         modality="doc",

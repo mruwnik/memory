@@ -197,10 +197,7 @@ export const useDiscord = () => {
 
     // Validate MCP response format
     const response = result[0]
-    if (!response || !('channels' in response)) {
-      console.error('Unexpected MCP response format for discord_list_channels:', result)
-      return []
-    }
+    if (!response || !('channels' in response)) throw new Error('Could not load channels')
 
     // Transform MCP response to our DiscordChannel type
     const mcpChannels: MCPChannelResponse[] = response.channels || []

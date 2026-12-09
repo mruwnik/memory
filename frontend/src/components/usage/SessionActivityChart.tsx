@@ -10,6 +10,8 @@ import {
 } from 'recharts'
 import { TelemetryMetricsResponse } from '@/hooks/useUsage'
 import { EmptyState } from '@/components/shared/ui'
+import { formatBucket } from '@/utils/format'
+import { AXIS_STYLE, ChartFigure } from '@/components/shared/ChartFigure'
 
 interface SessionActivityChartProps {
   data: TelemetryMetricsResponse | null
@@ -24,22 +26,22 @@ export const SessionActivityChart: React.FC<SessionActivityChartProps> = ({ data
     .sort((a, b) => a.timestamp.localeCompare(b.timestamp))
     .map(point => ({
       timestamp: point.timestamp,
-      time: formatTime(point.timestamp),
+      time: formatBucket(point.timestamp, data.granularity_minutes),
       sessions: point.count,
     }))
 
   return (
+    <ChartFigure label="Sessions over time, as bars." columns={['Time', 'Sessions']}
+      rows={chartData.map(point => [point.time, point.sessions])}>
     <ResponsiveContainer width="100%" height={250}>
       <BarChart data={chartData} margin={{ top: 10, right: 30, left: 0, bottom: 0 }}>
         <CartesianGrid strokeDasharray="3 3" stroke="#e2e8f0" />
         <XAxis
           dataKey="time"
-          tick={{ fontSize: 12 }}
-          stroke="#94a3b8"
+          {...AXIS_STYLE}
         />
         <YAxis
-          tick={{ fontSize: 12 }}
-          stroke="#94a3b8"
+          {...AXIS_STYLE}
           allowDecimals={false}
         />
         <Tooltip
@@ -58,14 +60,6 @@ export const SessionActivityChart: React.FC<SessionActivityChartProps> = ({ data
         />
       </BarChart>
     </ResponsiveContainer>
+    </ChartFigure>
   )
-}
-
-function formatTime(isoString: string): string {
-  const date = new Date(isoString)
-  return date.toLocaleTimeString(undefined, {
-    hour: '2-digit',
-    minute: '2-digit',
-    hour12: false,
-  })
 }

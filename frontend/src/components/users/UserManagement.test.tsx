@@ -55,7 +55,7 @@ const installFetch = (
 // with their inputs via htmlFor, so getByLabelText cannot find them. This finds
 // the input that follows a label with the given text within a container.
 const fieldByLabel = (container: HTMLElement, labelText: string): HTMLInputElement => {
-  const label = within(container).getByText(labelText)
+  const label = within(container).getByText((_, el) => el?.tagName === 'LABEL' && el.textContent!.replace(/ \*.*$/, '') === labelText)
   const input = label.parentElement?.querySelector('input, select, textarea')
   return input as HTMLInputElement
 }
@@ -100,15 +100,21 @@ describe('UserManagement list states', () => {
     expect(screen.getByText('Has API key configured')).toBeInTheDocument()
   })
 
-  it('shows an error when loading users fails', async () => {
+  it('shows a failed load as an error with Retry, not as an empty list', async () => {
+    let fail = true
     mockFetch(async (input) => {
       const url = String(input)
       if (url.includes('/auth/me')) return mockResponse({ json: authMe })
       if (url.endsWith('/users/scopes')) return mockResponse({ json: scopes })
-      return mockResponse({ status: 403, json: { detail: 'no' } })
+      return fail ? mockResponse({ status: 403, json: { detail: 'no' } }) : mockResponse({ json: [user()] })
     })
-    renderWithRouter(<UserManagement />)
+    const { user: ue } = renderWithRouter(<UserManagement />)
     expect(await screen.findByText('Insufficient permissions')).toBeInTheDocument()
+    expect(screen.queryByText(/No users found/)).not.toBeInTheDocument()
+
+    fail = false
+    await ue.click(screen.getByRole('button', { name: 'Retry' }))
+    expect(await screen.findByText('Bob')).toBeInTheDocument()
   })
 })
 
@@ -168,7 +174,12 @@ describe('UserManagement create flow', () => {
     })
   })
 
-  it('blocks creating a human user without a password', async () => {
+  it.each([
+    ['no name', '', 'carol@x.com', 'secretpw', 'Name', 'Name is required'],
+    ['no email', 'Carol', '', 'secretpw', 'Email', 'Email is required'],
+    ['no password', 'Carol', 'carol@x.com', '', 'Password', 'Password must be at least 8 characters'],
+    ['a short password', 'Carol', 'carol@x.com', 'short', 'Password', 'Password must be at least 8 characters'],
+  ])('blocks creating a human user with %s, on the field', async (_case, name, email, password, label, message) => {
     const posted: any[] = []
     installFetch(
       { users: [] },
@@ -178,10 +189,15 @@ describe('UserManagement create flow', () => {
     await screen.findByText(/No users found/)
 
     await ue.click(screen.getByRole('button', { name: /New user/ }))
-    await ue.type(fieldByLabel(modalByHeading('New user'), 'Name'), 'Carol')
+    const modal = modalByHeading('New user')
+    for (const [field, value] of [['Name', name], ['Email', email], ['Password', password]]) {
+      await ue.type(fieldByLabel(modal, field), value || ' ')
+    }
     await ue.click(screen.getByRole('button', { name: 'Create user' }))
 
-    expect(await screen.findByText('Password is required for human users')).toBeInTheDocument()
+    expect(await within(modal).findByText(message)).toBeInTheDocument()
+    expect(fieldByLabel(modal, label)).toHaveAttribute('aria-invalid', 'true')
+    expect(fieldByLabel(modal, 'Name')).toBeRequired()
     expect(posted).toHaveLength(0)
   })
 
@@ -293,6 +309,22 @@ describe('UserManagement edit flow', () => {
 
     await waitFor(() => expect(patched).toHaveLength(1))
     expect(patched[0]).toMatchObject({ name: 'Bobby' })
+  })
+
+  it('will not save a user with the email cleared', async () => {
+    const patched: any[] = []
+    installFetch(
+      { users: [user({ id: 1, name: 'Admin' }), user({ id: 2, name: 'Bob', email: 'bob@x.com' })] },
+      { 'PATCH ': (init) => { patched.push(init); return mockResponse({ json: user({ id: 2 }) }) } },
+    )
+    const { user: ue } = renderWithRouter(<UserManagement />)
+    await screen.findByText('Bob')
+    await ue.click(screen.getAllByRole('button', { name: 'Edit' })[1])
+    await ue.clear(fieldByLabel(modalByHeading('Edit user'), 'Email'))
+    await ue.click(screen.getByRole('button', { name: 'Save changes' }))
+
+    expect(fieldByLabel(modalByHeading('Edit user'), 'Email')).toBeInvalid()
+    expect(patched).toEqual([])
   })
 
   it("sets another user's timezone", async () => {

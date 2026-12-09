@@ -15,7 +15,6 @@ const person = (overrides = {}) => ({
   display_name: 'Alice',
   aliases: [],
   contact_info: {},
-  tags: [],
   created_at: null,
   ...overrides,
 })
@@ -74,14 +73,22 @@ describe('PeopleManagement list states', () => {
     expect(await screen.findByText(/Showing 1 person, from the first 200 loaded/)).toBeInTheDocument()
   })
 
-  it('shows an error banner when the list call rejects', async () => {
-    mockFetchRoutes({
-      '/auth/me': authMe,
-      people_list_all: { status: 500, json: { detail: 'oops' } },
-      teams_list_all: mcpResult({ teams: [], count: 0 }),
+  it('shows a failed first load as an error with Retry, not as an empty list', async () => {
+    let fail = true
+    mockFetch(async (input, init) => {
+      if (String(input).includes('/auth/me')) return mockResponse(authMe)
+      const tool = mcpToolFromRequest(input, init)
+      if (tool === 'people_list_all' && fail) return mockResponse({ status: 500, json: { detail: 'oops' } })
+      if (tool === 'people_list_all') return mockResponse({ json: mcpEnvelopeJson({ people: [person()] }) })
+      return mockResponse({ json: mcpEnvelopeJson({ teams: [], count: 0 }) })
     })
-    renderWithRouter(<PeopleManagement />)
-    expect(await screen.findByText(/Failed to load people|failed/i)).toBeInTheDocument()
+    const { user } = renderWithRouter(<PeopleManagement />)
+    const retry = await screen.findByRole('button', { name: 'Retry' })
+    expect(screen.queryByText(/No people tracked yet/)).not.toBeInTheDocument()
+
+    fail = false
+    await user.click(retry)
+    expect(await screen.findByText('Alice')).toBeInTheDocument()
   })
 })
 
@@ -220,37 +227,28 @@ describe('PeopleManagement search and tag filtering', () => {
     })
   })
 
-  it('toggles a tag filter and re-queries with the selected tag', async () => {
-    const fetchMock = mockFetchRoutes({
-      '/auth/me': authMe,
-      people_list_all: mcpResult({ people: [person({ tags: ['vip'] })] }),
-      teams_list_all: mcpResult({ teams: [], count: 0 }),
-    })
-    const { user } = renderWithRouter(<PeopleManagement />)
-    await screen.findByText('Alice')
-
-    await user.click(screen.getByRole('combobox', { name: 'Filter by tag' }))
-    await user.click(screen.getByRole('option', { name: 'vip' }))
-
-    await waitFor(() => {
-      const tagCall = mcpCallsTo(fetchMock, 'people_list_all').find((c) => {
-        const { tags } = JSON.parse(c[1].body).params.arguments
-        return Array.isArray(tags) && tags.includes('vip')
-      })
-      expect(tagCall).toBeTruthy()
-    })
-  })
-
-  it('shows the "no match" empty message when searching yields nothing', async () => {
-    mockFetchRoutes({
-      '/auth/me': authMe,
-      people_list_all: mcpResult({ people: [] }),
-      teams_list_all: mcpResult({ teams: [], count: 0 }),
+  it('keeps the search box focused while reloading after an empty result', async () => {
+    let release: (() => void) | null = null
+    mockFetch(async (input, init) => {
+      if (String(input).endsWith('/auth/me')) return mockResponse(authMe)
+      const tool = mcpToolFromRequest(input, init)
+      if (tool === 'people_list_all' && JSON.parse(String(init?.body)).params.arguments.search === 'zzz') {
+        await new Promise<void>((resolve) => { release = resolve })
+      }
+      if (tool === 'people_list_all') return mockResponse(mcpResult({ people: [] }))
+      return mockResponse(mcpResult({ teams: [], count: 0 }))
     })
     const { user } = renderWithRouter(<PeopleManagement />)
     await screen.findByText(/No people tracked yet/)
-    await user.type(screen.getByPlaceholderText(/Search by name/), 'zzz')
+    await user.type(screen.getByPlaceholderText(/Search by name/), 'zz')
     expect(await screen.findByText(/No people found matching your search/)).toBeInTheDocument()
+    await user.type(screen.getByPlaceholderText(/Search by name/), 'z')
+    await waitFor(() => expect(release).not.toBeNull())
+    await waitFor(() => expect(screen.getByRole('button', { name: 'Refresh people' })).toBeDisabled())
+    expect(screen.getByPlaceholderText(/Search by name/)).toHaveFocus()
+    release!()
+    await waitFor(() => expect(screen.getByRole('button', { name: 'Refresh people' })).toBeEnabled())
+    expect(screen.getByPlaceholderText(/Search by name/)).toHaveFocus()
   })
 })
 
@@ -294,6 +292,7 @@ describe('PeopleManagement merge flow', () => {
 
     await user.click(screen.getByRole('button', { name: /Merge$/ }))
     expect(screen.getByRole('heading', { name: 'Merge people' })).toBeInTheDocument()
+    expect(within(screen.getByRole('group', { name: 'Person to keep' })).getAllByRole('radio')).toHaveLength(2)
     await user.click(screen.getByRole('button', { name: 'Merge people' }))
 
     await waitFor(() => {
@@ -343,7 +342,7 @@ describe('PeopleManagement expand', () => {
       '/auth/me': authMe,
       people_list_all: mcpResult({ people: [person({ aliases: ['ali'] })] }),
       teams_list_all: mcpResult({ teams: [], count: 0 }),
-      people_fetch: mcpResult({ person: { teams: [{ id: 3, name: 'Eng' }] } }),
+      people_fetch: mcpResult(person({ teams: [{ id: 3, slug: 'eng', name: 'Eng' }] })),
     })
     const { user } = renderWithRouter(<PeopleManagement />)
     await screen.findByText('Alice')
@@ -366,7 +365,7 @@ describe('PeopleManagement failed expand loads', () => {
     if (state.failing) return mockResponse({ status: 500, json: { detail: 'down' } })
     const teams = String(init?.body).includes('"include_teams":true')
     return mockResponse({ json: mcpEnvelopeJson(teams
-      ? { person: { teams: [{ id: 3, name: 'Eng' }] } }
+      ? person({ teams: [{ id: 3, slug: 'eng', name: 'Eng' }] })
       : person({ tidbits: [{ id: 7, person_id: 1, content: 'Likes tea', creator_id: 1 }] })) })
   })
 

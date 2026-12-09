@@ -1,8 +1,10 @@
 """Race-safe row creation for rows several workers may create at once."""
 
+from collections.abc import Callable
 from typing import Any
 
 from sqlalchemy import literal_column
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 
 from memory.common.db.connection import DBSession
@@ -21,3 +23,20 @@ def get_or_insert[T](session: DBSession, model: type[T], key: Any, **values: Any
         return row, False
     created = insert_missing(session, model, **values)
     return session.get_one(model, key), created
+
+
+def add_or_find[T](session: DBSession, row: T, find: Callable[[], T | None]) -> tuple[T, bool]:
+    """``row`` inserted, or, if a concurrent insert took its unique key first,
+    the row ``find`` returns; True if this call made it. Unlike insert_missing
+    it goes through the ORM, so model events and Python-side defaults apply."""
+    # Rolling the savepoint back would otherwise also undo the caller's pending changes.
+    session.flush()
+    try:
+        with session.begin_nested():
+            session.add(row)
+            session.flush()
+    except IntegrityError:
+        if (existing := find()) is None:
+            raise
+        return existing, False
+    return row, True

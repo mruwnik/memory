@@ -33,9 +33,8 @@ logger = logging.getLogger(__name__)
 
 
 # The full set of sensitivity strings the access-control matrix understands.
-# Anything outside this set must be rejected at the write boundary —
-# previously a typo or attacker-supplied string was stored verbatim,
-# producing an "invisible" record that no read-side filter matched.
+# Anything outside it is rejected at the write boundary: no read-side filter
+# would match it, so the record would be invisible.
 ALLOWED_SENSITIVITIES: frozenset[str] = frozenset(s.value for s in SensitivityLevel)
 
 
@@ -135,13 +134,24 @@ def fetch_accessible_source_items(
     return query.all()
 
 
-def fetch_user_by_token(
-    session: "Session | scoped_session[Session]", token: str
-) -> User | None:
-    """The user a session token or API key authenticates as; identity only,
-    since a raw ``User`` carries the account's scopes, not the credential's."""
+def user_id_for_token(session: "Session | scoped_session[Session]", token: str) -> int | None:
+    """The id of the user a session token or API key authenticates as. An id, not
+    a ``User``: a ``User`` carries the account's scopes, not the credential's."""
     principal = lookup_principal(token, session)
-    return principal.user if principal else None
+    return principal.user.id if principal else None
+
+
+def get_current_user_access_filter() -> AccessFilter | None:
+    """The current MCP caller's access filter; None for a superadmin.
+
+    Its scopes are the access token's, so an admin's narrowly scoped API key
+    gets a filter rather than admin access.
+    """
+    with make_session() as session:
+        user = get_mcp_current_user(session)
+        if user is None:
+            logger.warning("get_current_user_access_filter: no authenticated user")
+        return build_mcp_user_access_filter(session, user)
 
 
 def get_mcp_current_user(

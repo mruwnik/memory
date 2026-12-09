@@ -4,14 +4,14 @@ import logging
 
 from sqlalchemy import func, select
 
-from memory.agents.caps import CapExceeded, RateExceeded
+from memory.agents.caps import CapExceeded
 from memory.agents.clock import (
     CRON,
     SENT,
-    SKIPPED_LATE,
     Notices,
     Target,
     bound_key,
+    drop_late,
     fail,
     finish,
     late_details,
@@ -20,21 +20,18 @@ from memory.agents.clock import (
     utcnow,
 )
 from memory.agents.enqueue import TriggerInfo, enqueue_run
-from memory.agents.prebuilt import code_agent
+from memory.agents.fire import handler_agent
 from memory.agents.principal import standing_key
-from memory.agents.spec import AgentSpec
 from memory.agents.subscriptions import (
     DONE,
-    SHED_BUDGET,
-    SHED_RATE,
     SKIPPED_DISABLED,
-    lock_subscription,
-    tell_throttled,
-    throttled,
+    commit_throttled,
     end_episode,
+    lock_subscription,
+    shed_as,
 )
 from memory.common.db.connection import DBSession, make_session
-from memory.common.db.models import AgentDefinition, AgentRun, Event
+from memory.common.db.models import AgentRun, Event
 from memory.common.db.models.agents import iso
 from memory.common.db.models.events import TICK, TIMER
 from memory.common.pydantic_errors import plain
@@ -62,15 +59,7 @@ def time_ref(db: DBSession, event: Event) -> dict:
 
 
 def start(db: DBSession, event: Event, target: Target) -> AgentRun:
-    agent = target.handler["agent"]
-    slug = agent if isinstance(agent, str) else None
-    definition = None if slug else db.get(AgentDefinition, agent)
-    if slug is not None:
-        spec = code_agent(db, target.owner.id, slug)
-    elif definition is None or definition.user_id != target.owner.id:
-        raise ValueError("its agent definition no longer exists")
-    else:
-        spec = AgentSpec.model_validate(definition.spec)
+    spec, definition, slug = handler_agent(db, target.owner.id, target.handler)
     bound_key(db, target)
     key = standing_key(db, target.owner, target.api_key_id, SCOPE_AGENTS)
     # Ended in the run's own transaction, which enqueue_run commits.
@@ -103,7 +92,7 @@ def start_time_run(event_id: int) -> str | None:
     returns the run id. A redelivery finds the event ended and does nothing, and
     the run's dedupe key makes a resend after a crash reuse the run.
 
-    A tick or timer that waited past MAX_LATENESS is skipped; a cap that stops
+    A tick or timer that waited past MAX_LATENESS is skipped, and its owner told; a cap that stops
     the run sheds it, telling a timer's owner, and a tick's once per throttling
     episode; a definition, key or scope that's gone fails it, and trips a subscription.
     """
@@ -117,8 +106,10 @@ def start_time_run(event_id: int) -> str | None:
             db.commit()
             return None
         if too_late(event, target, utcnow()):
-            finish(event, SKIPPED_LATE, **late_details(event, utcnow()))
+            notices = Notices()
+            drop_late(db, event, target, utcnow(), notices)
             db.commit()
+            notices.tell(db)
             return None
         try:
             return start(db, event, target).id
@@ -126,14 +117,11 @@ def start_time_run(event_id: int) -> str | None:
             db.rollback()
             event = db.get_one(Event, event_id, with_for_update=True)
             reason = str(e)
-            finish(event, SHED_RATE if isinstance(e, RateExceeded) else SHED_BUDGET, error=reason)
+            finish(event, shed_as(e), error=reason)
             subscription = lock_subscription(db, event.subscription_id) if event.subscription_id else None
-            episode = subscription if subscription is not None and throttled(subscription, reason) else None
-            shed_timers = [(target.owner.id, event.id, reason)] if event.kind == TIMER else []
-            db.commit()
-            Notices(failed_timers=shed_timers).tell(db)
-            if episode:
-                tell_throttled(db, episode, reason)
+            commit_throttled(db, subscription, reason)
+            if event.kind == TIMER:
+                Notices(failed_timers=[(target.owner.id, event.id, reason)]).tell(db)
         # An invalid spec and revoked credentials are ValueErrors.
         except ValueError as e:
             db.rollback()

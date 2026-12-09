@@ -1,6 +1,6 @@
 import { useCallback } from 'react'
 import { SERVER_URL, useAuth } from './useAuth'
-import { apiError } from './apiError'
+import { apiError, apiJson } from './apiError'
 
 export type SourceKind = 'email' | 'google' | 'github' | 'slack' | 'discord' | 'feeds' | 'notes' | 'transcripts'
 
@@ -39,11 +39,7 @@ export const createAccount = async (body: AccountCreate): Promise<string> => {
 export const useSetup = () => {
   const { apiCall } = useAuth()
 
-  const getStatus = useCallback(async (): Promise<SetupStatus> => {
-    const response = await apiCall('/setup/status')
-    if (!response.ok) throw await apiError(response, 'Could not load setup progress')
-    return response.json()
-  }, [apiCall])
+  const getStatus = useCallback(() => apiJson<SetupStatus>(apiCall, '/setup/status', 'Could not load setup progress'), [apiCall])
 
   return { getStatus }
 }

@@ -1,6 +1,6 @@
 import pytest
 
-from memory.common.people import link_person_to_user
+from memory.common.people import find_person_by_email, link_person_to_user
 from memory.common.db.models import (
     DiscordBot,
     DiscordUser,
@@ -283,6 +283,7 @@ def test_link_discord_user_gives_a_user_without_a_person_a_new_one_not_their_ema
     assert (person.user_id, regular_user.person.id) == (regular_user.id, person.id)
     assert db_session.get(Person, victim.id).user_id is None
     assert db_session.get(DiscordUser, 111).person_id == person.id
+    assert find_person_by_email(db_session, "victim@corp.com") == victim
 
 
 def test_link_discord_user_refuses_an_account_on_another_users_person(db_session, regular_user, admin_user):

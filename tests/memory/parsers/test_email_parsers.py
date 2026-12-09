@@ -1,3 +1,4 @@
+import base64
 import email
 import email.mime.multipart
 import email.mime.text
@@ -12,12 +13,15 @@ from memory.common.db.models.source_items import mail_addresses
 from memory.parsers.email import (
     compute_message_hash,
     decode_mime_header,
+    decode_raw_email,
     extract_attachments,
     extract_body,
     extract_date,
     extract_recipients,
+    MimeTooDeep,
     parse_email_message,
 )
+from tests.data.mime import DIGEST, MULTIPART, RFC822, nested
 
 
 # Use a simple counter to generate unique message IDs without calling make_msgid
@@ -182,6 +186,118 @@ def test_extract_body_text_plain(multipart):
     assert extracted.strip() == body_content.strip()
 
 
+HEADERS = b"From: a@example.com\r\nSubject: s\r\nMIME-Version: 1.0\r\n"
+
+
+def single_part(part: bytes) -> bytes:
+    return HEADERS + part
+
+
+def multipart_alternative(part: bytes) -> bytes:
+    return (
+        HEADERS
+        + b'Content-Type: multipart/alternative; boundary="b"\r\n\r\n--b\r\n'
+        + part
+        + b"--b--\r\n"
+    )
+
+
+@pytest.mark.parametrize("wrap", [single_part, multipart_alternative])
+@pytest.mark.parametrize(
+    "charset, encoding, body, expected",
+    [
+        ("iso-8859-1", "quoted-printable", b"Caf=E9 d=E9j=E0 vu", "Café déjà vu"),
+        # Mail labelled Latin-1 is often Windows-1252, as browsers assume.
+        ("iso-8859-1", "quoted-printable", b"=80 5", "€ 5"),
+        ("koi8-r", "base64", base64.b64encode("Привет, как дела?".encode("koi8-r")), "Привет, как дела?"),
+        ("iso-2022-jp", "7bit", "会議は明日です".encode("iso-2022-jp"), "会議は明日です"),
+        ("utf-8", "8bit", "naïve 日本 café".encode(), "naïve 日本 café"),
+        # One stray byte costs that byte, not the rest of the UTF-8 message.
+        ("utf-8", "8bit", "café".encode() + b" \xff", "café \ufffd"),
+        ("windows-1252", "8bit", "naïve café €".encode("cp1252"), "naïve café €"),
+        ("x-no-such-charset", "base64", base64.b64encode("naïve".encode()), "naïve"),
+        # A charset that can't spell the headers isn't used for the whole message.
+        ("utf-16", "base64", base64.b64encode("naïve".encode("utf-16")), "naïve"),
+        # Labels naming bytes-to-bytes codecs aren't text charsets
+        ("zlib", "8bit", "café".encode("cp1252"), "café"),
+        ("hex", "8bit", "café".encode("cp1252"), "café"),
+        # Python's own text codecs, which no mailer means
+        ("idna", "8bit", "café".encode("cp1252"), "café"),
+        ("undefined", "8bit", "café".encode("cp1252"), "café"),
+        ("punycode", "8bit", "café".encode("cp1252"), "café"),
+        ("unicode_escape", "8bit", rb"a\x41 " + "café".encode("cp1252"), r"a\x41 café"),
+        ("raw_unicode_escape", "8bit", rb"a\u0041 " + "café".encode("cp1252"), r"a\u0041 café"),
+        ("base64", "base64", base64.b64encode("naïve".encode()), "naïve"),
+    ],
+)
+def test_parse_email_decodes_body_by_its_charset(wrap, charset, encoding, body, expected):
+    part = (
+        f'Content-Type: text/plain; charset="{charset}"\r\n'
+        f"Content-Transfer-Encoding: {encoding}\r\n\r\n"
+    ).encode() + body + b"\r\n"
+    parsed = parse_email_message(decode_raw_email(wrap(part)))
+    assert parsed["body"].strip() == expected
+
+
+@pytest.mark.parametrize(
+    "encoding, latin1, footer",
+    [
+        ("quoted-printable", b"Caf=E9 d=E9j=E0 vu", "-- \r\nlist footer"),
+        ("8bit", "Café déjà vu".encode("latin-1"), "-- \r\nlist footer"),
+        # A footer that is really UTF-8 keeps its own text too.
+        ("8bit", "Café déjà vu".encode("latin-1"), "-- \r\nlist — footer"),
+        # A charset named in the part's body, not its headers, doesn't apply to it
+        (
+            "8bit",
+            b'<meta http-equiv="Content-Type" content="text/html; charset=utf-8">\r\n'
+            + "Café déjà vu".encode("latin-1"),
+            "-- \r\nlist footer",
+        ),
+    ],
+)
+def test_each_part_is_decoded_by_its_own_charset(encoding, latin1, footer):
+    raw = (
+        HEADERS
+        + b'Content-Type: multipart/mixed; boundary="b"\r\n\r\n'
+        + b'--b\r\nContent-Type: text/plain; charset="iso-8859-1"\r\n'
+        + f"Content-Transfer-Encoding: {encoding}\r\n\r\n".encode()
+        + latin1
+        + b'\r\n--b\r\nContent-Type: text/plain; charset="utf-8"\r\nContent-Transfer-Encoding: 8bit\r\n\r\n'
+        + footer.encode()
+        + b"\r\n--b--\r\n"
+    )
+    body = parse_email_message(decode_raw_email(raw))["body"]
+    assert "Café déjà vu" in body
+    assert footer.split("\r\n")[1] in body
+
+
+def test_a_forwarded_message_is_decoded_by_its_own_headers_charset():
+    raw = (
+        b'From: a@example.com\r\nContent-Type: multipart/mixed; boundary="b"\r\n\r\n'
+        b"--b\r\nContent-Type: text/plain; charset=utf-8\r\n\r\n"
+        + "list — footer".encode()
+        + b"\r\n--b\r\nContent-Type: message/rfc822\r\nContent-Transfer-Encoding: 8bit\r\n\r\n"
+        b"From: c@example.com\r\nContent-Type: text/plain; charset=iso-8859-1\r\n\r\n"
+        + "Café déjà vu".encode("latin-1")
+        + b"\r\n--b--\r\n"
+    )
+
+    decoded = decode_raw_email(raw)
+
+    assert ("Café déjà vu" in decoded, "list — footer" in decoded) == (True, True)
+
+
+def test_decode_raw_email_ignores_charsets_that_cannot_spell_headers():
+    raw = (
+        b'From: a@example.com\r\nContent-Type: multipart/mixed; boundary="b"\r\n\r\n'
+        b'--b\r\nContent-Type: text/plain; charset="utf-16"\r\nContent-Transfer-Encoding: binary\r\n\r\n'
+        + "hi".encode("utf-16")
+        + b'\r\n--b\r\nContent-Type: text/plain; charset="windows-1252"\r\n'
+        b"Content-Transfer-Encoding: 8bit\r\n\r\ncaf\xe9\r\n--b--\r\n"
+    )
+    assert decode_raw_email(raw).startswith("From: a@example.com\r\n")
+
+
 def test_extract_body_with_attachments():
     body_content = "This is a test email body"
     attachments = [{"filename": "test.txt", "content": b"attachment content"}]
@@ -205,6 +321,27 @@ def test_extract_attachments_with_files():
     assert len(result) == 2
     assert result[0]["filename"] == "test1.txt"
     assert result[1]["filename"] == "test2.pdf"
+
+
+CYRILLIC_NOTE = (
+    "MIME-Version: 1.0\n"
+    'Content-Type: multipart/mixed; boundary="b"\n\n'
+    "--b\nContent-Type: text/plain\n\nbody\n"
+    '--b\nContent-Type: text/plain; charset="koi8-r"\nContent-Disposition: attachment; filename="note.txt"\n'
+    "Content-Transfer-Encoding: {cte}\n\n{payload}\n--b--\n"
+)
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        CYRILLIC_NOTE.format(cte="base64", payload=base64.b64encode("Привет".encode("koi8-r")).decode()),
+        # 8bit text was decoded with the whole message, in the charset it declares.
+        decode_raw_email(CYRILLIC_NOTE.format(cte="8bit", payload="Привет").encode("koi8-r")),
+    ],
+)
+def test_a_text_attachment_is_decoded_by_its_charset(raw):
+    assert [a.get("text") for a in parse_email_message(raw)["attachments"]] == ["Привет"]
 
 
 def test_extract_attachments_non_multipart():
@@ -292,7 +429,7 @@ def test_parse_simple_email():
         "raw_email": msg.as_string(),
         "hash": b"\xa8\x8c\xa9\x16\xae\xe7\x99\xca\xc9\xd1q\x8e\xcb\xfc5+ \x03aZLz\xea\xd2\x05\xb9B\xf1i\xde\xa6\xe2",
     }
-    assert abs(result["sent_at"].timestamp() - test_date.timestamp()) < 86400  # type: ignore
+    assert abs(result["sent_at"].timestamp() - test_date.timestamp()) < 86400  # pyright: ignore[reportOptionalMemberAccess]
 
 
 @pytest.mark.parametrize(
@@ -458,3 +595,43 @@ def test_parse_email_decodes_only_the_start_of_a_huge_subject():
     result = parse_email_message(raw)
 
     assert len(result["subject"]) <= settings.MAX_EMAIL_HEADER_CHARS
+
+
+@pytest.mark.parametrize("depth", [1, 50])
+def test_parse_email_message_reads_nested_parts(depth):
+    assert parse_email_message(nested(depth))["body"].strip() == "x"
+
+
+# Python's own recursion limit lets ~950 levels parse from a shallow stack and
+# fail from a deep one, so the bound must reject well before it whatever the caller.
+@pytest.mark.parametrize("depth", [150, 950, 3000])
+@pytest.mark.parametrize("wrapper", [MULTIPART, RFC822, DIGEST], ids=["multipart", "rfc822", "digest"])
+def test_parse_email_message_refuses_mime_nested_too_deep(depth, wrapper):
+    with pytest.raises(MimeTooDeep):
+        parse_email_message(nested(depth, wrapper), with_attachments=False)
+
+
+def test_parse_email_message_reads_many_forwarded_messages_side_by_side():
+    forwarded = "".join(
+        f"--b\nContent-Type: message/rfc822\n\nContent-Type: multipart/alternative; boundary=\"i{i}\"\n\n"
+        f"--i{i}\nContent-Type: text/plain\n\nfwd {i}\n--i{i}--\n"
+        for i in range(300)
+    )
+    raw = f'Message-ID: <many@x>\nContent-Type: multipart/mixed; boundary="b"\n\n--b\nContent-Type: text/plain\n\nhello\n{forwarded}--b--\n'
+
+    assert parse_email_message(raw, with_attachments=False)["body"].startswith("hello")
+
+
+@pytest.mark.parametrize(
+    "header, expected",
+    [
+        ("<plain@x>", "<plain@x>"),
+        ("\n <folded-after-the-colon@x>", "<folded-after-the-colon@x>"),
+        ('<abc"\r\n X1 NOOP@x>', '<abc" X1 NOOP@x>'),
+        ("<a\x00b@x> ", "<ab@x>"),
+    ],
+)
+def test_parse_email_unfolds_message_id(header, expected):
+    raw = f"From: a@example.com\nSubject: s\nMessage-ID: {header}\n\nbody"
+
+    assert parse_email_message(raw)["message_id"] == expected

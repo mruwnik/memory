@@ -1,5 +1,5 @@
 import { describe, it, expect, vi } from 'vitest'
-import { render, screen } from '@/test/utils'
+import { render, screen, within } from '@/test/utils'
 
 vi.mock('recharts', () => {
   const Passthrough = ({ children }: { children?: React.ReactNode }) => <div>{children}</div>
@@ -86,5 +86,17 @@ describe('SystemHealthChart', () => {
     render(<SystemHealthChart data={makeResponse(history)} />)
     const keys = screen.getAllByTestId('line').map((l) => l.getAttribute('data-key'))
     expect(keys).toEqual(['cpu', 'memory', 'disk'])
+  })
+})
+
+describe('SystemHealthChart for screen readers', () => {
+  it('names the chart and lists its values in a table', () => {
+    render(<SystemHealthChart data={makeResponse([
+      { timestamp: '2026-05-29T12:00:15Z', name: 'system.cpu_percent', value: 40.25 },
+    ])} />)
+    expect(screen.getByRole('img', { name: /CPU, memory and disk use/ })).toBeInTheDocument()
+    const table = screen.getByRole('table')
+    expect(within(table).getByRole('columnheader', { name: 'CPU' })).toBeInTheDocument()
+    expect(within(table).getByText('40.3%')).toBeInTheDocument()
   })
 })

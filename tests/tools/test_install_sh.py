@@ -114,6 +114,27 @@ def test_generates_secrets_with_owner_only_permissions(project):
     assert "BACKUP_ENCRYPTION_KEY" not in env
 
 
+@pytest.mark.parametrize(
+    "openssl",
+    [
+        "#!/bin/sh\necho 'openssl: rand: broken' >&2\nexit 1\n",
+        # Exits 0 but prints nothing usable.
+        "#!/bin/sh\nexit 0\n",
+    ],
+)
+def test_a_failing_openssl_stops_the_install_before_any_secret_is_written(project, openssl):
+    fake = project / "bin" / "openssl"
+    fake.write_text(openssl)
+    fake.chmod(0o755)
+
+    result = install(project, REQUIRED)
+
+    assert result.returncode != 0
+    assert "openssl" in result.stdout + result.stderr
+    assert not list((project / "secrets").glob("*.txt"))
+    assert "REDIS_PASSWORD" not in read_env(project)
+
+
 # Docker hands host-loopback connections to the api from kbnet's gateway, which
 # the proxy override pins; only that address is trusted, not the subnet.
 @pytest.mark.parametrize(

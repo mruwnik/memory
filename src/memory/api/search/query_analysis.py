@@ -2,8 +2,6 @@
 LLM-based query analysis for intelligent search preprocessing.
 
 Uses a fast LLM (Haiku) to analyze natural language queries and extract:
-- Modalities: content types to search (forum, book, comic, etc.)
-- Source hints: author names, domains, or specific sources
 - Cleaned query: the actual search terms with meta-language removed
 - Query variants: alternative phrasings to search
 - Recalled content: specific titles/essays the LLM recalls that match the query
@@ -15,53 +13,21 @@ This runs in parallel with HyDE for maximum efficiency.
 import asyncio
 import logging
 import re
-import time
-from collections.abc import Collection
 from dataclasses import dataclass, field
 from datetime import date, datetime, timezone
-
-from sqlalchemy.exc import SQLAlchemyError
 
 from memory.agents.call import run_agent
 from memory.agents.provider_keys import Credential
 from memory.agents.system import QUERY_ANALYSIS
-from memory.common.db.connection import make_session
-from memory.common.db.models import SourceItem
 from memory.common.metrics import record_metric
 
 logger = logging.getLogger(__name__)
-
-# Modalities with content, refreshed hourly. Only their names reach the prompt: it goes
-# to the searcher's own provider account, and counts or source domains would describe
-# other users' content.
-_modality_cache: frozenset[str] = frozenset()
-_cache_timestamp: float = 0
-_CACHE_TTL_SECONDS = 3600
-
-
-def _refresh_modality_cache() -> None:
-    global _modality_cache, _cache_timestamp
-    try:
-        with make_session() as db:
-            rows = db.query(SourceItem.modality).distinct().all()
-    except SQLAlchemyError as e:
-        logger.warning(f"Database error refreshing modality cache: {e}")
-        return
-    _modality_cache, _cache_timestamp = frozenset(m for (m,) in rows if m), time.time()
-
-
-def _get_available_modalities() -> frozenset[str]:
-    if time.time() - _cache_timestamp > _CACHE_TTL_SECONDS or not _modality_cache:
-        _refresh_modality_cache()
-    return _modality_cache
 
 
 @dataclass
 class QueryAnalysis:
     """Result of LLM-based query analysis."""
 
-    modalities: set[str] = field(default_factory=set)
-    sources: list[str] = field(default_factory=list)
     cleaned_query: str = ""
     query_variants: list[str] = field(default_factory=list)
     recalled_content: list[str] = field(default_factory=list)  # Titles/essays LLM recalls
@@ -111,14 +77,9 @@ def format_now(now: datetime) -> str:
     return f"{now.astimezone(timezone.utc):%A %Y-%m-%d %H:%M} UTC"
 
 
-def analysis_prompt(query: str, now: datetime, modalities: Collection[str]) -> str:
-    """The per-call half of the analysis: what is indexed, the clock, the query."""
-    listed = "\n".join(f"  - {name}" for name in sorted(modalities))
-    return (
-        f"Indexed content:\n{listed or '  (no content indexed yet)'}\n"
-        f"Current date/time: {format_now(now)}\n"
-        f"Query: {query}"
-    )
+def analysis_prompt(query: str, now: datetime) -> str:
+    """The per-call half of the analysis: the clock and the query."""
+    return f"Current date/time: {format_now(now)}\nQuery: {query}"
 
 
 # Cache for recent analyses (LRU-style: accessed entries move to end)
@@ -138,7 +99,7 @@ def _get_cache_lock() -> asyncio.Lock:
 async def analyze_query(
     query: str, now: datetime, key: Credential | None, timeout: float = 3.0
 ) -> QueryAnalysis:
-    """Modalities, sources, a cleaned query, variants and a date range for `query`,
+    """A cleaned query, variants, recalled titles and a date range for `query`,
     with relative dates resolved against `now`. Without a key, or when the call
     fails or times out, the query is searched as typed."""
     if key is None:
@@ -155,15 +116,8 @@ async def analyze_query(
 
     result = QueryAnalysis(cleaned_query=query)
     try:
-        # An expired cache refreshes with several DB queries; on the loop that
-        # would stall every concurrent request.
-        modalities = await asyncio.to_thread(_get_available_modalities)
         answer = await asyncio.wait_for(
-            run_agent(
-                QUERY_ANALYSIS.slug,
-                analysis_prompt(query, now, modalities),
-                key=key,
-            ),
+            run_agent(QUERY_ANALYSIS.slug, analysis_prompt(query, now), key=key),
             timeout=timeout,
         )
     except asyncio.TimeoutError:
@@ -179,20 +133,12 @@ async def analyze_query(
 
     data = answer.data
     assert data is not None  # an agent with a result schema returns data or raises
-    result.modalities = set(data["modalities"]) & modalities
-    result.sources = data["sources"]
     result.cleaned_query = data["cleaned_query"]
     result.query_variants = data["query_variants"]
     result.recalled_content = data["recalled_content"]
     result.start_date, result.end_date = date_range(data["start_date"], data["end_date"])
     result.success = True
-    logger.debug(
-        f"Query analysis: '{query[:40]}...' -> "
-        f"modalities={result.modalities}, "
-        f"cleaned='{result.cleaned_query[:30]}...', "
-        f"recalled={result.recalled_content}, "
-        f"dates={result.start_date}..{result.end_date}"
-    )
+    logger.debug(f"Query analysis: dates={result.start_date}..{result.end_date}")
 
     # Cache the result (evicts oldest entries first - LRU since we move on access)
     async with _get_cache_lock():

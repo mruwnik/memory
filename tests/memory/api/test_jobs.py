@@ -371,37 +371,41 @@ def test_retry_job_wrong_status(client: TestClient, job_for_user):
     assert "Only failed jobs can be retried" in response.json()["detail"]
 
 
-def test_retry_job_success(client: TestClient, db_session, user):
-    """Test successful retry of a failed job resets and reuses the same job."""
+@pytest.mark.parametrize(
+    "action, status",
+    [("retry", JobStatus.FAILED), ("reingest", JobStatus.FAILED), ("reingest", JobStatus.COMPLETE)],
+)
+def test_rerunning_a_job_resets_and_redispatches_the_same_job(
+    client: TestClient, db_session, user, action, status
+):
     from unittest.mock import patch
     from memory.common.jobs import celery_app
 
-    # Create a failed job with _task_name
-    failed_job = PendingJob(
+    job = PendingJob(
         job_type=JobType.MEETING.value,
         params={
             "title": "Test Meeting",
             "_task_name": "memory.workers.tasks.meetings.process_meeting",
         },
-        status=JobStatus.FAILED.value,
+        status=status.value,
         error_message="Previous failure",
         user_id=user.id,
     )
-    db_session.add(failed_job)
+    db_session.add(job)
     db_session.commit()
-    original_id = failed_job.id
+    original_id = job.id
 
     with patch.object(
         celery_app, "send_task", return_value=type("Task", (), {"id": "celery-retry"})()
-    ):
-        response = client.post(f"/api/jobs/{failed_job.id}/retry")
+    ) as send_task:
+        response = client.post(f"/api/jobs/{job.id}/{action}")
 
     assert response.status_code == 200
     data = response.json()
-    assert data["id"] == original_id  # Same job reused
-    assert data["status"] == "pending"
-    assert data["job_type"] == "meeting"
-    assert data["error_message"] is None  # Error cleared
+    assert (data["id"], data["status"], data["job_type"], data["error_message"]) == (
+        original_id, "pending", "meeting", None
+    )
+    assert send_task.call_args.args[0] == "memory.workers.tasks.meetings.process_meeting"
 
 
 def test_retry_job_missing_task_name(client: TestClient, db_session, user):

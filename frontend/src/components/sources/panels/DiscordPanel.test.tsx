@@ -3,6 +3,7 @@ import { screen, waitFor, within } from '@testing-library/react'
 import { renderWithUser, mcpToolFromRequest, mockFetch, mockFetchRoutes, mockResponse, setAuthCookies, clearCookies } from '@/test/utils'
 import { DiscordPanel } from './DiscordPanel'
 import type { DiscordBot } from '@/hooks/useDiscord'
+import type { MockResponseInit } from '@/test/utils'
 
 const authMe = { json: { user_id: 1, name: 'A', email: 'a@b.c', user_type: 'human', scopes: ['*'] } }
 
@@ -81,6 +82,15 @@ describe('DiscordPanel load states', () => {
     await waitFor(() =>
       expect(screen.getByText(/No Discord bots configured/)).toBeInTheDocument(),
     )
+  })
+
+  it('lists bots when projects_list_all is refused', async () => {
+    mockFetchRoutes({
+      ...routes({ bots: [bot] }),
+      '/mcp/projects_list_all': { json: { jsonrpc: '2.0', id: 1, result: { isError: true, content: [{ text: 'Access denied: projects_list_all' }] } } },
+    })
+    renderWithUser(<DiscordPanel />)
+    await waitFor(() => expect(screen.getByText('KB Bot')).toBeInTheDocument())
   })
 
   it('renders a connected bot card', async () => {
@@ -266,6 +276,16 @@ describe('DiscordPanel edit bot', () => {
     await waitFor(() => expect(patchedBot(mock, webhookBot.id)).toEqual({ realtime: 'gateway' }))
   })
 
+  it('resets an emptied API base URL to Discord\'s', async () => {
+    const { mock, user, dialog } = await openEdit({ ...bot, api_base_url: 'https://chat.example.com/discord/api/v10' })
+
+    await user.click(within(dialog).getByText('Advanced'))
+    await user.clear(within(dialog).getByLabelText('API base URL'))
+    await user.click(within(dialog).getByRole('button', { name: 'Save' }))
+
+    await waitFor(() => expect(patchedBot(mock, bot.id)).toEqual({ api_base_url: 'https://discord.com/api/v10' }))
+  })
+
   it('replaces the token and API base URL only when changed', async () => {
     const { mock, user, dialog } = await openEdit(bot)
 
@@ -435,6 +455,18 @@ describe('DiscordPanel servers', () => {
       expect(JSON.parse((patch![1] as RequestInit).body as string)).toEqual({ collect_messages: true })
     })
   })
+
+  it('shows a failed row action in the floating corner notice, not above the list', async () => {
+    mockFetchRoutes({ '/discord/servers/srv-1': { status: 403, json: { detail: 'not your server' } }, ...routes({ bots: [bot], servers: [server] }) })
+    const { user } = renderWithUser(<DiscordPanel />)
+    await waitFor(() => expect(screen.getByText('KB Bot')).toBeInTheDocument())
+    await user.click(screen.getByRole('button', { name: /Servers \(1\)/ }))
+    await screen.findByText('My Server')
+    await user.click(screen.getByRole('button', { name: 'Resume' }))
+    const alert = await screen.findByRole('alert')
+    expect(alert).toHaveTextContent('not your server')
+    expect(alert).toHaveClass('fixed')
+  })
 })
 
 const mcpChannel = (o: Record<string, unknown> = {}) => ({
@@ -504,6 +536,25 @@ describe('DiscordPanel server controls', () => {
       )
       expect(post).toBeTruthy()
     })
+  })
+})
+
+describe('DiscordPanel refresh with a server open', () => {
+  it('reloads the open server\'s channels after refreshing metadata', async () => {
+    const table: Record<string, MockResponseInit> = {
+      '/discord/bots/bot-1/refresh': { json: { success: true } },
+      ...routes({ bots: [bot], servers: [{ ...server, collect_messages: true }], channels: [mcpChannel({ name: 'general' })] }),
+    }
+    mockFetchRoutes(table)
+    const { user } = renderWithUser(<DiscordPanel />)
+    await user.click(await screen.findByRole('button', { name: /Servers \(1\)/ }))
+    await user.click(await screen.findByRole('button', { name: /Channels/ }))
+    await screen.findByText('general')
+
+    table['/mcp/discord_list_channels'] = mcp({ channels: [mcpChannel({ name: 'renamed' })] })
+    await user.click(screen.getByRole('button', { name: 'Refresh metadata' }))
+
+    expect(await screen.findByText('renamed')).toBeInTheDocument()
   })
 })
 

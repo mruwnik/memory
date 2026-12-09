@@ -11,6 +11,22 @@ from starlette.types import ASGIApp, Receive, Scope, Send
 from memory.common import paths, settings
 
 LEGACY_PREFIX = "/ui"
+# The UI renders text from mail, chats, agents and web pages, and its tokens are
+# readable from script, so the page may run only its own bundle and talk only to
+# its own server. Images may be remote: Markdown loads them on a click.
+UI_CSP = "; ".join(
+    [
+        "default-src 'self'",
+        "script-src 'self'",
+        "style-src 'self' 'unsafe-inline'",
+        "img-src 'self' data: blob: https:",
+        "connect-src 'self'",
+        "frame-src 'self'",
+        "object-src 'none'",
+        "base-uri 'none'",
+        "form-action 'self'",
+    ]
+)
 # Left at the start of a redirect target, these make it protocol-relative: another host.
 UNSAFE_LEADING = "/\\" + "".join(map(chr, range(33)))
 
@@ -70,4 +86,6 @@ class WebUIMiddleware:
         wants_page = "text/html" in Headers(scope=scope).get("accept", "")
         if not (found or wants_page) or is_backend_path(self.router, scope):
             return await self.app(scope, receive, send)
-        await FileResponse(found or settings.STATIC_DIR / "index.html")(scope, receive, send)
+        page = found or settings.STATIC_DIR / "index.html"
+        headers = {"Content-Security-Policy": UI_CSP} if page.suffix == ".html" else None
+        await FileResponse(page, headers=headers)(scope, receive, send)

@@ -19,8 +19,10 @@ from sqlalchemy import (
     Integer,
     String,
     Text,
+    func,
+    select,
 )
-from sqlalchemy.orm import Mapped, mapped_column, relationship
+from sqlalchemy.orm import Mapped, mapped_column, object_session, relationship
 
 from memory.common.db.models.base import Base
 from memory.common.db.models.users import HashedToken
@@ -80,6 +82,11 @@ class AvailabilityPoll(Base):
     slot_duration_minutes: Mapped[int] = mapped_column(
         Integer, nullable=False, default=30
     )
+    # Slots are offered only between these wall-clock hours of each day in this
+    # zone. Without them the whole datetime range is offered.
+    window_timezone: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    window_start_hour: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    window_end_hour: Mapped[int | None] = mapped_column(Integer, nullable=True)
 
     # Creator (optional - polls can be created anonymously via MCP)
     user_id: Mapped[int | None] = mapped_column(
@@ -108,7 +115,8 @@ class AvailabilityPoll(Base):
         "PollResponse",
         back_populates="poll",
         cascade="all, delete-orphan",
-        lazy="selectin",
+        # Responses are unbounded in size; the database cascades deletes.
+        passive_deletes=True,
     )
 
     __table_args__ = (
@@ -128,7 +136,11 @@ class AvailabilityPoll(Base):
 
     @property
     def response_count(self) -> int:
-        return len(self.responses) if self.responses else 0
+        """Counted in SQL, so reading a poll never loads its responses."""
+        session = object_session(self)
+        if session is None:
+            return 0
+        return session.scalar(select(func.count(PollResponse.id)).where(PollResponse.poll_id == self.id)) or 0
 
     @property
     def is_open(self) -> bool:
@@ -195,7 +207,7 @@ class PollResponse(Base):
         "PollAvailability",
         back_populates="response",
         cascade="all, delete-orphan",
-        lazy="selectin",
+        passive_deletes=True,
     )
 
     __table_args__ = (
@@ -271,6 +283,9 @@ class AvailabilityPollPayload(BaseModel):
     datetime_start: datetime  # UTC
     datetime_end: datetime  # UTC
     slot_duration_minutes: int
+    window_timezone: str | None = None
+    window_start_hour: int | None = None
+    window_end_hour: int | None = None
     response_count: int
     created_at: datetime
     closes_at: datetime | None

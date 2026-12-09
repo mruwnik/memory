@@ -1,9 +1,10 @@
 import { useState, useEffect, useCallback, useRef } from 'react'
 import { useAuth } from '@/hooks/useAuth'
 import { useSources } from '@/hooks/useSources'
-import { Button, ConfirmDialog, EmptyState, ErrorState, LoadingState, Notice, Section, useActionNotice } from '@/components/shared/ui'
+import { Button, ConfirmDialog, EmptyState, ErrorState, LoadingState, Notice, Pager, RefreshButton, Section, useActionNotice } from '@/components/shared/ui'
 import { useSourcesContext } from '../context'
-import { FileButton } from '../shared'
+import { FileButton, uploadEach, useLoadError } from '../shared'
+import { apiError } from '@/hooks/apiError'
 import { fileUrl } from '@/utils/files'
 import { formatUserDate } from '@/utils/timezones'
 
@@ -17,34 +18,37 @@ interface Photo {
   mime_type: string | null
 }
 
+const PAGE_SIZE = 100
+
 export const PhotosPanel = () => {
   const { apiCall } = useAuth()
   const { deletePhoto } = useSources()
   const [photos, setPhotos] = useState<Photo[]>([])
+  const [page, setPage] = useState(0)
   const [loading, setLoading] = useState(true)
-  const [error, setError] = useState<string | null>(null)
+  const { error, reloadError, loadSucceeded, loadFailed } = useLoadError()
   const [uploading, setUploading] = useState(false)
   const [uploadError, setUploadError] = useState<string | null>(null)
   const [uploadSuccess, setUploadSuccess] = useState<string | null>(null)
   const [photoToDelete, setPhotoToDelete] = useState<Photo | null>(null)
-  const { run, notice } = useActionNotice()
+  const { run, notice } = useActionNotice({ floating: true })
   const fileInputRef = useRef<HTMLInputElement>(null)
 
   const { refreshCounts } = useSourcesContext()
   const loadPhotos = useCallback(async () => {
     try {
-      const response = await apiCall('/photos')
+      const response = await apiCall(`/photos?limit=${PAGE_SIZE}&offset=${page * PAGE_SIZE}`)
       if (!response.ok) throw new Error('Failed to fetch photos')
       const data = await response.json()
       setPhotos(data)
-      setError(null)
+      loadSucceeded()
     } catch (e) {
-      setError(e instanceof Error ? e.message : 'Failed to load photos')
+      loadFailed(e, 'Failed to load photos')
     } finally {
       setLoading(false)
       refreshCounts()
     }
-  }, [apiCall, refreshCounts])
+  }, [apiCall, refreshCounts, page, loadSucceeded, loadFailed])
 
   useEffect(() => { loadPhotos() }, [loadPhotos])
 
@@ -57,27 +61,16 @@ export const PhotosPanel = () => {
     setUploadSuccess(null)
 
     try {
-      let successCount = 0
-      for (const file of Array.from(files)) {
+      const { uploaded, failed } = await uploadEach(Array.from(files), async file => {
         const formData = new FormData()
         formData.append('file', file)
-
-        const response = await apiCall('/photos/upload', {
-          method: 'POST',
-          body: formData,
-        })
-
-        if (!response.ok) {
-          const data = await response.json()
-          throw new Error(data.detail || 'Upload failed')
-        }
-        successCount++
-      }
-      setUploadSuccess(`${successCount} photo(s) uploaded successfully`)
-      loadPhotos()
-    } catch (e) {
-      setUploadError(e instanceof Error ? e.message : 'Upload failed')
+        const response = await apiCall('/photos/upload', { method: 'POST', body: formData })
+        if (!response.ok) throw await apiError(response, 'Upload failed')
+      })
+      if (uploaded) setUploadSuccess(`${uploaded} photo(s) uploaded successfully`)
+      setUploadError(failed)
     } finally {
+      loadPhotos()
       setUploading(false)
       if (fileInputRef.current) {
         fileInputRef.current.value = ''
@@ -103,15 +96,17 @@ export const PhotosPanel = () => {
   if (error) return <ErrorState message={error} onRetry={loadPhotos} />
 
   return (
-    <Section title="Photos" description={`${photos.length} photos`} actions={
+    <Section title="Photos" description="Newest taken first" actions={<>
+          <RefreshButton onClick={loadPhotos} />
           <FileButton inputRef={fileInputRef} label="Upload photos" busy={uploading}
-            accept=".jpg,.jpeg,.png,.gif,.webp,.heic,.heif" multiple onChange={handleUpload} />
-        }>
+            accept=".jpg,.jpeg,.png,.gif,.webp" multiple onChange={handleUpload} />
+        </>}>
       {notice}
+      {reloadError && <Notice tone="error" onRetry={loadPhotos}>Couldn't refresh the photos: {reloadError}</Notice>}
       {uploadError && <Notice tone="error">{uploadError}</Notice>}
       {uploadSuccess && <Notice tone="success">{uploadSuccess}</Notice>}
 
-      {photos.length === 0 ? (
+      {photos.length === 0 && page === 0 ? (
         <EmptyState
           message="No photos indexed yet"
           actionLabel="Upload photos"
@@ -153,6 +148,10 @@ export const PhotosPanel = () => {
             </div>
           ))}
         </div>
+      )}
+
+      {(page > 0 || photos.length === PAGE_SIZE) && (
+        <Pager page={page} hasMore={photos.length === PAGE_SIZE} onPage={setPage} />
       )}
 
       {photoToDelete && (

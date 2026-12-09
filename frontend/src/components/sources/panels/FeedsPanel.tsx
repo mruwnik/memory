@@ -1,6 +1,6 @@
 import { useState, useEffect, useCallback, useRef } from 'react'
 import { useSources, ArticleFeed, LLMKeyChoice } from '@/hooks/useSources'
-import { SourceRow, SyncScheduleFields, TagsInput } from '../shared'
+import { SourceRow, SyncScheduleFields, TagsInput, useLoadError } from '../shared'
 import { Button, EmptyState, ErrorState, Field, FormActions, Input, List, LoadingState, Modal, Notice, Section, Textarea, useActionNotice } from '@/components/shared/ui'
 import { useSourcesContext } from '../context'
 import { ApiError } from '@/hooks/apiError'
@@ -11,7 +11,7 @@ export const FeedsPanel = () => {
   const { userId, refreshCounts } = useSourcesContext()
   const [feeds, setFeeds] = useState<ArticleFeed[]>([])
   const [loading, setLoading] = useState(true)
-  const [error, setError] = useState<string | null>(null)
+  const { error, reloadError, loadSucceeded, loadFailed } = useLoadError()
   const [showForm, setShowForm] = useState(false)
   const [editingFeed, setEditingFeed] = useState<ArticleFeed | null>(null)
 
@@ -19,18 +19,18 @@ export const FeedsPanel = () => {
     try {
       const data = await listArticleFeeds(userId)
       setFeeds(data)
-      setError(null)
+      loadSucceeded()
     } catch (e) {
-      setError(e instanceof Error ? e.message : 'Failed to load feeds')
+      loadFailed(e, 'Failed to load feeds')
     } finally {
       setLoading(false)
       refreshCounts()
     }
-  }, [listArticleFeeds, userId, refreshCounts])
+  }, [listArticleFeeds, userId, refreshCounts, loadSucceeded, loadFailed])
 
   useEffect(() => { loadFeeds() }, [loadFeeds])
 
-  const { run, notice } = useActionNotice()
+  const { run, notice } = useActionNotice({ floating: true })
 
   // Form handlers throw, so the open modal shows the failure and keeps the input.
   const handleCreate = async (data: any) => {
@@ -59,7 +59,7 @@ export const FeedsPanel = () => {
   const handleSync = (id: number) => run(async () => {
     await syncArticleFeed(id)
     loadFeeds()
-  })
+  }, 'Sync queued')
 
   if (loading) return <LoadingState />
   if (error) return <ErrorState message={error} onRetry={loadFeeds} />
@@ -67,6 +67,7 @@ export const FeedsPanel = () => {
   return (
     <Section title="RSS feeds" actions={<Button variant="primary" onClick={() => setShowForm(true)}>Add feed</Button>}>
       {notice}
+      {reloadError && <Notice tone="error" onRetry={loadFeeds}>Couldn't refresh the feeds: {reloadError}</Notice>}
       {feeds.length === 0 ? (
         <EmptyState
           message="No RSS feeds configured"
@@ -80,6 +81,7 @@ export const FeedsPanel = () => {
               key={feed.id}
               title={feed.title || feed.url}
               subtitle={feed.url}
+              deleteConsequence="Articles already collected stay."
               active={feed.active}
               lastSyncAt={feed.last_sync_at}
               lastSyncLabel="Last checked"

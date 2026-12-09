@@ -54,7 +54,7 @@ def test_ensure_collection_exists_new(mock_qdrant_client):
         status_code=404,
         reason_phrase="asd",
         content=b"asd",
-        headers=None,  # type: ignore
+        headers=None,  # pyright: ignore[reportArgumentType]
     )
 
     assert ensure_collection_exists(mock_qdrant_client, "test_collection", 128)

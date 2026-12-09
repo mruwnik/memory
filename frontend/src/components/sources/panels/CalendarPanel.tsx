@@ -1,13 +1,15 @@
 import { useState, useEffect, useCallback } from 'react'
+import { Link } from 'react-router-dom'
 import { useSources, CalendarAccount, GoogleAccount, LLMKeyChoice } from '@/hooks/useSources'
-import { useModule } from '@/hooks/useModule'
-import { useProjects, Project } from '@/hooks/useProjects'
+import { Project } from '@/hooks/useProjects'
 import { useCalendar, CalendarEvent } from '@/hooks/useCalendar'
-import { ProjectField, SensitivitySelect, SourceRow, SyncScheduleFields, TagsInput, numberValue } from '../shared'
+import { ProjectField, SensitivitySelect, SourceRow, SyncScheduleFields, TagsInput, numberValue, useLoadError, useSourceProjects } from '../shared'
 import { Badge, Button, Disclosure, EmptyState, List, Row, Section, ErrorState, Field, FieldRow, FormActions, Hint, Input, LoadingState, Modal, Notice, Select, useActionNotice } from '@/components/shared/ui'
 import { useSourcesContext } from '../context'
 import { LLMKeyField, llmKeyLabel } from '../LLMKeyField'
 import { formatUserDate, formatUserTime } from '@/utils/timezones'
+
+const PREVIEW_LIMIT = 500
 
 interface GroupedEvents {
   [calendarName: string]: CalendarEvent[]
@@ -18,8 +20,7 @@ export const CalendarPanel = () => {
     listCalendarAccounts, createCalendarAccount, updateCalendarAccount,
     deleteCalendarAccount, syncCalendarAccount, listGoogleAccounts
   } = useSources()
-  const { listProjects } = useProjects()
-  const teamsOn = useModule('teams')
+  const listProjects = useSourceProjects()
   const { userId, refreshCounts } = useSourcesContext()
   const { getUpcomingEvents } = useCalendar()
   const [accounts, setAccounts] = useState<CalendarAccount[]>([])
@@ -27,10 +28,10 @@ export const CalendarPanel = () => {
   const [projects, setProjects] = useState<Project[]>([])
   const [events, setEvents] = useState<CalendarEvent[]>([])
   const [loading, setLoading] = useState(true)
-  const [error, setError] = useState<string | null>(null)
+  const { error, reloadError, loadSucceeded, loadFailed } = useLoadError()
   const [showForm, setShowForm] = useState(false)
   const [editingAccount, setEditingAccount] = useState<CalendarAccount | null>(null)
-  const { run, notice } = useActionNotice()
+  const { run, notice } = useActionNotice({ floating: true })
 
   const loadData = useCallback(async () => {
     try {
@@ -43,26 +44,27 @@ export const CalendarPanel = () => {
       const [calendarData, googleData, projectData, eventsData] = await Promise.all([
         listCalendarAccounts(userId),
         listGoogleAccounts(userId),
-        (teamsOn ? listProjects() : Promise.resolve<Project[]>([])),
+        listProjects(),
         getUpcomingEvents({
           startDate: startDate.toISOString(),
           endDate: endDate.toISOString(),
-          limit: 500,
+          limit: PREVIEW_LIMIT,
           userIds: userId ? [userId] : undefined
-        })
+        // The preview needs the organizer scope, which listing accounts doesn't.
+        }).catch(() => [])
       ])
       setAccounts(calendarData)
       setGoogleAccounts(googleData)
       setProjects(projectData)
       setEvents(eventsData)
-      setError(null)
+      loadSucceeded()
     } catch (e) {
-      setError(e instanceof Error ? e.message : 'Failed to load accounts')
+      loadFailed(e, 'Failed to load accounts')
     } finally {
       setLoading(false)
       refreshCounts()
     }
-  }, [listCalendarAccounts, listGoogleAccounts, listProjects, teamsOn, getUpcomingEvents, userId, refreshCounts])
+  }, [listCalendarAccounts, listGoogleAccounts, listProjects, getUpcomingEvents, userId, refreshCounts, loadSucceeded, loadFailed])
 
   useEffect(() => { loadData() }, [loadData])
 
@@ -114,12 +116,19 @@ export const CalendarPanel = () => {
     return formatUserTime(dateStr)
   }
 
+  // The preview is one request for every account, earliest first, so a full page means later events were cut.
+  const previewCut = events.length >= PREVIEW_LIMIT
+
   if (loading) return <LoadingState />
   if (error) return <ErrorState message={error} onRetry={loadData} />
 
   return (
     <Section title="Calendar accounts" actions={<Button variant="primary" onClick={() => setShowForm(true)}>Add calendar</Button>}>
       {notice}
+      {reloadError && <Notice tone="error" onRetry={loadData}>Couldn't refresh the calendar accounts: {reloadError}</Notice>}
+      {previewCut && (
+        <Notice tone="info">Showing the first {PREVIEW_LIMIT} events from 30 days ago onward; later events aren't listed here.</Notice>
+      )}
       {accounts.length === 0 ? (
         <EmptyState
           message="No calendar accounts configured"
@@ -139,6 +148,7 @@ export const CalendarPanel = () => {
                   : `CalDAV: ${account.caldav_url}`}
                 active={account.active}
                 lastSyncAt={account.last_sync_at}
+                deleteConsequence="Events already collected stay."
                 sync={account}
                 meta={[`LLM: ${llmKeyLabel(account.llm_key)}`]}
                 onToggleActive={() => handleToggleActive(account)}
@@ -147,18 +157,23 @@ export const CalendarPanel = () => {
                 onSync={() => handleSync(account.id)}
               >
                 {accountEvents.length === 0 ? (
-                  <Hint>No events found in the last 30 or next 90 days</Hint>
+                  <Hint>{previewCut
+                    ? `None of the first ${PREVIEW_LIMIT} events loaded are from this account.`
+                    : 'No events found in the last 30 or next 90 days'}</Hint>
                 ) : accountEvents.map(([calendarName, calEvents]) => (
                   <Disclosure key={calendarName} summary={<>{calendarName} <span className="font-normal text-slate-500">· {calEvents.length} events</span></>}>
                     <List flush>
-                      {calEvents.map((event, idx) => (
+                      {calEvents.map(event => (
                         <Row
-                          key={`${event.id}-${idx}`}
+                          key={`${event.id}-${event.start_time}`}
                           className="px-0"
                           title={event.event_title}
                           badges={event.recurrence_rule && <Badge tone="primary">Recurring</Badge>}
                           meta={[
-                            formatEventDate(event.start_time),
+                            // An all-day event's stored UTC midnight names its date in UTC.
+                            event.all_day
+                              ? formatUserDate(event.start_time, { month: 'short', day: 'numeric', year: 'numeric', timeZone: 'UTC' })
+                              : formatEventDate(event.start_time),
                             event.all_day ? 'All day' : formatEventTime(event.start_time),
                             event.location,
                           ]}
@@ -234,7 +249,7 @@ const CalendarForm = ({ account, googleAccounts, projects, onSubmit, onCancel }:
         check_interval: formData.check_interval,
         days_back: formData.days_back,
         sync_future_days: formData.sync_future_days,
-        project_id: formData.project_id,
+        project_id: formData.project_id ?? null,
         sensitivity: formData.sensitivity,
         ...(formData.llm_key !== undefined ? { llm_key: formData.llm_key } : {}),
       }
@@ -317,7 +332,7 @@ const CalendarForm = ({ account, googleAccounts, projects, onSubmit, onCancel }:
         ) : (
           googleAccounts.length === 0 ? (
             <Hint>
-              No Google accounts connected. Connect a Google account first.
+              No Google accounts connected. <Link className="text-primary underline" to="/sources">Connect a Google account</Link> on the Accounts tab first.
             </Hint>
           ) : (
             <Field label="Google account">
@@ -367,7 +382,7 @@ const CalendarForm = ({ account, googleAccounts, projects, onSubmit, onCancel }:
 
         <FormActions>
           <Button type="button" onClick={onCancel}>Cancel</Button>
-          <Button variant="primary" type="submit" disabled={submitting}>
+          <Button variant="primary" type="submit" disabled={submitting || (formData.calendar_type === 'google' && googleAccounts.length === 0)}>
             {submitting ? 'Saving...' : 'Save'}
           </Button>
         </FormActions>

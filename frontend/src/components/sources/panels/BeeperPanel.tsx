@@ -1,8 +1,7 @@
 import { useState, useEffect, useCallback } from 'react'
 import { useBeeper, BeeperAccount, BeeperAccountUpdate, BeeperChat, BeeperChatUpdate, BeeperNetwork, BeeperNetworkUpdate } from '@/hooks/useBeeper'
-import { useModule } from '@/hooks/useModule'
-import { useProjects, Project } from '@/hooks/useProjects'
-import { AccessSelects, CollectSelect, PauseButton, StatusBadge, SyncButton, formatRelativeTime, lazySubList, useBusy } from '../shared'
+import { Project } from '@/hooks/useProjects'
+import { AccessSelects, CollectSelect, PauseButton, StatusBadge, SyncButton, formatRelativeTime, lazySubList, useBusy, useSourceProjects } from '../shared'
 import { LLMKeyField } from '../LLMKeyField'
 import { Badge, Button, Checkbox, ConfirmButton, EmptyState, ErrorState, ExpandToggle, Field, FormActions, Hint, Input, List, LoadingState, Modal, Notice, Row, RowError, Section, SubList, Tone, useActionNotice, useSubmit } from '@/components/shared/ui'
 import { useSourcesContext } from '../context'
@@ -19,8 +18,7 @@ const RESUME_LABELS = { email: 'Sign in', code: 'Enter code', verify: 'Verify de
 export const BeeperPanel = () => {
   const { userId, refreshCounts } = useSourcesContext()
   const { listAccounts, updateAccount, deleteAccount, signOut, listNetworks, refreshNetworks, updateNetwork, listChats, updateChat } = useBeeper()
-  const { listProjects } = useProjects()
-  const teamsOn = useModule('teams')
+  const listProjects = useSourceProjects()
 
   const [accounts, setAccounts] = useState<BeeperAccount[]>([])
   const [networksByAccount, setNetworksByAccount] = useState<Record<number, BeeperNetwork[] | Error>>({})
@@ -33,7 +31,7 @@ export const BeeperPanel = () => {
   const [setup, setSetup] = useState<BeeperAccount | null | undefined>(undefined)
   const [editing, setEditing] = useState<BeeperAccount | null>(null)
   const [note, setNote] = useState<string | null>(null)
-  const { run, notice } = useActionNotice()
+  const { run, notice } = useActionNotice({ floating: true })
 
   const loadNetworks = useCallback(async (accountId: number) => {
     try {
@@ -48,7 +46,7 @@ export const BeeperPanel = () => {
     try {
       const [accountsData, projectsData] = await Promise.all([
         listAccounts(userId),
-        teamsOn ? listProjects() : Promise.resolve<Project[]>([]),
+        listProjects(),
       ])
       setAccounts(accountsData)
       setProjects(projectsData)
@@ -60,7 +58,7 @@ export const BeeperPanel = () => {
       setLoading(false)
       refreshCounts()
     }
-  }, [listAccounts, listProjects, loadNetworks, teamsOn, userId, refreshCounts])
+  }, [listAccounts, listProjects, loadNetworks, userId, refreshCounts])
 
   useEffect(() => {
     loadData()
@@ -316,7 +314,7 @@ const NetworkRow = ({ network, chats, projects, expanded, onToggleExpand, onRetr
         <Badge tone={network.collect_messages ? 'success' : 'neutral'}>{network.collect_messages ? 'Collecting' : 'Paused'}</Badge>
       </>}
       actions={<>
-        <AccessSelects projectId={network.project_id} sensitivity={network.sensitivity} projects={projects} disabled={update.busy}
+        <AccessSelects projectId={network.project_id} sensitivity={network.sensitivity} projects={projects} busy={update.busy}
           onChange={changes => update.submit(() => onUpdate(changes))} />
         <LLMKeyField compact value={network.llm_key} onChange={llm_key => update.submit(() => onUpdate({ llm_key }))} />
         <PauseButton active={network.collect_messages} disabled={update.busy}
@@ -361,9 +359,9 @@ const ChatRow = ({ chat, projects, networkCollecting, networkSensitivity, onUpda
       meta={[chat.last_activity_at && `Last activity: ${formatRelativeTime(chat.last_activity_at)}`]}
       actions={<>
         <AccessSelects projectId={chat.project_id} sensitivity={chat.sensitivity} inheritedSensitivity={networkSensitivity}
-          projects={projects} disabled={updating} onChange={update} />
+          projects={projects} busy={updating} onChange={update} />
         {!chat.is_merged && (
-          <CollectSelect value={chat.collect_messages} inherited={networkCollecting} disabled={updating}
+          <CollectSelect value={chat.collect_messages} inherited={networkCollecting} busy={updating}
             onChange={collect_messages => update({ collect_messages })} />
         )}
       </>}

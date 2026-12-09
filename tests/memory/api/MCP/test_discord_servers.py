@@ -16,10 +16,10 @@ from memory.api.MCP.servers.discord import (
     channel_history,
     has_discord_bots,
     list_channels,
+    resolve_bot,
     send_message,
     thread,
 )
-from memory.common.db import connection as db_connection
 from memory.common.db.models import (
     APIKey,
     DiscordBot,
@@ -53,15 +53,6 @@ BOT_ID = "1379887229916155914"
 def get_fn(tool):
     """Extract underlying function from FunctionTool if wrapped."""
     return getattr(tool, "fn", tool)
-
-
-@pytest.fixture(autouse=True)
-def reset_db_cache():
-    db_connection._engine = None
-    db_connection._session_factory = None
-    yield
-    db_connection._engine = None
-    db_connection._session_factory = None
 
 
 @pytest.fixture
@@ -108,7 +99,7 @@ async def test_has_discord_bots_resolves_both_token_kinds(
 ):
     """API-key auth puts the raw key (not a UserSession id) in the token.
 
-    The visibility checker must resolve it via ``fetch_user_by_token`` or every
+    The visibility checker must resolve it via ``user_id_for_token`` or every
     API-key/service account is wrongly hidden from the Discord tools.
     """
     user, session = admin_user_with_session
@@ -140,6 +131,22 @@ def test_get_user_and_bots_resolves_api_key(
     assert [b.id for b in bots] == [int(BOT_ID)]
 
 
+def test_the_default_sender_is_a_gateway_bot_even_with_an_older_webhook_bot(
+    db_session, admin_user_with_session
+):
+    user, session = admin_user_with_session
+    webhook = DiscordBot(
+        id=1, application_id=1, name="Hook", realtime="webhook", public_key="ab" * 32,
+        created_by_user_id=user.id,
+    )
+    gateway = DiscordBot(id=2, application_id=2, name="Gateway", created_by_user_id=user.id)
+    db_session.add_all([webhook, gateway])
+    db_session.commit()
+
+    with mcp_auth_context(session.token, scopes=["*"]):
+        assert resolve_bot(db_session, None) == gateway.id
+
+
 # =============================================================================
 # Schema-level snowflake-as-string contract
 # =============================================================================
@@ -167,7 +174,7 @@ async def test_int_snowflake_rejected_at_mcp_boundary(tool, kwargs):
 @pytest.mark.parametrize("param", ["channel_id", "user_id", "bot_id"])
 async def test_send_message_schema_accepts_string_snowflake(param):
     """Snowflake params must be string-or-null only, no integer branch."""
-    schema = send_message.parameters  # type: ignore[attr-defined]
+    schema = send_message.parameters
     types = {entry["type"] for entry in schema["properties"][param]["anyOf"]}
     assert types == {"string", "null"}
 
@@ -239,10 +246,8 @@ async def test_list_channels_admin_sees_all(two_owners, admin_user_with_session)
 @pytest.mark.asyncio
 @pytest.mark.parametrize("server", ["theirs server", "1002", "no such server", "424242"])
 async def test_list_channels_server_filter_does_not_reveal_other_servers(two_owners, server):
-    with mcp_auth_context(two_owners.token):
-        result = await get_fn(list_channels)(server=server)
-
-    assert unwrapped(result) == {"channels": [], "count": 0, "error": f"Server '{server}' not found"}
+    with mcp_auth_context(two_owners.token), pytest.raises(LookupError, match=f"^Server '{server}' not found$"):
+        await get_fn(list_channels)(server=server)
 
 
 @pytest.mark.asyncio
@@ -536,6 +541,37 @@ async def test_send_message_to_channel_uses_the_servers_bot(two_bot_owner, sent,
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "decoy",
+    [
+        # Any member may name a thread, and a DM is named after its peer.
+        {"id": 10019, "server_id": 1001, "parent_id": 10011, "channel_type": "thread"},
+        {"id": 9995, "channel_type": "dm", "bot_id": 101},
+    ],
+)
+async def test_send_message_by_name_skips_threads_and_dms(db_session, two_bot_owner, sent, decoy):
+    db_session.add(DiscordChannel(name="mine-general", **decoy))
+    db_session.commit()
+
+    with mcp_auth_context(two_bot_owner.token):
+        await get_fn(send_message)(message="hi", channel_name="mine-general")
+
+    assert sent[0].call_args.args[1] == "10011"
+
+
+@pytest.mark.asyncio
+async def test_send_message_refuses_a_name_two_channels_share(db_session, two_bot_owner, sent):
+    db_session.add(DiscordChannel(id=10032, server_id=1003, name="mine-general", channel_type="text"))
+    db_session.commit()
+
+    with mcp_auth_context(two_bot_owner.token):
+        with pytest.raises(ValueError, match="10011, 10032"):
+            await get_fn(send_message)(message="hi", channel_name="mine-general")
+
+    sent[0].assert_not_called()
+
+
+@pytest.mark.asyncio
 async def test_send_message_rejects_a_bot_outside_the_channels_server(two_bot_owner, sent):
     with mcp_auth_context(two_bot_owner.token):
         with pytest.raises(ValueError, match="not in"):
@@ -647,6 +683,19 @@ async def test_send_dm_hidden_and_unknown_users_look_the_same(discord_people, se
 
     target = kwargs.get("user_id") or kwargs.get("username")
     assert unwrapped(result) == {"success": False, "error": f"Discord user '{target}' not found", "suggestions": []}
+    sent[1].assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_send_dm_matches_the_username_not_a_display_name(db_session, discord_people, sent):
+    # Display names are the user's to choose: this one claims another's username.
+    db_session.get(DiscordUser, 500).display_name = "boss"
+    db_session.commit()
+
+    with mcp_auth_context(discord_people.token):
+        result = await get_fn(send_message)(message="hi", username="boss")
+
+    assert result["success"] is False
     sent[1].assert_not_called()
 
 

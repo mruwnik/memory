@@ -6,12 +6,14 @@ Includes the @tracked_task decorator for automatic PendingJob lifecycle.
 """
 
 import inspect
+import json
 import logging
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from functools import wraps
 from uuid import uuid4
-from typing import Any, Callable, TypeVar, overload
+from typing import Any, Callable, Iterator, TypeVar, overload
 
 from sqlalchemy import func
 from sqlalchemy.exc import OperationalError
@@ -229,6 +231,24 @@ def fail_job(
     return job
 
 
+@contextmanager
+def fail_job_on_error(job_id: int | None) -> Iterator[None]:
+    """Mark ``job_id`` failed if the block raises, unless the task already
+    failed it with its own reason, for tasks that settle their own job instead
+    of using :func:`tracked_task`. Its own session, since the caller's may be
+    mid-transaction when it fails."""
+    try:
+        yield
+    except Exception as e:
+        if job_id:
+            with make_session() as session:
+                job = session.get(PendingJob, job_id)
+                if job is not None and job.status != JobStatus.FAILED.value:
+                    fail_job(session, job_id, str(e))
+                    session.commit()
+        raise
+
+
 def filter_jobs(
     query,
     status: str | JobStatus | None = None,
@@ -415,38 +435,30 @@ def dispatch_job(
     )
 
 
-def retry_failed_job(
+PARTIAL_PARAMS_ERROR = (
+    "This job's arguments were only partly recorded when it started, so it can't be re-sent; "
+    "run the sync or action that started it again instead."
+)
+
+
+def redispatch(
     session: DBSession,
     job: PendingJob,
+    *,
+    verb: str,
+    refusal: Callable[[str], str | None],
+    reset: Callable[[PendingJob], None],
 ) -> DispatchResult:
-    """
-    Retry a failed job by resetting its status and re-dispatching.
-
-    This reuses the existing job record rather than creating a new one,
-    preserving history and keeping the same job ID for tracking.
-
-    Args:
-        session: Database session
-        job: The failed job to retry
-
-    Returns:
-        DispatchResult with the same job (is_new=False)
-
-    Raises:
-        ValueError: If job is not in failed status or missing required params
-    """
-    if job.status != JobStatus.FAILED.value:
-        raise ValueError(f"Can only retry failed jobs, current status: {job.status}")
-
+    """Re-send `job`'s task under the same job id, unless `refusal(status)` names a
+    reason not to. The row is locked (NOWAIT) so two concurrent re-sends can't both go."""
+    if reason := refusal(job.status):
+        raise ValueError(reason)
     task_name = job.params.get("_task_name")
     if not task_name:
-        raise ValueError(
-            "Job is missing _task_name in params. "
-            "This job was created before retry support was added."
-        )
+        raise ValueError(f"Job is missing _task_name in params, so there is no task to {verb}.")
+    if job.params.get("_partial"):
+        raise ValueError(PARTIAL_PARAMS_ERROR)
 
-    # Lock the job row to prevent concurrent retries (SELECT FOR UPDATE NOWAIT)
-    # Using nowait=True to fail fast if another retry is in progress
     try:
         locked_job = (
             session.query(PendingJob)
@@ -455,141 +467,64 @@ def retry_failed_job(
             .first()
         )
     except OperationalError:
-        raise ValueError(
-            f"Job {job.id} is currently being retried by another process. "
-            "Please wait and try again."
-        )
+        raise ValueError(f"Job {job.id} is being re-sent by another process. Please wait and try again.")
     if not locked_job:
         raise ValueError(f"Job {job.id} not found")
-
-    # Re-check status after acquiring lock (another process may have retried)
-    if locked_job.status != JobStatus.FAILED.value:
-        raise ValueError(
-            f"Job {job.id} is no longer in failed status (current: {locked_job.status}). "
-            "It may have been retried by another process."
-        )
+    # Another process may have re-sent it between the first check and the lock.
+    if reason := refusal(locked_job.status):
+        raise ValueError(f"Job {job.id}: {reason}")
 
     locked_job.mark_pending()
+    reset(locked_job)
+    kwargs = {k: v for k, v in locked_job.params.items() if not k.startswith("_")}
+    task_id = str(uuid4())
+    update_job_celery_task_id(session, locked_job, task_id)
+    # Workers must see the pending record and task ID before the broker can deliver it.
+    session.commit()
+    try:
+        celery_app.send_task(task_name, kwargs={**kwargs, "job_id": locked_job.id}, task_id=task_id)
+    except Exception as e:
+        locked_job.mark_failed(f"Failed to dispatch {verb} task: {e}")
+        session.commit()
+        logger.exception(f"Failed to dispatch {verb} for job {locked_job.id}")
+        raise
+
+    session.refresh(locked_job)
+    logger.info(f"Job {locked_job.id} queued for {verb}")
+    return DispatchResult(
+        job=locked_job,
+        is_new=False,
+        message=f"Job {locked_job.id} queued for {verb}. Track status via GET /api/jobs/{locked_job.id}",
+    )
+
+
+def reset_attempts(job: PendingJob) -> None:
     # A manual retry is a fresh chance, so earlier lost starts don't count towards MAX_TASK_STARTS.
-    locked_job.attempts = 0
-    session.flush()
-
-    # Reconstruct task_kwargs from params (excluding internal fields)
-    task_kwargs = {k: v for k, v in locked_job.params.items() if not k.startswith("_")}
-
-    # Dispatch with same job_id - if this fails, revert status
-    final_kwargs = {**task_kwargs, "job_id": locked_job.id}
-    task_id = str(uuid4())
-    update_job_celery_task_id(session, locked_job, task_id)
-    # Workers must see the pending record and task ID before the broker can deliver it.
-    session.commit()
-    try:
-        celery_app.send_task(task_name, kwargs=final_kwargs, task_id=task_id)
-    except Exception as e:
-        # Dispatch failed - revert to failed status
-        locked_job.mark_failed(f"Failed to dispatch retry task: {e}")
-        session.commit()
-        logger.exception(f"Failed to dispatch retry for job {locked_job.id}")
-        raise
-
-    session.refresh(locked_job)
-
-    logger.info(f"Retrying job {locked_job.id} (attempt {locked_job.attempts + 1})")
-
-    return DispatchResult(
-        job=locked_job,
-        is_new=False,
-        message=f"Job {locked_job.id} queued for retry. Track status via GET /api/jobs/{locked_job.id}",
-    )
+    job.attempts = 0
 
 
-def reingest_job(
-    session: DBSession,
-    job: PendingJob,
-) -> DispatchResult:
-    """
-    Reingest a completed job by resetting its status and re-dispatching.
+def clear_result(job: PendingJob) -> None:
+    job.result_id = None
+    job.result_type = None
 
-    This allows re-running successful ingestion jobs to update content.
 
-    Args:
-        session: Database session
-        job: The completed job to reingest
+def retry_failed_job(session: DBSession, job: PendingJob) -> DispatchResult:
+    """Re-send a failed job under the same job id. Raises ValueError unless it failed."""
+    def refusal(status: str) -> str | None:
+        return None if status == JobStatus.FAILED.value else f"Can only retry failed jobs, current status: {status}"
 
-    Returns:
-        DispatchResult with the same job (is_new=False)
+    return redispatch(session, job, verb="retry", refusal=refusal, reset=reset_attempts)
 
-    Raises:
-        ValueError: If job is pending/processing or missing required params
-    """
-    if job.status in (JobStatus.PENDING.value, JobStatus.PROCESSING.value):
-        raise ValueError(
-            f"Cannot reingest a job that is still {job.status}. "
-            "Wait for it to complete or fail first."
-        )
 
-    task_name = job.params.get("_task_name")
-    if not task_name:
-        raise ValueError(
-            "Job is missing _task_name in params. "
-            "This job was created before reingest support was added."
-        )
+def reingest_job(session: DBSession, job: PendingJob) -> DispatchResult:
+    """Re-run a finished job (to refresh its content) under the same job id.
+    Raises ValueError while it is still pending or processing."""
+    def refusal(status: str) -> str | None:
+        if status in (JobStatus.PENDING.value, JobStatus.PROCESSING.value):
+            return f"Cannot reingest a job that is still {status}. Wait for it to complete or fail first."
+        return None
 
-    # Lock the job row to prevent concurrent reingests
-    try:
-        locked_job = (
-            session.query(PendingJob)
-            .filter(PendingJob.id == job.id)
-            .with_for_update(nowait=True)
-            .first()
-        )
-    except OperationalError:
-        raise ValueError(
-            f"Job {job.id} is currently being reingested by another process. "
-            "Please wait and try again."
-        )
-    if not locked_job:
-        raise ValueError(f"Job {job.id} not found")
-
-    # Re-check status after acquiring lock
-    if locked_job.status in (JobStatus.PENDING.value, JobStatus.PROCESSING.value):
-        raise ValueError(
-            f"Job {job.id} is now {locked_job.status}. "
-            "It may have been reingested by another process."
-        )
-
-    locked_job.mark_pending()
-    locked_job.result_id = None
-    locked_job.result_type = None
-    session.flush()
-
-    # Reconstruct task_kwargs from params (excluding internal fields)
-    task_kwargs = {k: v for k, v in locked_job.params.items() if not k.startswith("_")}
-
-    # Dispatch with same job_id
-    final_kwargs = {**task_kwargs, "job_id": locked_job.id}
-    task_id = str(uuid4())
-    update_job_celery_task_id(session, locked_job, task_id)
-    # Workers must see the pending record and task ID before the broker can deliver it.
-    session.commit()
-    try:
-        celery_app.send_task(task_name, kwargs=final_kwargs, task_id=task_id)
-    except Exception as e:
-        # Dispatch failed - mark as failed
-        locked_job.mark_failed(f"Failed to dispatch reingest task: {e}")
-        session.commit()
-        logger.exception(f"Failed to dispatch reingest for job {locked_job.id}")
-        raise
-
-    session.refresh(locked_job)
-
-    logger.info(f"Reingesting job {locked_job.id}")
-
-    return DispatchResult(
-        job=locked_job,
-        is_new=False,
-        message=f"Job {locked_job.id} queued for reingest. Track status via GET /api/jobs/{locked_job.id}",
-    )
+    return redispatch(session, job, verb="reingest", refusal=refusal, reset=clear_result)
 
 
 # ---------------------------------------------------------------------------
@@ -685,7 +620,8 @@ def tracked_task(
 
             # Build params snapshot for debugging/retry
             task_name = get_celery_task_name(fn, args)
-            params = _build_job_params(task_name, fn, args, redact(kwargs) if redact else kwargs)
+            positional = args[1:] if task_self else args
+            params = _build_job_params(task_name, positional, kwargs, redact(kwargs) if redact else kwargs)
 
             actual_job_id, should_run = _start_or_create_job(
                 incoming_job_id=incoming_job_id,
@@ -717,7 +653,7 @@ def tracked_task(
             update_job(actual_job_id, lambda job: job.mark_complete(*result_link(result)))
             return result
 
-        return wrapper  # type: ignore[return-value]
+        return wrapper
 
     if func is not None:
         return decorator(func)
@@ -731,20 +667,34 @@ def celery_request(task_self: Any) -> Any:
     return getattr(current_task, "request", None)
 
 
-def _build_job_params(
-    task_name: str, fn: Callable, args: tuple, kwargs: dict
-) -> dict[str, Any]:
-    """Build a params dict for the PendingJob record."""
-    # Store task name for retry support, plus a summary of kwargs
+MAX_PARAM_CHARS = 200
+
+
+def recorded_value(value: Any) -> tuple[Any, bool]:
+    """``value`` as a job's params show it, and whether that is ``value`` itself."""
+    if isinstance(value, str):
+        return (value, True) if len(value) <= MAX_PARAM_CHARS else (value[:MAX_PARAM_CHARS] + "...", False)
+    if isinstance(value, (int, float, bool, type(None))):
+        return value, True
+    try:
+        exact = len(json.dumps(value)) <= MAX_PARAM_CHARS
+    except (TypeError, ValueError):
+        exact = False
+    return (value, True) if exact else (repr(value)[:MAX_PARAM_CHARS], False)
+
+
+def _build_job_params(task_name: str, positional: tuple, kwargs: dict, shown: dict) -> dict[str, Any]:
+    """The task's kwargs as the job shows them (``shown``: after any redaction).
+    Retry and reingest re-send them, so a job whose call they don't reproduce
+    exactly (positional args, redacted, cut or summarised values) is marked
+    ``_partial``."""
     params: dict[str, Any] = {"_task_name": task_name}
-    # Include non-large kwargs for debugging (truncate large values)
-    for k, v in kwargs.items():
-        if isinstance(v, str) and len(v) > 200:
-            params[k] = v[:200] + "..."
-        elif isinstance(v, (str, int, float, bool, type(None))):
-            params[k] = v
-        else:
-            params[k] = repr(v)[:200]
+    exact = not positional and shown == kwargs
+    for key, value in shown.items():
+        params[key], kept = recorded_value(value)
+        exact = exact and kept
+    if not exact:
+        params["_partial"] = True
     return params
 
 

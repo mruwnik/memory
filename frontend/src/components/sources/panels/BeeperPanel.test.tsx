@@ -90,11 +90,16 @@ interface Fake {
   chats: BeeperChat[]
   verification: BeeperVerification | null
   registered: boolean
+  projectsDenied: boolean
+  // GET /servers answers with this status (and an empty list) when set
+  serversStatus: number | null
+  // Holds GET /setup responses, computed when the request arrived, until it settles
+  setupGate: Promise<void> | null
 }
 
 /** A stateful stand-in for the /beeper API, following the setup steps the real one takes. */
 const fakeBeeper = (init: Partial<Fake> = {}) => {
-  const fake: Fake = { accounts: [], networks: [], chats: [], verification: null, registered: true, ...init }
+  const fake: Fake = { accounts: [], networks: [], chats: [], verification: null, registered: true, projectsDenied: false, serversStatus: null, setupGate: null, ...init }
   const setAccount = (patch: Partial<BeeperAccount>) => {
     fake.accounts = fake.accounts.map(a => ({ ...a, ...patch }))
     return fake.accounts[0]
@@ -108,6 +113,7 @@ const fakeBeeper = (init: Partial<Fake> = {}) => {
   const respond = (method: string, path: string, body: Record<string, unknown> | undefined): [unknown, number?] => {
     switch (`${method} ${path}`) {
       case 'GET /servers':
+        if (fake.serversStatus) return [fake.serversStatus === 200 ? [] : { detail: 'Beeper is down' }, fake.serversStatus]
         return [[{ url: 'http://beeper-0:23373', in_use: true }, { url: 'http://beeper-1:23373', in_use: false }]]
       case 'GET /accounts':
         return [fake.accounts]
@@ -158,12 +164,16 @@ const fakeBeeper = (init: Partial<Fake> = {}) => {
   const mock = mockFetch(async (input, init) => {
     const url = String(input)
     if (mcpToolFromRequest(input, init)) {
-      return mockResponse({ json: { jsonrpc: '2.0', id: 1, result: { content: [{ text: JSON.stringify({ projects: [], count: 0 }) }] } } })
+      const result = fake.projectsDenied
+        ? { isError: true, content: [{ text: 'Access denied: projects_list_all' }] }
+        : { content: [{ text: JSON.stringify({ projects: [], count: 0 }) }] }
+      return mockResponse({ json: { jsonrpc: '2.0', id: 1, result } })
     }
     if (url.includes('/auth/me')) return mockResponse({ json: authMe })
     const path = url.slice(url.indexOf('/beeper') + '/beeper'.length)
     const body = init?.body ? JSON.parse(init.body as string) : undefined
     const [json, status = 200] = respond(init?.method ?? 'GET', path, body)
+    if (path === '/accounts/1/setup' && fake.setupGate) await fake.setupGate
     return mockResponse({ status, json })
   })
   return { fake, mock }
@@ -206,6 +216,12 @@ describe('BeeperPanel', () => {
     expect(screen.getByText('Beeper Cloud')).toBeInTheDocument()
   })
 
+  it('lists accounts when the project list is refused', async () => {
+    fakeBeeper({ accounts: [ready], projectsDenied: true })
+    renderWithUser(<BeeperPanel />)
+    expect(await screen.findByText('Personal')).toBeInTheDocument()
+  })
+
   it('adds an account on a free Server, collecting everything by default', async () => {
     const { mock } = fakeBeeper()
     const { user } = renderWithUser(<BeeperPanel />)
@@ -231,11 +247,14 @@ describe('BeeperPanel', () => {
     await user.click(await within(dialog).findByRole('button', { name: 'Show emoji' }))
 
     const emoji = await within(dialog).findByRole('list', { name: 'Verification emoji' })
+    expect(within(dialog).getByText('Emoji are showing. Compare them with your Beeper app.').closest('[role=status]')).toBeInTheDocument()
+    expect(within(dialog).getByRole('button', { name: 'They match' })).toHaveFocus()
     expect(within(emoji).getAllByRole('listitem').map(li => li.textContent)).toEqual(EMOJI.split(' '))
     expect(within(dialog).getByText(/Check these match the emoji in your Beeper app/)).toBeInTheDocument()
     await user.click(within(dialog).getByRole('button', { name: 'They match' }))
 
     expect(await within(dialog).findByText(/Signed in and verified as me@example.com/)).toBeInTheDocument()
+    expect(within(dialog).getByText('Verified. This device can read your encrypted chats.').closest('[role=status]')).toBeInTheDocument()
     expect(await within(dialog).findByText('Work Slack')).toBeInTheDocument()
     expect(requests(mock)).toEqual([
       'POST /accounts/1/email',
@@ -255,6 +274,42 @@ describe('BeeperPanel', () => {
     const { user } = renderWithUser(<BeeperPanel />)
     await user.click(await screen.findByRole('button', { name: 'Verify device' }))
     expect(await screen.findByRole('list', { name: 'Verification emoji' })).toBeInTheDocument()
+  })
+
+  it('keeps an action result when an older poll answers after it', async () => {
+    let release = () => {}
+    const { fake } = fakeBeeper({
+      accounts: [{ ...ready, verified: false, setup_state: 'needs-verification', step: 'verify' }],
+      setupGate: new Promise<void>(resolve => { release = resolve }),
+    })
+    const { user } = renderWithUser(<BeeperPanel />)
+    await user.click(await screen.findByRole('button', { name: 'Verify device' }))
+    await user.click(await screen.findByRole('button', { name: 'Start verification' }))
+    expect(await screen.findByRole('button', { name: 'Show emoji' })).toHaveFocus()
+
+    fake.setupGate = null
+    release()
+
+    await new Promise(resolve => setTimeout(resolve, 50))
+    expect(screen.getByRole('button', { name: 'Show emoji' })).toBeInTheDocument()
+  })
+
+  it.each([
+    [500, /Beeper is down/],
+    [200, /No Beeper Server is set up/],
+  ])('lets the user retry or cancel when the Server list is unusable (%s)', async (serversStatus, message) => {
+    const { fake } = fakeBeeper({ serversStatus })
+    const { user } = renderWithUser(<BeeperPanel />)
+    await user.click((await screen.findAllByRole('button', { name: 'Add Beeper account' }))[0])
+    const dialog = await screen.findByRole('dialog')
+    expect(await within(dialog).findByText(message)).toBeInTheDocument()
+
+    fake.serversStatus = null
+    await user.click(within(dialog).getByRole('button', { name: 'Retry' }))
+    expect(await within(dialog).findByRole('option', { name: 'http://beeper-1:23373' })).toBeInTheDocument()
+
+    await user.click(within(dialog).getByRole('button', { name: 'Cancel' }))
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument()
   })
 
   it('says when the email has no Beeper account and lets the user try another', async () => {

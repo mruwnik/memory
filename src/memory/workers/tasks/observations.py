@@ -45,7 +45,6 @@ def sync_observation(
     """
     confidences = confidences or {}
     tags = tags or []
-    logger.info(f"Syncing observation {subject}")
     legacy_sha256 = create_content_hash(f"{content}{subject}{observation_type}")
     # Structured fields avoid ambiguous concatenation; ownership is part of
     # the key because identical observations from different users are distinct.
@@ -82,17 +81,16 @@ def sync_observation(
         )
         if existing_observation:
             existing_as_obs = cast(AgentObservation, existing_observation)
-            logger.info(f"Observation already exists: {existing_as_obs.subject}")
+            logger.info(f"Observation already exists: {existing_as_obs.id}")
             return create_task_result(existing_observation, "already_exists")
 
         try:
             return process_content_item(observation, session)
-        except IntegrityError as e:
-            # Race condition: another task inserted the same observation
-            logger.debug(f"IntegrityError during observation insert: {e}")
+        except IntegrityError:
+            logger.debug("Another task stored the same observation first")
             session.rollback()
             existing = check_content_exists(session, AgentObservation, sha256=sha256)
             if existing:
-                logger.info(f"Observation created by concurrent task: {subject}")
+                logger.info("Observation created by a concurrent task")
                 return create_task_result(existing, "already_exists")
             raise  # Re-raise if it's a different integrity error

@@ -1,19 +1,17 @@
 """Runner-level builtin tools: served natively by the model when it can, else locally."""
 
 import asyncio
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field
 from typing import Protocol
-
-import httpx
 
 from memory.common.downloads import DEFAULT_MAX_REDIRECTS as MAX_REDIRECTS
 from memory.common.html_text import html_to_markdown
 from memory.common.llms.tools import ToolDefinition
 from memory.common.safe_http import (
-    PinnedBackend,
     ResponseTooLarge,
-    default_policy,
     public_http_client,
+    public_only_backend,
+    stream_following_redirects,
 )
 
 WEB_SEARCH = ToolDefinition(
@@ -62,36 +60,25 @@ class Page:
     cut: str | None = None
 
 
-def fetch_backend() -> PinnedBackend:
-    # Unlike MCP servers, which users may run on their LAN, pages are public.
-    return PinnedBackend(policy=replace(default_policy(), public_only=True))
-
-
 async def read_page(url: str, page: Page) -> None:
     """Fill `page` from `url`. Every hop, redirects included, dials only the
     address the policy checked."""
     async with public_http_client(
         timeout=FETCH_DEADLINE_SEC,
-        backend=fetch_backend(),
+        backend=public_only_backend(),
         max_response_bytes=MAX_FETCH_BYTES,
     ) as client:
-        for _ in range(MAX_REDIRECTS + 1):
-            async with client.stream("GET", url) as response:
-                if response.is_redirect:
-                    url = str(response.url.join(response.headers["location"]))
-                    continue
-                response.raise_for_status()
-                page.content_type = response.headers.get("content-type", "")
-                page.encoding = response.charset_encoding
-                if not readable(page.content_type):
-                    return
-                try:
-                    async for chunk in response.aiter_bytes():
-                        page.body += chunk
-                except ResponseTooLarge:
-                    page.cut = f"page larger than {MAX_FETCH_BYTES} bytes"
+        async with stream_following_redirects(client, url, MAX_REDIRECTS) as response:
+            response.raise_for_status()
+            page.content_type = response.headers.get("content-type", "")
+            page.encoding = response.charset_encoding
+            if not readable(page.content_type):
                 return
-    raise httpx.TooManyRedirects(f"more than {MAX_REDIRECTS} redirects")
+            try:
+                async for chunk in response.aiter_bytes():
+                    page.body += chunk
+            except ResponseTooLarge:
+                page.cut = f"page larger than {MAX_FETCH_BYTES} bytes"
 
 
 def readable(content_type: str) -> bool:

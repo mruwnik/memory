@@ -1,18 +1,16 @@
 #!/usr/bin/env bash
 # Nightly backup on the host (memory-backup.timer), into the same S3 layout the
 # worker's backup task and tools/ops/restore-latest-backup.sh use:
-#   databases/  Postgres and Qdrant, by tools/backup_databases.sh in the compose
-#               backup service, never pruning (the bucket's lifecycle expires them)
+#   databases/  Postgres and Qdrant, dumped by tools/backup_databases.sh in the
+#               compose backup service, never pruned (the bucket's lifecycle expires them)
 #   <dir>.tar.gz.enc|ssl  private file directories, encrypted in a one-off worker
 #   <dir>/      the other file directories, synced as they are
-# Containers can't reach the instance metadata service, so the backup service
-# gets the role's short-lived credentials for its run only; the uploads run on
-# the host. Writes "ok" or "failed" as the first word of $STATE_DIR/last-backup.
+# Containers can't reach the instance metadata service, so they only write
+# encrypted files into a stage and the host uploads them. Writes "ok" or
+# "failed" as the first word of $STATE_DIR/last-backup.
 #
 # Env (ops.env, written by configure.sh): S3_BACKUP_BUCKET, S3_BACKUP_PREFIX,
-#      S3_BACKUP_REGION, BACKUP_ENCRYPTION_KEY. APP_UID (default 1000);
-#      CRED_MIN_SECONDS (default 3600), the credentials' lifetime a database
-#      backup needs, waiting up to CRED_WAIT_SECONDS (3600) for a refresh.
+#      S3_BACKUP_REGION, BACKUP_ENCRYPTION_KEY. APP_UID (default 1000).
 set -Eeuo pipefail
 # shellcheck source-path=SCRIPTDIR source=../../../tools/ops/lib.sh
 source "$(dirname "$0")/../../../tools/ops/lib.sh"
@@ -32,57 +30,30 @@ finish() {
 }
 trap finish EXIT
 
-epoch() {
-    python3 -c 'import datetime, sys; print(int(datetime.datetime.fromisoformat(sys.argv[1].replace("Z", "+00:00")).timestamp()))' "$1"
-}
-
-# Sets creds once they last CRED_MIN_SECONDS: the upload streams for as long as
-# the dump takes and can't pick up new ones. IMDS rotates them at least five
-# minutes before they expire, so waiting for a refresh is bounded.
-role_credentials() {
-    local line expiry left deadline=$((SECONDS + ${CRED_WAIT_SECONDS:-3600}))
-    while true; do
-        creds=()
-        expiry=""
-        while IFS= read -r line; do
-            case "$line" in
-                AWS_ACCESS_KEY_ID=*|AWS_SECRET_ACCESS_KEY=*|AWS_SESSION_TOKEN=*) creds+=("$line") ;;
-                AWS_CREDENTIAL_EXPIRATION=*) expiry=${line#*=} ;;
-            esac
-        done < <(aws configure export-credentials --format env-no-export)
-        if ((${#creds[@]} != 3)) || [[ -z $expiry ]]; then
-            echo "could not get the instance role's credentials" >&2
-            return 1
-        fi
-        left=$(( $(epoch "$expiry") - $(date +%s) ))
-        ((left >= ${CRED_MIN_SECONDS:-3600})) && return 0
-        if ((SECONDS >= deadline)); then
-            echo "the instance role's credentials expire in ${left}s and did not refresh" >&2
-            return 1
-        fi
-        sleep "${CRED_POLL_SECONDS:-60}"
-    done
-}
-
+# The backup service writes the encrypted dumps into the stage and the host
+# uploads them: the instance role's credentials read every SSM secret, so
+# they stay out of containers.
 backup_databases() {
-    local creds
-    role_credentials || return 1
-    # Assignments, not arguments, so the credentials stay out of argv.
-    (
-        export "${creds[@]}" MAX_BACKUPS=0
-        $COMPOSE --profile backup run --rm -T \
-            -e AWS_ACCESS_KEY_ID -e AWS_SECRET_ACCESS_KEY -e AWS_SESSION_TOKEN \
-            -e S3_BACKUP_BUCKET -e S3_BACKUP_PREFIX -e S3_BACKUP_REGION \
-            -e BACKUP_ENCRYPTION_KEY -e MAX_BACKUPS backup
-    )
+    local dump rc=0
+    mkdir "$stage/databases" || return 1
+    # One database failing must not keep the other's dump from going offsite.
+    $COMPOSE --profile backup run --rm -T -v "$stage/databases:/out" \
+        -e BACKUP_OUTPUT_DIR=/out -e BACKUP_ENCRYPTION_KEY backup || rc=1
+    shopt -s nullglob
+    for dump in "$stage"/databases/postgres-*.sql.gz.enc "$stage"/databases/qdrant-*.snapshot.enc; do
+        aws s3 cp "$dump" "$DEST/databases/${dump##*/}" --region "$S3_BACKUP_REGION" --only-show-errors || return 1
+    done
+    return $rc
 }
 
 # Same tarballs, ciphers and names as backup_encrypted_directory; prints the
 # directories that are synced unencrypted instead.
-ENCRYPT='from pathlib import Path
+ENCRYPT='import shutil
+from pathlib import Path
 from memory.common import settings
 from memory.workers.tasks import backup
 out = Path("/out")
+shutil.rmtree(backup.scratch_dir(), ignore_errors=True)
 for d in settings.storage_dirs:
     if not d.exists():
         continue
@@ -98,8 +69,7 @@ for d in settings.storage_dirs:
 backup_files() {
     local manifest kind name archive
     chown "$APP_UID:$APP_UID" "$stage" || return 1
-    # TMPDIR on the stage: the worker's /tmp is a tmpfs, too small for a tarball.
-    manifest=$($COMPOSE run --rm --no-deps -T -e BACKUP_ENCRYPTION_KEY -e TMPDIR=/out \
+    manifest=$($COMPOSE run --rm --no-deps -T -e BACKUP_ENCRYPTION_KEY \
         -v "$stage:/out" --entrypoint python worker -c "$ENCRYPT") || return 1
     shopt -s nullglob
     for archive in "$stage"/*.tar.gz.enc "$stage"/*.tar.gz.ssl; do
@@ -112,6 +82,24 @@ backup_files() {
             --no-follow-symlinks --only-show-errors || return 1
     done <<<"$manifest"
 }
+
+# A box rebuilt on an empty volume would otherwise back its emptiness up as the
+# newest set, over the file archives, before anyone restores the real one.
+refuse_empty_over_backups() {
+    local has_items sets
+    has_items=$($COMPOSE exec -T postgres psql -U "$DB_USER" -d "$DB_NAME" -tAc \
+        'SELECT EXISTS (SELECT 1 FROM source_item)') \
+        || { echo "could not tell whether the database holds any items" >&2; return 1; }
+    [[ $has_items == t ]] && return 0
+    sets=$(aws s3api list-objects-v2 --bucket "$S3_BACKUP_BUCKET" --prefix "$S3_BACKUP_PREFIX/databases/postgres-" \
+        --max-keys 1 --query KeyCount --output text --region "$S3_BACKUP_REGION") \
+        || { echo "could not list the existing backups" >&2; return 1; }
+    [[ $sets == 0 ]] && return 0
+    echo "the database holds no items but $DEST already holds backups: restore them first (restore-latest-backup), or set a new S3_BACKUP_PREFIX for a new instance" >&2
+    return 1
+}
+
+refuse_empty_over_backups || exit 1
 
 failed=0
 log "Backing up Postgres and Qdrant"

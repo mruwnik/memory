@@ -25,6 +25,7 @@ export default defineConfig({
     css: false,
     clearMocks: true,
     restoreMocks: true,
+    unstubEnvs: true,
     include: ['src/**/*.{test,spec}.{ts,tsx}'],
     coverage: {
       provider: 'v8',

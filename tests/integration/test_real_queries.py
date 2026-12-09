@@ -47,9 +47,9 @@ def test_real_source_item_embeddings(real_voyage_client, qdrant):
 
     item.chunks = embed_source_item(item)
     part1, part2, summary = item.chunks
-    part1.id = "00000000-0000-0000-0000-000000000000"  # type: ignore
-    part2.id = "00000000-0000-0000-0000-000000000001"  # type: ignore
-    summary.id = "00000000-0000-0000-0000-000000000002"  # type: ignore
+    part1.id = "00000000-0000-0000-0000-000000000000"  # pyright: ignore[reportAttributeAccessIssue]
+    part2.id = "00000000-0000-0000-0000-000000000001"  # pyright: ignore[reportAttributeAccessIssue]
+    summary.id = "00000000-0000-0000-0000-000000000002"  # pyright: ignore[reportAttributeAccessIssue]
     push_to_qdrant([item])
 
     queries = {
@@ -1114,7 +1114,7 @@ def test_real_observation_embeddings(real_voyage_client, qdrant):
     def get_top(vector, search_type: str) -> list[tuple[float, str]]:
         [results] = qdrant_tools.search_vectors_batch(qdrant, search_type, [vector])
         return [
-            (pytest.approx(i.score, 0.1), chunk_map[str(i.id)].content)  # type: ignore
+            (pytest.approx(i.score, 0.1), chunk_map[str(i.id)].content)  # pyright: ignore[reportReturnType]
             for i in sorted(results, key=lambda x: x.score, reverse=True)
         ][:4]
 

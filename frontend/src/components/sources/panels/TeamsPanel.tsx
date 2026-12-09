@@ -22,10 +22,11 @@ export const TeamsPanel = () => {
 
   const { listPeople, getPerson } = usePeople()
   const { listProjects } = useProjects()
-  const { run, notice } = useActionNotice()
+  const { run, notice } = useActionNotice({ floating: true })
 
   const [teams, setTeams] = useState<Team[]>([])
   const [loading, setLoading] = useState(true)
+  const [loaded, setLoaded] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const [warnings, setWarnings] = useState<string[]>([])
   const [showInactive, setShowInactive] = useState(false)
@@ -39,6 +40,7 @@ export const TeamsPanel = () => {
     setError(null)
     try {
       setTeams(await listTeams({ include_inactive: showInactive, include_projects: true }))
+      setLoaded(true)
     } catch (e) {
       setError(e instanceof Error ? e.message : 'Failed to load teams')
     } finally {
@@ -73,12 +75,18 @@ export const TeamsPanel = () => {
     await loadTeams()
   }, `Archived ${team.name}`)
 
+  const handleRestore = (team: Team) => run(async () => {
+    await updateTeam(team.slug, { is_active: true })
+    await loadTeams()
+  }, `Restored ${team.name}`)
+
   return (
     <Page
       title="Teams"
       actions={<Button variant="primary" onClick={() => setShowCreateModal(true)}>New team</Button>}
       width="wide"
-      loading={loading}
+      // A reload keeps the list, and the control that started it, on screen.
+      loading={loading && !loaded}
       error={error}
       onRetry={loadTeams}
     >
@@ -109,6 +117,7 @@ export const TeamsPanel = () => {
               onManageMembers={() => setManagingMembers(team)}
               onManageProjects={() => setManagingProjects(team)}
               onArchive={() => handleArchive(team)}
+              onRestore={() => handleRestore(team)}
             />
           ))}
         </List>
@@ -169,12 +178,14 @@ const TeamRow = ({
   onManageMembers,
   onManageProjects,
   onArchive,
+  onRestore,
 }: {
   team: Team
   onEdit: () => void
   onManageMembers: () => void
   onManageProjects: () => void
   onArchive: () => void
+  onRestore: () => void
 }) => (
   <Row
     title={team.name}
@@ -192,8 +203,10 @@ const TeamRow = ({
       <Button size="sm" onClick={onManageMembers}>Members</Button>
       <Button size="sm" onClick={onManageProjects}>Projects</Button>
       <Button size="sm" onClick={onEdit}>Edit</Button>
-      {team.is_active && (
-        <ConfirmButton confirm={`Archive "${team.name}"? Members will lose access to projects through this team.`} onConfirm={onArchive}>Archive</ConfirmButton>
+      {team.is_active ? (
+        <ConfirmButton confirm={`Archive "${team.name}"? Members will lose access to projects through this team. You can restore it from Show archived.`} onConfirm={onArchive}>Archive</ConfirmButton>
+      ) : (
+        <Button size="sm" onClick={onRestore}>Restore</Button>
       )}
     </>}
   >
@@ -215,6 +228,7 @@ const TeamFormModal = ({
 }) => {
   const [name, setName] = useState(team?.name || '')
   const [slug, setSlug] = useState(team?.slug || '')
+  const [slugEdited, setSlugEdited] = useState(false)
   const [description, setDescription] = useState(team?.description || '')
   const [ownerId, setOwnerId] = useState<number | null>(team?.owner_id ?? null)
   const [tags, setTags] = useState(team?.tags?.join(', ') || '')
@@ -225,10 +239,10 @@ const TeamFormModal = ({
   const isEditing = !!team
 
   useEffect(() => {
-    if (!isEditing && name) {
+    if (!isEditing && !slugEdited && name) {
       setSlug(name.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, ''))
     }
-  }, [name, isEditing])
+  }, [name, isEditing, slugEdited])
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault()
@@ -270,7 +284,7 @@ const TeamFormModal = ({
             <Input
               type="text"
               value={slug}
-              onChange={e => setSlug(e.target.value)}
+              onChange={e => { setSlug(e.target.value); setSlugEdited(true) }}
               placeholder="engineering-core"
               pattern="[a-z0-9-]+"
               required
@@ -349,7 +363,7 @@ const MembersModal = ({
   const [loadError, setLoadError] = useState<string | null>(null)
   const [selected, setSelected] = useState<TeamMember | null>(null)
   const [hasChanges, setHasChanges] = useState(false)
-  const { run, notice } = useActionNotice()
+  const { run, notice } = useActionNotice({ floating: true })
 
   const load = useCallback(async () => {
     setLoadError(null)
@@ -448,7 +462,6 @@ const PersonDetailsModal = ({ member, getPerson, onClose }: { member: TeamMember
               ['Identifier', `@${person.identifier}`],
               ['Also known as', person.aliases?.join(', ')],
               ...contacts.map(([key, value]): [string, string] => [key.charAt(0).toUpperCase() + key.slice(1), value]),
-              ['Tags', !!person.tags?.length && <div className="flex flex-wrap gap-1">{person.tags.map(tag => <Badge key={tag}>{tag}</Badge>)}</div>],
             ]} />
             {!!person.tidbits?.length && (
               <SubList title={`Tidbits (${person.tidbits.length})`} scroll>
@@ -487,7 +500,7 @@ const TeamProjectsModal = ({
   const [allProjects, setAllProjects] = useState<Project[]>([])
   const [loadError, setLoadError] = useState<string | null>(null)
   const [hasChanges, setHasChanges] = useState(false)
-  const { run, notice } = useActionNotice()
+  const { run, notice } = useActionNotice({ floating: true })
 
   const load = useCallback(async () => {
     setLoadError(null)

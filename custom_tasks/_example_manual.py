@@ -19,7 +19,7 @@ TASK_NAME = custom_task_name("_example_manual")
 
 @app.task(name=TASK_NAME)
 def run():
-    with make_session() as session:
+    with make_session():
         # Full access to DB, Discord, GitHub clients, etc.
         pass
     return {"status": "success"}

@@ -1,4 +1,5 @@
 import base64
+import email as email_parser
 import hashlib
 import imaplib
 import ssl
@@ -8,8 +9,9 @@ import time
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from email.utils import parseaddr
 from collections.abc import Buffer as ReadableBuffer
-from typing import Callable, Generator, Hashable, Iterable, Iterator, Sequence, cast
+from typing import Callable, Generator, Hashable, Iterable, Iterator, NamedTuple, Sequence, cast
 
 from googleapiclient.discovery import build
 from googleapiclient.errors import HttpError
@@ -23,7 +25,13 @@ from memory.common.content_processing import (
 )
 from memory.common.db.models import EmailAccount, EmailAttachment, MailMessage
 from memory.common.people import link_people
-from memory.parsers.email import Attachment, EmailMessage, RawEmailResponse
+from memory.parsers.email import (
+    Attachment,
+    EmailMessage,
+    RawEmailResponse,
+    decode_raw_email,
+    normalize_message_id,
+)
 from memory.parsers.google_drive import refresh_credentials
 
 logger = logging.getLogger(__name__)
@@ -47,7 +55,7 @@ def process_attachment(
     elif attachment["size"] <= settings.MAX_INLINE_ATTACHMENT_SIZE and attachment[
         "content_type"
     ].startswith("text/"):
-        content = real_content.decode("utf-8", errors="replace")
+        content = attachment.get("text") or real_content.decode("utf-8", errors="replace")
     else:
         file_path = message.safe_filename(attachment["filename"], tag)
         try:
@@ -59,9 +67,10 @@ def process_attachment(
 
     return EmailAttachment(
         modality=collections.get_modality(attachment["content_type"]),
-        sha256=hashlib.sha256(
-            real_content if real_content else str(attachment).encode()
-        ).digest(),
+        sha256=account_hash(
+            hashlib.sha256(real_content if real_content else str(attachment).encode()).digest(),
+            message.email_account_id,
+        ),
         tags=["email"] + (message.tags or []),
         size=attachment["size"],
         mime_type=attachment["content_type"],
@@ -109,6 +118,13 @@ def process_attachments(
     ]
 
 
+def account_hash(content_hash: bytes, email_account_id: int | None) -> bytes:
+    """Each account keeps its own copy of mail that reached several accounts,
+    attachments included, so the stored hash, unique across all items, is the
+    account's."""
+    return hashlib.sha256(f"{email_account_id}:".encode() + content_hash).digest()
+
+
 def create_mail_message(
     db_session: Session | scoped_session,
     tags: list[str],
@@ -134,7 +150,7 @@ def create_mail_message(
     raw_email = parsed_email["raw_email"]
     mail_message = MailMessage(
         modality="mail",
-        sha256=parsed_email["hash"],
+        sha256=account_hash(parsed_email["hash"], email_account_id),
         tags=tags,
         size=len(raw_email),
         mime_type="message/rfc822",
@@ -158,10 +174,10 @@ def create_mail_message(
         db_session.add_all(attachments)
         mail_message.attachments = attachments
 
-    # Link people from sender and recipients
-    email_addresses = set(parsed_email["recipients"] or [])
-    if parsed_email["sender"]:  # sender can be None
-        email_addresses.add(parsed_email["sender"])
+    # sender keeps the From header as written, display name included, so it is
+    # reduced to its address to match a Person.
+    sender_address = parseaddr(parsed_email["sender"] or "")[1]
+    email_addresses = set(parsed_email["recipients"] or []) | {sender_address}
     link_people(db_session, mail_message, email_addresses)
 
     return mail_message
@@ -228,7 +244,7 @@ def folder_uids_since(conn: imaplib.IMAP4, folder: str, since_date: datetime) ->
     Raises:
         FolderUidsError: if the folder can't be selected or searched.
     """
-    return search_folder(conn, folder, f'(SINCE "{since_date.strftime("%d-%b-%Y")}")')
+    return search_folder(conn, folder, f'(SINCE "{since_date.strftime("%d-%b-%Y")}")').uids
 
 
 SIZED_UID_PATTERN = re.compile(rb"UID (\d+)")
@@ -296,8 +312,15 @@ def folder_is_gone(conn: imaplib.IMAP4, folder: str, response: Sequence) -> bool
     return not any(f.name == folder and f.selectable for f in listed)
 
 
-def search_folder(conn: imaplib.IMAP4, folder: str, criteria: str) -> list[str]:
-    """UIDs of the messages in ``folder`` matching ``criteria``.
+class FolderSearch(NamedTuple):
+    uids: list[str]
+    # What the SELECT reported, if the server sent it
+    uidvalidity: str | None
+
+
+def search_folder(conn: imaplib.IMAP4, folder: str, criteria: str) -> FolderSearch:
+    """UIDs of the messages in ``folder`` matching ``criteria``, and the
+    folder's UIDVALIDITY, read before the SEARCH drops SELECT's responses.
 
     Raises FolderUidsError if the folder can't be selected or searched, so a
     read failure is never mistaken for a folder with nothing in it.
@@ -310,6 +333,7 @@ def search_folder(conn: imaplib.IMAP4, folder: str, criteria: str) -> list[str]:
         raise FolderUnavailableError(f"Error selecting folder {folder}")
     if status != "OK":
         raise FolderUidsError(f"Error selecting folder {folder}")
+    uidvalidity = folder_uidvalidity(conn)
 
     try:
         status, data = conn.uid("SEARCH", criteria)
@@ -319,8 +343,8 @@ def search_folder(conn: imaplib.IMAP4, folder: str, criteria: str) -> list[str]:
         raise FolderUidsError(f"Error searching folder {folder}")
 
     if not data or not data[0]:
-        return []
-    return [uid.decode() for uid in data[0].split()]
+        return FolderSearch([], uidvalidity)
+    return FolderSearch([uid.decode() for uid in data[0].split()], uidvalidity)
 
 
 # (uid, raw email, received at), or None for a message that couldn't be fetched
@@ -360,7 +384,7 @@ def process_folder(
         return {"messages_found": 0, "new_messages": 0, "errors": 1, "unavailable": False}
 
     messages = (
-        None if fetched is None else (uid, fetched[0].decode("utf-8", errors="replace"), fetched[1])
+        None if fetched is None else (uid, decode_raw_email(fetched[0]), fetched[1])
         for uid, fetched in fetch_emails(conn, uids)
     )
     return {**process_messages(messages), "unavailable": False}
@@ -390,10 +414,10 @@ class CappedResponses:
     refuse_literals = False
 
     def send(self, data: ReadableBuffer) -> None:
-        self.untagged_responses.clear()  # type: ignore[attr-defined]
+        self.untagged_responses.clear()  # pyright: ignore[reportAttributeAccessIssue]
         self.response_bytes = 0
         self.deadline = time.monotonic() + settings.IMAP_COMMAND_TIMEOUT_SEC
-        super().send(data)  # type: ignore[misc]
+        super().send(data)  # pyright: ignore[reportAttributeAccessIssue]
 
     def read(self, size: int) -> bytes:
         if self.refuse_literals:
@@ -403,7 +427,7 @@ class CappedResponses:
         left = size
         while left:
             self.bound_wait()
-            chunk = self.file.read1(left)  # type: ignore[attr-defined]
+            chunk = self.file.read1(left)  # pyright: ignore[reportAttributeAccessIssue]
             self.check_deadline()
             if not chunk:
                 break
@@ -418,12 +442,12 @@ class CappedResponses:
         length = 0
         while length < limit:
             self.bound_wait()
-            buffered = self.file.peek(1)  # type: ignore[attr-defined]
+            buffered = self.file.peek(1)  # pyright: ignore[reportAttributeAccessIssue]
             if not buffered:
                 break
             end = buffered.find(b"\n")
             take = min(end + 1 if end >= 0 else len(buffered), limit - length)
-            chunk = self.file.read(take)  # type: ignore[attr-defined]
+            chunk = self.file.read(take)  # pyright: ignore[reportAttributeAccessIssue]
             parts.append(chunk)
             length += len(chunk)
             self.count_response(len(chunk))
@@ -444,7 +468,7 @@ class CappedResponses:
         timeout = settings.REMOTE_SERVER_TIMEOUT_SEC
         if self.deadline is not None:
             timeout = min(timeout, self.deadline - time.monotonic())
-        self.sock.settimeout(max(0.1, timeout))  # type: ignore[attr-defined]
+        self.sock.settimeout(max(0.1, timeout))  # pyright: ignore[reportAttributeAccessIssue]
 
     def count_response(self, size: int) -> None:
         self.response_bytes += size
@@ -510,14 +534,16 @@ def imap_connection(account: EmailAccount) -> Generator[imaplib.IMAP4, None, Non
                 pass  # Socket may already be closed
 
 
-def vectorize_email(email: MailMessage):
+def vectorize_email(email: MailMessage, release: Callable[[], None] = lambda: None):
+    """Embed the email and its attachments and push them to Qdrant. `release`
+    runs before each slow step, to end a DB transaction it would outlast."""
     if not embedding.configured():
         for item in [email, *email.attachments]:
-            item.embed_status = "FAILED"  # type: ignore
+            item.embed_status = "FAILED"
         embedding.warn_not_configured()
         return
 
-    email.chunks = embedding.embed_source_item(email)
+    email.chunks = embedding.embed_source_item(email, release)
     chunks = list(email.chunks)
 
     # The flush drops attachments whose content is already stored
@@ -526,10 +552,10 @@ def vectorize_email(email: MailMessage):
     stored = [a for a in email.attachments if object_session(a) is not None]
     for attachment in stored:
         if not attachment.should_embed:
-            attachment.embed_status = "SKIPPED"  # type: ignore
+            attachment.embed_status = "SKIPPED"
             continue
         try:
-            attachment_chunks = embedding.embed_source_item(attachment)
+            attachment_chunks = embedding.embed_source_item(attachment, release)
         except Exception:
             # One undecodable attachment (e.g. a decompression-bomb image) must
             # not abort the whole email: marking it FAILED and continuing lets
@@ -537,7 +563,7 @@ def vectorize_email(email: MailMessage):
             logger.exception(
                 f"Failed to embed attachment {attachment.id}; marking FAILED"
             )
-            attachment.embed_status = "FAILED"  # type: ignore
+            attachment.embed_status = "FAILED"
             continue
 
         attachment.chunks = attachment_chunks
@@ -547,14 +573,15 @@ def vectorize_email(email: MailMessage):
             chunk.images = []
         chunks.extend(attachment_chunks)
 
+    release()
     push_chunks_to_qdrant(chunks)
 
-    email.embed_status = "STORED"  # type: ignore
+    email.embed_status = "STORED"
     for attachment in email.attachments:
         if cast(str, attachment.embed_status) not in ("FAILED", "SKIPPED"):
             attachment.embed_status = "STORED"
 
-    logger.info(f"Stored embedding for message {email.message_id}")
+    logger.info(f"Stored embedding for mail message {email.id}")
 
 
 class FolderUidsError(Exception):
@@ -582,7 +609,7 @@ def get_folder_uids(conn: imaplib.IMAP4, folder: str) -> set[str]:
         FolderUidsError: if SELECT or SEARCH fails, or the connection errors,
             so callers don't confuse a read failure with an empty folder.
     """
-    return set(search_folder(conn, folder, "ALL"))
+    return set(search_folder(conn, folder, "ALL").uids)
 
 
 @dataclass
@@ -752,76 +779,105 @@ def extract_vector_deletion_info(email: MailMessage) -> dict[str, list[str]]:
     return chunk_ids_by_collection(chunks)
 
 
+def folder_uidvalidity(conn: imaplib.IMAP4) -> str | None:
+    """The UIDVALIDITY of the SELECT just sent, if the server sent one: the
+    next command drops it."""
+    _, data = conn.response("UIDVALIDITY")
+    value = data[-1] if data else None
+    return value.decode() if isinstance(value, bytes) else None
+
+
+def remember_uidvalidity(
+    db_session: Session | scoped_session, account_id: int, folder: str, value: str | None
+) -> None:
+    account = db_session.get(EmailAccount, account_id)
+    if account is None or value is None:
+        return
+    account.imap_uidvalidity = {**(account.imap_uidvalidity or {}), folder: value}
+
+
 def delete_removed_emails(
     conn: imaplib.IMAP4,
     db_session: Session | scoped_session,
     account_id: int,
     folder: str,
+    still_held: Callable[[], bool] | None = None,
 ) -> int:
     """
     Delete emails from the database that are no longer on the IMAP server.
 
-    Compares UIDs on the server with UIDs in the database for the given
-    account and folder. A stored email whose UID left the folder but whose
-    Message-ID turns up in another folder (other than Trash/Junk) is re-pointed
-    there; the rest are deleted.
-
-    Args:
-        conn: IMAP connection
-        db_session: Database session
-        account_id: ID of the EmailAccount
-        folder: IMAP folder to check
+    A stored email whose UID left the folder is looked up by Message-ID in
+    this folder and the others (except Trash/Junk) and re-pointed where it
+    turns up; only mail found nowhere is deleted. Mail that can't be looked up
+    (no usable Message-ID, a folder that couldn't be read, the sync lock lost
+    via ``still_held``) is kept as it is. When the folder's UIDVALIDITY
+    changed, every stored email of the folder is looked up again.
 
     Returns:
         Number of emails deleted
     """
     try:
-        server_uids = get_folder_uids(conn, folder)
+        listed, uidvalidity = search_folder(conn, folder, "ALL")
     except FolderUidsError:
         # Could not read the folder. Skip reconciliation rather than risk
         # mass-deleting local mail on a transient SELECT/SEARCH failure.
         logger.exception(f"Skipping deletion for a folder of account {account_id}")
         return 0
+    server_uids = set(listed)
+    # An empty folder can't be told from an unreadable one, so it deletes nothing
+    if not server_uids:
+        return 0
 
-    # Intentional safety asymmetry: a genuinely-empty folder (empty set) also
-    # returns 0 without deleting. find_removed_emails treats an empty
-    # server_uids as "delete nothing" (it can't tell empty-because-erased from
-    # empty-because-unreadable), so emptying a watched folder on the server
-    # leaves the local copies in the DB rather than wiping them.
-    departed = find_removed_emails(db_session, account_id, server_uids, folder)
+    account = db_session.get(EmailAccount, account_id)
+    known = (account.imap_uidvalidity or {}).get(folder) if account else None
+    if known is not None and uidvalidity is not None and known != uidvalidity:
+        departed = (
+            db_session.query(MailMessage)
+            .filter(
+                MailMessage.email_account_id == account_id,
+                MailMessage.folder == folder,
+                MailMessage.imap_uid.isnot(None),
+            )
+            .all()
+        )
+    else:
+        departed = find_removed_emails(db_session, account_id, server_uids, folder)
     if not departed:
+        remember_uidvalidity(db_session, account_id, folder, uidvalidity)
+        db_session.commit()
         return 0
 
     message_ids = {cast(str, email.message_id) for email in departed}
     departed_ids = [email.id for email in departed]
     # Searching every folder can outlast Postgres' idle-in-transaction timeout
     db_session.commit()
-    # A message that left the folder was usually moved (archived, filed), not
-    # deleted; only mail found nowhere outside Trash/Junk is gone.
-    try:
-        located = locate_imap_messages(conn, message_ids, folder)
-    except Exception:
-        logger.exception(
-            "Skipping deletion for account %s: could not search its other folders",
-            account_id,
-        )
-        return 0
+    locations = locate_imap_messages(conn, message_ids, folder, still_held)
 
     # Re-read: a row deleted while the folders were searched would make the
     # re-point UPDATE match nothing and raise StaleDataError
     departed = db_session.query(MailMessage).filter(MailMessage.id.in_(departed_ids)).all()
     gone = []
     for email in departed:
-        if location := located.get(cast(str, email.message_id)):
+        message_id = cast(str, email.message_id)
+        if location := locations.found.get(message_id):
             email.folder, email.imap_uid = location
-        else:
+        elif message_id in locations.gone:
             gone.append(email)
+    if locations.complete:
+        remember_uidvalidity(db_session, account_id, folder, uidvalidity)
     db_session.commit()
     return delete_emails(gone, db_session)
 
 
 IMAP_DISCARD_FLAGS = {"\\trash", "\\junk"}
 IMAP_DISCARD_NAMES = {"trash", "junk", "spam", "bin", "deleted items", "deleted messages"}
+# Message-IDs ORed into one SEARCH, and that SEARCH's bytes of criteria: RFC
+# 7162 only asks servers to accept 8192-octet command lines
+MESSAGE_ID_SEARCH_BATCH = 50
+MESSAGE_ID_SEARCH_BYTES = 4096
+# Longer ids are kept unsearched, so a few sent on purpose can't fill a batch
+SEARCHABLE_MESSAGE_ID = re.compile(r"[\x20-\x7e]{1,250}")
+FETCHED_UID = re.compile(rb"\bUID (\d+)")
 
 
 def is_discard_folder(folder: ImapFolder) -> bool:
@@ -832,35 +888,160 @@ def is_discard_folder(folder: ImapFolder) -> bool:
     )
 
 
-def locate_imap_messages(
-    conn: imaplib.IMAP4, message_ids: set[str], exclude_folder: str
-) -> dict[str, tuple[str, str]]:
-    """Find where each Message-ID lives now: ``{message_id: (folder, uid)}``.
+def message_id_search_term(message_id: str) -> str | None:
+    """The form a HEADER search sends ``message_id`` in, or None when no search
+    can find it: an id generated for mail without one, or one holding
+    characters a quoted IMAP string can't carry."""
+    term = normalize_message_id(message_id)
+    if term.startswith("generated-") or not SEARCHABLE_MESSAGE_ID.fullmatch(term):
+        return None
+    return term
 
-    Searches every selectable folder except ``exclude_folder`` and Trash/Junk.
-    Raises FolderUidsError if a folder can't be searched, so an unsearched
-    folder is never mistaken for one that lacks the message.
+
+@dataclass
+class MessageLocations:
+    """Where stored mail is now, keyed by stored Message-ID."""
+
+    found: dict[str, tuple[str, str]]
+    # Searched for in every folder and found in none
+    gone: set[str]
+    # Every folder was searched; mail in neither found nor gone couldn't be
+    # searched for at all
+    complete: bool
+
+
+def or_criteria(criteria: list[list[str]]) -> list[str]:
+    """SEARCH keys matching any of ``criteria``: RFC 3501's OR is binary and prefix."""
+    return ["OR"] * (len(criteria) - 1) + [key for criterion in criteria for key in criterion]
+
+
+def search_criteria_batches(terms: Sequence[str]) -> Iterator[list[str]]:
+    """``terms`` as ORed ``HEADER Message-ID`` searches, each within
+    MESSAGE_ID_SEARCH_BATCH ids and MESSAGE_ID_SEARCH_BYTES."""
+    batch: list[list[str]] = []
+    size = 0
+    for term in terms:
+        criterion = ["HEADER", "Message-ID", imap_quote(term)]
+        cost = len(" ".join(criterion)) + len(" OR ")
+        if batch and (len(batch) == MESSAGE_ID_SEARCH_BATCH or size + cost > MESSAGE_ID_SEARCH_BYTES):
+            yield or_criteria(batch)
+            batch, size = [], 0
+        batch.append(criterion)
+        size += cost
+    if batch:
+        yield or_criteria(batch)
+
+
+def search_folder_message_ids(
+    conn: imaplib.IMAP4, folder: ImapFolder, terms: Sequence[str]
+) -> dict[str, str]:
+    """``{term: uid}`` for the search terms whose message is in ``folder``."""
+    status, _ = conn.select(folder.mailbox, readonly=True)
+    if status != "OK":
+        raise FolderUidsError(f"Error selecting folder {folder.name}")
+    wanted = set(terms)
+    found: dict[str, str] = {}
+    for criteria in search_criteria_batches(terms):
+        status, data = conn.uid("SEARCH", "UNDELETED", *criteria)
+        if status != "OK":
+            raise FolderUidsError(f"Error searching folder {folder.name}")
+        uids = [uid.decode() for uid in (data[0] or b"").split()] if data else []
+        if not uids:
+            continue
+        # HEADER search matches substrings, so read back which id each hit has
+        status, data = conn.uid(
+            "FETCH", ",".join(uids), "(BODY.PEEK[HEADER.FIELDS (MESSAGE-ID)])"
+        )
+        if status != "OK":
+            raise FolderUidsError(f"Error fetching from folder {folder.name}")
+        headers = fetched_message_ids(data or [])
+        # A hit that can't be read back could be the very message looked for
+        if not set(uids) <= headers.keys():
+            raise FolderUidsError(f"Unreadable search hits in folder {folder.name}")
+        for uid, header in headers.items():
+            if (term := normalize_message_id(header)) in wanted:
+                found[term] = uid
+    return found
+
+
+def fetched_message_ids(data: list) -> dict[str, str]:
+    """``{uid: Message-ID}`` from a ``FETCH (BODY.PEEK[HEADER.FIELDS (MESSAGE-ID)])``
+    response; servers put ``UID n`` before the header literal or after it."""
+    found: dict[str, str] = {}
+    for i, part in enumerate(data):
+        if not isinstance(part, tuple):
+            continue
+        trailer = data[i + 1] if i + 1 < len(data) and isinstance(data[i + 1], bytes) else b""
+        if not (uid := FETCHED_UID.search(part[0]) or FETCHED_UID.search(trailer)):
+            continue
+        header = email_parser.message_from_bytes(part[1]).get("Message-ID", "")
+        found[uid.group(1).decode()] = str(header)
+    return found
+
+
+def locate_imap_messages(
+    conn: imaplib.IMAP4,
+    message_ids: set[str],
+    first_folder: str | None = None,
+    still_held: Callable[[], bool] | None = None,
+) -> MessageLocations:
+    """Find where each Message-ID lives now.
+
+    Searches every selectable folder except Trash/Junk, ``first_folder``
+    first (and even if it is Trash/Junk), one batched search per folder. A
+    folder that can't be read, or a lost lock, leaves the lookup incomplete
+    rather than failing it, so the mail found elsewhere is still found.
     """
+    terms: dict[str, set[str]] = {}
+    for message_id in message_ids:
+        if term := message_id_search_term(message_id):
+            terms.setdefault(term, set()).add(message_id)
+
+    try:
+        folders = list_imap_folders(conn)
+        complete = True
+    except (RuntimeError, imaplib.IMAP4.error, OSError):
+        logger.exception("Could not list IMAP folders to find moved mail")
+        folders, complete = [], False
+    candidates = sorted(
+        (
+            f
+            for f in folders
+            if f.selectable and (f.name == first_folder or not is_discard_folder(f))
+        ),
+        key=lambda f: f.name != first_folder,
+    )
+
     found: dict[str, tuple[str, str]] = {}
-    for folder in list_imap_folders(conn):
-        remaining = message_ids - found.keys()
+    for folder in candidates:
+        remaining = [term for term in terms if term not in found]
         if not remaining:
             break
-        if not folder.selectable or folder.name == exclude_folder or is_discard_folder(folder):
+        if still_held and not still_held():
+            complete = False
+            break
+        try:
+            uids = search_folder_message_ids(conn, folder, remaining)
+        except (FolderUidsError, imaplib.IMAP4.error, OSError):
+            logger.exception("Could not search an IMAP folder for moved mail")
+            complete = False
             continue
-        status, _ = conn.select(folder.mailbox, readonly=True)
-        if status != "OK":
-            raise FolderUidsError(f"Error selecting folder {folder.name}")
-        for message_id in remaining:
-            status, data = conn.uid(
-                "SEARCH", "UNDELETED", "HEADER", "Message-ID", imap_quote(message_id)
-            )
-            if status != "OK":
-                raise FolderUidsError(f"Error searching folder {folder.name}")
-            uids = (data[0] or b"").split() if data else []
-            if uids:
-                found[message_id] = (folder.name, uids[-1].decode())
-    return found
+        found |= {term: (folder.name, uid) for term, uid in uids.items()}
+
+    return MessageLocations(
+        found={
+            message_id: location
+            for term, location in found.items()
+            for message_id in terms[term]
+        },
+        gone={
+            message_id
+            for term, ids in terms.items()
+            if complete and term not in found
+            for message_id in ids
+        },
+        complete=complete,
+    )
 
 
 # -----------------------------------------------------------------------------
@@ -950,7 +1131,7 @@ def fetch_gmail_message(service, message_id: str) -> tuple[str, datetime | None]
             .get(userId="me", id=message_id, format="raw")
             .execute()
         )
-        raw_email = base64.urlsafe_b64decode(message.get("raw", "")).decode("utf-8", errors="replace")
+        raw_email = decode_raw_email(base64.urlsafe_b64decode(message.get("raw", "")))
         internal_date = message.get("internalDate")
         received_at = internal_date and datetime.fromtimestamp(int(internal_date) / 1000, timezone.utc)
     except Exception:

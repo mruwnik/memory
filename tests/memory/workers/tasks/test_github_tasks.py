@@ -1,5 +1,6 @@
 """Tests for GitHub issue/PR syncing tasks."""
 
+import contextlib
 import threading
 
 import pytest
@@ -7,8 +8,9 @@ from sqlalchemy import func, select, update
 from datetime import datetime, timedelta, timezone
 from unittest.mock import MagicMock, Mock, patch
 
-from memory.common.db.models import GithubIssue, GithubItem, GithubPR
-from memory.common.db.models.sources import CONTENT_FULL, CONTENT_METADATA, GithubAccount, GithubRepo
+from memory.common.db.models import Chunk, GithubIssue, GithubItem, GithubPR
+from memory.common.db.models.events import REMOVED, Event
+from memory.common.db.models.sources import CONTENT_FULL, CONTENT_METADATA, GithubAccount, GithubProject, GithubRepo
 from memory.workers.tasks import github
 from memory.workers.tasks.github import (
     _build_content,
@@ -16,23 +18,6 @@ from memory.workers.tasks.github import (
     _deserialize_issue_data,
 )
 from memory.common.github import GithubClient, GithubIssueData, GithubQueryError, GithubComment, serialize_issue_data
-from memory.common.db import connection as db_connection
-
-
-@pytest.fixture(autouse=True)
-def reset_db_cache():
-    """Reset the cached database engine between tests.
-
-    The db connection module caches the engine globally, which can cause
-    issues when test databases are created/dropped between tests.
-    """
-    # Reset before test
-    db_connection._engine = None
-    db_connection._session_factory = None
-    yield
-    # Reset after test
-    db_connection._engine = None
-    db_connection._session_factory = None
 
 
 @pytest.fixture
@@ -470,12 +455,9 @@ def test_needs_reindex_project_fields_changed(github_repo, db_session):
     assert _needs_reindex(existing, new_data) is True
 
 
-@pytest.mark.parametrize(
-    "embed_status, expected",
-    [("STORED", False), ("FAILED", True), ("RAW", True), ("QUEUED", True)],
-)
-def test_needs_reindex_unchanged_content(github_repo, db_session, embed_status, expected):
-    """Unchanged content only skips reindexing once the item is fully embedded."""
+@pytest.mark.parametrize("embed_status", ["STORED", "SKIPPED", "FAILED", "RAW", "QUEUED"])
+def test_needs_reindex_unchanged_content(github_repo, db_session, embed_status):
+    """Unchanged content is never reindexed: the retry sweep retries failed embeds."""
     existing = GithubItem(
         repo_path="testorg/testrepo",
         repo_id=github_repo.id,
@@ -514,7 +496,7 @@ def test_needs_reindex_unchanged_content(github_repo, db_session, embed_status, 
         pr_data=None,
     )
 
-    assert _needs_reindex(existing, new_data) is expected
+    assert _needs_reindex(existing, new_data) is False
 
 
 # =============================================================================
@@ -522,6 +504,7 @@ def test_needs_reindex_unchanged_content(github_repo, db_session, embed_status, 
 # =============================================================================
 
 
+@pytest.mark.stores_items("github_issue")
 def test_sync_github_item_new_issue(mock_issue_data, github_repo, db_session, qdrant):
     """Test syncing a new GitHub issue."""
     serialized = serialize_issue_data(mock_issue_data)
@@ -550,6 +533,119 @@ def test_sync_github_item_new_issue(mock_issue_data, github_repo, db_session, qd
     assert "bug" in item.tags  # From issue labels
 
 
+def test_sync_github_item_fetches_an_unknown_milestone_outside_the_transaction(
+    mock_github_client, mock_issue_data, github_repo, db_session, qdrant
+):
+    open_during = []
+
+    def recording(result):
+        return lambda *args, **kwargs: open_during.append(db_session.in_transaction()) or result
+
+    mock_github_client.fetch_milestone.side_effect = recording({**MILESTONE, "number": 1})
+    repo_id = github_repo.id
+    db_session.expire_all()
+
+    with (
+        patch.object(github, "make_session", lambda: contextlib.nullcontext(db_session)),
+        patch("memory.common.project.client.GithubClient", side_effect=recording(mock_github_client)),
+    ):
+        github.sync_github_item(repo_id, serialize_issue_data(mock_issue_data))
+
+    item = db_session.query(GithubItem).filter_by(repo_path="testorg/testrepo", number=42).one()
+    assert (open_during, item.milestone_rel.number) == ([False, False], 1)
+
+
+@pytest.mark.parametrize("kind", ["issue", "pr"])
+def test_refetch_github_item_calls_github_outside_the_transaction(
+    mock_github_client, mock_issue_data, mock_pr_data, github_repo, db_session, kind
+):
+    open_during = []
+
+    def recording(result):
+        return lambda *args, **kwargs: open_during.append(db_session.in_transaction()) or result
+
+    github_repo.track_project_fields = True
+    db_session.commit()
+    mock_github_client.fetch_issue.side_effect = recording(mock_issue_data)
+    mock_github_client.fetch_pr.side_effect = recording(mock_pr_data)
+    mock_github_client.fetch_project_fields.side_effect = recording([])
+    mock_github_client.fetch_pr_project_fields.side_effect = recording([])
+    repo_id = github_repo.id
+    db_session.expire_all()
+
+    with (
+        patch.object(github, "make_session", lambda: contextlib.nullcontext(db_session)),
+        patch.object(github, "refetch_started"),
+        patch.object(github, "sync_item", return_value={"status": "processed"}),
+        patch("memory.common.project.client.GithubClient", side_effect=recording(mock_github_client)),
+    ):
+        result = github.refetch_github_item(repo_id, 42, kind)
+
+    assert (result["status"], open_during) == ("processed", [False, False, False])
+
+
+@pytest.mark.parametrize(
+    "number, expected",
+    [(42, ([], False, 1)), (7, ([42], True, 0))],
+    ids=["stored item", "item never stored"],
+)
+def test_refetch_removes_an_item_github_no_longer_has(
+    mock_github_client, mock_issue_data, github_repo, db_session, qdrant, number, expected
+):
+    """A deleted or transferred issue goes, with its chunks, once GitHub confirms it is gone."""
+    github.sync_github_item(github_repo.id, serialize_issue_data(mock_issue_data))
+    stored_id = db_session.query(GithubItem.id).filter_by(number=42).scalar()
+    mock_github_client.fetch_issue.return_value = None
+    repo_id = github_repo.id
+
+    with (
+        patch.object(github, "refetch_started"),
+        patch("memory.common.project.client.GithubClient", return_value=mock_github_client),
+    ):
+        github.refetch_github_item(repo_id, number, "issue")
+
+    db_session.expire_all()
+    numbers = [n for (n,) in db_session.query(GithubItem.number)]
+    has_chunks = db_session.query(Chunk).filter(Chunk.source_id == stored_id).count() > 0
+    removed = db_session.query(Event).filter_by(action=REMOVED, item_id=stored_id).count()
+    assert (numbers, has_chunks, removed) == expected
+
+
+def test_sync_github_projects_pages_github_outside_the_transaction(
+    mock_github_client, github_account, db_session
+):
+    open_during = []
+
+    def recording(result):
+        return lambda *args, **kwargs: open_during.append(db_session.in_transaction()) or result
+
+    project = {
+        "node_id": "P_1", "number": 1, "title": "Roadmap", "short_description": None, "readme": None,
+        "public": False, "closed": False, "owner_type": "organization", "owner_login": "testorg",
+        "url": "https://github.com/orgs/testorg/projects/1", "fields": [],
+        "github_created_at": None, "github_updated_at": None, "items_total_count": 0,
+    }
+
+    def pages(*args, **kwargs):
+        for data in (project, {**project, "node_id": "P_2", "number": 2}):
+            open_during.append(db_session.in_transaction())
+            yield data
+
+    mock_github_client.list_projects.side_effect = pages
+    account_id = github_account.id
+    db_session.expire_all()
+
+    with (
+        patch.object(github, "make_session", lambda: contextlib.nullcontext(db_session)),
+        patch("memory.common.project.client.GithubClient", side_effect=recording(mock_github_client)),
+    ):
+        result = github.sync_github_projects(account_id, "testorg")
+
+    stored = db_session.query(GithubProject).filter_by(account_id=account_id).count()
+    assert (result["projects_synced"], stored, open_during) == (2, 2, [False, False, False])
+
+
+@pytest.mark.stores_items("github_pr")
 def test_sync_github_item_new_pr(mock_pr_data, github_repo, db_session, qdrant):
     """Test syncing a new GitHub PR."""
     serialized = serialize_issue_data(mock_pr_data)
@@ -714,6 +810,32 @@ def test_sync_github_repo_success(
 
         # Verify sync_github_item was called
         mock_sync_item.delay.assert_called_once()
+
+
+def test_sync_github_repo_reattaches_its_owners_items_a_removed_copy_left_behind(
+    mock_github_client, github_account, db_session, test_user, regular_user
+):
+    for number, (user, name) in enumerate([(test_user, "testrepo"), (regular_user, "testrepo"), (test_user, "other")], start=1):
+        account = GithubAccount(user_id=user.id, name=f"account {number}", auth_type="pat", access_token="t")
+        removed = GithubRepo(account=account, owner="testorg", name=name)
+        item = GithubItem(
+            repo=removed, repo_path=removed.repo_path, number=number, kind="issue", title=str(number),
+            modality="text", sha256=bytes([number]) * 32,
+        )
+        db_session.add(item)
+        item.apply_inherited_access_control()
+        db_session.commit()
+        db_session.delete(removed)
+        db_session.commit()
+    repo = GithubRepo(account=github_account, owner="testorg", name="testrepo", active=True)
+    db_session.add(repo)
+    db_session.commit()
+    mock_github_client.fetch_issues.return_value = []
+
+    github.sync_github_repo(repo.id)
+
+    db_session.expire_all()
+    assert {item.number: item.repo_id for item in db_session.query(GithubItem)} == {1: repo.id, 2: None, 3: None}
 
 
 def test_sync_github_repo_with_prs(
@@ -1014,6 +1136,65 @@ def test_a_forced_full_sync_catches_up_without_a_second_fetch(mock_github_client
     db_session.refresh(github_repo)
     assert [c.args[2:4] for c in mock_github_client.fetch_issues.call_args_list] == [(None, "all")]
     assert github_repo.incomplete_since is None
+
+
+MILESTONE = {
+    "github_id": 900,
+    "number": 9,
+    "title": "v9",
+    "description": None,
+    "state": "open",
+    "due_on": None,
+    "github_created_at": datetime(2026, 1, 1, tzinfo=timezone.utc),
+    "github_updated_at": datetime(2026, 1, 1, tzinfo=timezone.utc),
+    "closed_at": None,
+}
+
+
+@pytest.mark.parametrize(
+    "milestones",
+    [
+        Mock(return_value=[MILESTONE, {**MILESTONE, "github_id": 901, "number": 10}]),
+        Mock(side_effect=GithubQueryError("grant it Issues (read)")),
+        Mock(side_effect=RuntimeError("blip")),
+    ],
+)
+def test_sync_github_repo_holds_no_transaction_across_github_calls(
+    mock_github_client, mock_issue_data, mock_pr_data, github_repo, db_session, milestones
+):
+    # Postgres kills a connection idle in a transaction for a minute, and
+    # paging a busy repo's issues and PRs (or waiting out a rate limit) takes longer.
+    open_during = []
+
+    def could_hold_a_transaction() -> bool:
+        # Under released() a stray query raises instead of opening one.
+        return db_session.in_transaction() or db_session.autobegin
+
+    def recording(result):
+        return lambda *args, **kwargs: open_during.append(could_hold_a_transaction()) or result
+
+    def milestone_pages(*args, **kwargs):
+        for page in milestones():
+            open_during.append(could_hold_a_transaction())
+            yield page
+
+    mock_github_client.fetch_milestones.side_effect = milestone_pages
+    mock_github_client.get_repo.side_effect = recording({"archived": False})
+    mock_github_client.fetch_issues.side_effect = recording([mock_issue_data])
+    mock_github_client.fetch_prs.side_effect = recording([mock_pr_data])
+    repo_id = github_repo.id
+    db_session.expire_all()  # so the sync loads the repo, as in a worker
+
+    with (
+        patch.object(github, "make_session", lambda: contextlib.nullcontext(db_session)),
+        patch.object(github, "sync_github_item"),
+        # Building an App client fetches an installation token
+        patch("memory.common.project.client.GithubClient", side_effect=recording(mock_github_client)),
+    ):
+        result = github.sync_github_repo(repo_id)
+
+    assert result["issues_synced"] == result["prs_synced"] == 1
+    assert set(open_during) == {False}
 
 
 def test_a_sync_github_refuses_milestones_to_still_syncs_issues_and_says_why(

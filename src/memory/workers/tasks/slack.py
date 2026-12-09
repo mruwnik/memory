@@ -23,7 +23,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from itertools import islice
-from typing import Any, NamedTuple
+from typing import Any, NamedTuple, TypedDict
 from urllib.parse import urlparse
 
 import httpx
@@ -38,6 +38,7 @@ from memory.common.downloads import stream_download_to_path
 from memory.common.celery_app import (
     ADD_SLACK_MESSAGE,
     MARK_SLACK_MESSAGE_DELETED,
+    REFRESH_EDITED_SLACK_TEXT,
     REWIND_SLACK_CURSORS,
     SYNC_ALL_SLACK_WORKSPACES,
     SYNC_SLACK_CHANNEL,
@@ -47,6 +48,7 @@ from memory.common.celery_app import (
     app,
 )
 from memory.common.db.connection import make_session
+from memory.common.db.upsert import add_or_find
 from memory.common.db.models import SlackMessage, is_backfill
 from memory.common.db.models.slack import (
     SlackApp,
@@ -147,7 +149,7 @@ def is_channel_sync_locked(channel_id: str) -> bool:
     Used to skip enqueueing redundant work; does NOT claim ownership.
     """
     client = get_redis()
-    return client.exists(channel_sync_lock_key(channel_id)) > 0  # type: ignore[operator]
+    return client.exists(channel_sync_lock_key(channel_id)) > 0
 
 
 def get_cached_user_mapping(workspace_id: str, token: str, base_url: str) -> dict[str, str]:
@@ -162,7 +164,7 @@ def get_cached_user_mapping(workspace_id: str, token: str, base_url: str) -> dic
     # Try cache first
     cached = redis_client.get(cache_key)
     if cached:
-        return json.loads(cached)  # type: ignore[arg-type]
+        return json.loads(cached)
 
     # Cache miss - fetch from API
     try:
@@ -455,16 +457,21 @@ def sync_workspace_channels(
         name: str
         if channel.get("is_im"):
             user_id = channel.get("user")
-            name = users_by_id.get(user_id, user_id) if user_id else channel_id  # type: ignore[assignment]
+            name = users_by_id.get(user_id, user_id) if user_id else channel_id  # pyright: ignore[reportAssignmentType]
         else:
             name = channel.get("name") or channel_id
 
         slack_channel = session.get(SlackChannel, channel_id)
-        if slack_channel and slack_channel.workspace_id != workspace.id:
+        if not slack_channel:
+            # Another app in the workspace may be adding the same channel.
+            slack_channel, _ = add_or_find(
+                session,
+                SlackChannel(id=channel_id, workspace_id=workspace.id, name=name, channel_type=ch_type),
+                lambda: session.get(SlackChannel, channel_id),
+            )
+        if slack_channel.workspace_id != workspace.id:
             logger.info(f"Slack channel {channel_id} belongs to another workspace; skipped")
             continue
-        if not slack_channel:
-            slack_channel = SlackChannel(id=channel_id, workspace_id=workspace.id)
 
         slack_channel.name = name
         slack_channel.channel_type = ch_type
@@ -758,7 +765,39 @@ def set_channel_cursor(channel_id: str, expected: str | None, message_ts: str | 
     return moved == 1
 
 
-def message_fields(msg: dict, thread_ts: str | None = None) -> dict[str, Any]:
+class MessageFields(TypedDict):
+    """A message as Slack's API returns it, in store_slack_message's arguments."""
+
+    message_ts: str
+    author_id: str | None
+    content: str
+    thread_ts: str | None
+    reply_count: int | None
+    subtype: str | None
+    edited_ts: str | None
+    reactions: list[dict] | None
+    files: list[dict] | None
+
+
+class StoredMessage(TypedDict):
+    """Everything store_slack_message hands its insert and merge helpers."""
+
+    workspace_id: str
+    channel_id: str
+    message_ts: str
+    author_id: str
+    content: str
+    thread_ts: str | None
+    reply_count: int | None
+    subtype: str | None
+    edited_ts: str | None
+    reactions: Reactions | None
+    files: list[dict] | None
+    slack_app_id: int
+    polled: bool
+
+
+def message_fields(msg: dict, thread_ts: str | None = None) -> MessageFields:
     """store_slack_message's message arguments for a message as Slack's API returns it."""
     return {
         "message_ts": msg["ts"],
@@ -868,17 +907,14 @@ def merge_slack_message_state(
 ) -> bool:
     """Apply incoming Slack message data onto an existing row.
 
-    Implements **edit-prefer-older-edited_ts** semantics for content/edited_ts
-    so that out-of-order delivery of ``message`` and ``message_changed`` events
-    doesn't drop the canonical pre-edit content (B-pre-2):
+    Every copy is a read of Slack's current state (a poll or a push read-back),
+    and reads can be stored out of order, so the latest edit wins:
 
-    * Both ``edited_ts`` are None → idempotent (content overwritten only if
-      different — should not happen for the same ``message_ts``).
-    * Incoming has no ``edited_ts`` and existing does → incoming is the
-      canonical original; overwrite content but keep ``existing.edited_ts``
-      as the marker that the message has since been edited.
-    * Existing has no ``edited_ts`` and incoming does → normal flow; overwrite
-      both content and ``edited_ts``.
+    * Both ``edited_ts`` are None → incoming content is taken if it differs.
+    * Incoming has no ``edited_ts`` and existing does → incoming was read before
+      the edit: stale, no change.
+    * Existing has no ``edited_ts`` and incoming does → overwrite both content
+      and ``edited_ts``.
     * Both have ``edited_ts`` → newer wins; equal/older is a no-op for content.
 
     Reactions and files: message payloads carry the full current lists, so
@@ -893,11 +929,8 @@ def merge_slack_message_state(
 
     existing_edited_ts = existing.edited_ts
 
-    # Cases 1 & 4: incoming has no edited_ts. Overwrite content if different;
-    # leave existing.edited_ts untouched (None stays None; existing edit
-    # marker is preserved as the canonical "this message has been edited" hint).
     if edited_ts is None:
-        return _maybe_update_content(existing, content)
+        return existing_edited_ts is None and _maybe_update_content(existing, content)
 
     # Existing has no edited_ts but incoming does: normal "edit after original"
     # flow — adopt the new edited_ts and overwrite content.
@@ -917,14 +950,23 @@ def merge_slack_message_state(
     return False
 
 
-def _get_existing_slack_message(session, msg_kwargs: dict) -> SlackMessage | None:
-    """Fetch the SlackMessage row for the given identity tuple."""
+class MessageId(NamedTuple):
+    workspace_id: str
+    channel_id: str
+    message_ts: str
+
+
+def message_id(msg: StoredMessage) -> MessageId:
+    return MessageId(msg["workspace_id"], msg["channel_id"], msg["message_ts"])
+
+
+def _get_existing_slack_message(session, key: MessageId) -> SlackMessage | None:
     return (
         session.query(SlackMessage)
         .filter(
-            SlackMessage.message_ts == msg_kwargs["message_ts"],
-            SlackMessage.workspace_id == msg_kwargs["workspace_id"],
-            SlackMessage.channel_id == msg_kwargs["channel_id"],
+            SlackMessage.message_ts == key.message_ts,
+            SlackMessage.workspace_id == key.workspace_id,
+            SlackMessage.channel_id == key.channel_id,
         )
         .first()
     )
@@ -953,7 +995,29 @@ def _link_author_person(session, message: SlackMessage, workspace_id: str) -> No
         message.people.append(person)
 
 
-def _apply_merge(session, existing: SlackMessage, msg_kwargs: dict) -> dict[str, Any]:
+def slack_access(session, workspace_id: str, slack_app_id) -> tuple[str | None, str | None, dict[str, str]]:
+    """The app's access token, its API base URL and the workspace's user names. Commits
+    first: fetching the user list can outlast Postgres' idle_in_transaction_session_timeout,
+    which would kill the connection."""
+    credentials = get_workspace_credentials(session, workspace_id, slack_app_id)
+    access_token = credentials.access_token if credentials else None
+    api_base_url = None
+    if credentials and access_token:
+        with contextlib.suppress(SlackAPIError):
+            api_base_url = slack_api_base_url(credentials.slack_app)
+    session.commit()
+    if not (api_base_url and access_token):
+        return access_token, api_base_url, {}
+    return access_token, api_base_url, get_cached_user_mapping(workspace_id, access_token, api_base_url)
+
+
+def resolved(content: str, users_by_id: dict[str, str]) -> str | None:
+    """`content` with mentions, channel refs and links resolved; None when that changes nothing."""
+    text = resolve_mentions(content, users_by_id)
+    return text if text != content else None
+
+
+def _apply_merge(session, existing: SlackMessage, msg_kwargs: StoredMessage) -> dict[str, Any]:
     """Merge incoming data into ``existing``; re-embed if content changed.
 
     The data was read from Slack with the app's own token, so any app that can
@@ -962,6 +1026,9 @@ def _apply_merge(session, existing: SlackMessage, msg_kwargs: dict) -> dict[str,
     taken over only by an app of the workspace's owner.
     """
     app_id = msg_kwargs["slack_app_id"]
+    users_by_id: dict[str, str] = {}
+    if msg_kwargs["content"] != existing.content:
+        _, _, users_by_id = slack_access(session, msg_kwargs["workspace_id"], app_id)
     if existing.slack_app_id is None and app_id in workspace_owner_app_ids(session, msg_kwargs["workspace_id"]):
         existing.slack_app_id = app_id
     content_changed = merge_slack_message_state(
@@ -974,6 +1041,7 @@ def _apply_merge(session, existing: SlackMessage, msg_kwargs: dict) -> dict[str,
     _link_author_person(session, existing, msg_kwargs["workspace_id"])
 
     if content_changed:
+        existing.resolved_content = resolved(existing.content or "", users_by_id)
         return _reembed_existing_message(session, existing, msg_kwargs["polled"])
 
     return {
@@ -1013,8 +1081,8 @@ def download_message_images(
     return saved
 
 
-def _build_slack_message(msg_kwargs: dict, author_name: str | None,
-                        resolved_content: str, saved_images: list) -> SlackMessage:
+def _build_slack_message(msg_kwargs: StoredMessage, author_name: str | None,
+                        resolved_content: str | None, saved_images: list) -> SlackMessage:
     """Construct a fresh SlackMessage ORM object (not yet added to a session)."""
     workspace_id = msg_kwargs["workspace_id"]
     channel_id = msg_kwargs["channel_id"]
@@ -1043,12 +1111,12 @@ def _build_slack_message(msg_kwargs: dict, author_name: str | None,
         edited_ts=msg_kwargs["edited_ts"],
         reactions=msg_kwargs["reactions"],
         files=msg_kwargs["files"],
-        resolved_content=resolved_content if resolved_content != content else None,
+        resolved_content=resolved_content,
         images=saved_images or None,
     )
 
 
-def _insert_new_slack_message(session, msg_kwargs: dict) -> dict[str, Any]:
+def _insert_new_slack_message(session, msg_kwargs: StoredMessage) -> dict[str, Any]:
     """Insert a brand-new SlackMessage. May raise IntegrityError on race."""
     workspace_id = msg_kwargs["workspace_id"]
     message_ts = msg_kwargs["message_ts"]
@@ -1056,21 +1124,8 @@ def _insert_new_slack_message(session, msg_kwargs: dict) -> dict[str, Any]:
     author_id = msg_kwargs["author_id"]
     slack_app_id = msg_kwargs["slack_app_id"]
 
-    credentials = get_workspace_credentials(session, workspace_id, slack_app_id)
-    access_token = credentials.access_token if credentials else None
-    api_base_url = None
-    if credentials and access_token:
-        with contextlib.suppress(SlackAPIError):
-            api_base_url = slack_api_base_url(credentials.slack_app)
-    # Fetching the user list and the files can outlast Postgres'
-    # idle_in_transaction_session_timeout, which would kill the connection.
-    session.commit()
-
-    users_by_id: dict[str, str] = {}
-    if api_base_url and access_token:
-        users_by_id = get_cached_user_mapping(workspace_id, access_token, api_base_url)
-
-    resolved_content = resolve_mentions(content, users_by_id)
+    access_token, api_base_url, users_by_id = slack_access(session, workspace_id, slack_app_id)
+    resolved_content = resolved(content, users_by_id)
     author_name = users_by_id.get(author_id) if author_id else None
 
     saved_images: list[str] = []
@@ -1084,7 +1139,7 @@ def _insert_new_slack_message(session, msg_kwargs: dict) -> dict[str, Any]:
     return process_content_item(message, session, backfill=polled_backfill(message, msg_kwargs["polled"]))
 
 
-def _try_add_slack_message(msg_kwargs: dict) -> dict[str, Any] | None:
+def _try_add_slack_message(msg_kwargs: StoredMessage) -> dict[str, Any] | None:
     """First attempt: insert or merge in a single session.
 
     Returns the result dict on success, or None if a race was detected and
@@ -1092,7 +1147,7 @@ def _try_add_slack_message(msg_kwargs: dict) -> dict[str, Any] | None:
     """
     try:
         with make_session() as session:
-            existing = _get_existing_slack_message(session, msg_kwargs)
+            existing = _get_existing_slack_message(session, message_id(msg_kwargs))
             if existing:
                 return _apply_merge(session, existing, msg_kwargs)
             return _insert_new_slack_message(session, msg_kwargs)
@@ -1109,10 +1164,10 @@ class SlackMessageNotStored(Exception):
     pass
 
 
-def _merge_after_race(msg_kwargs: dict) -> dict[str, Any]:
+def _merge_after_race(msg_kwargs: StoredMessage) -> dict[str, Any]:
     """Race recovery path: re-fetch the existing row in a fresh session and merge."""
     with make_session() as session:
-        existing = _get_existing_slack_message(session, msg_kwargs)
+        existing = _get_existing_slack_message(session, message_id(msg_kwargs))
         if not existing:
             # IntegrityError raised but no row visible — likely the winner's
             # transaction hasn't committed yet, or a different constraint failed.
@@ -1169,7 +1224,7 @@ def store_slack_message(
     if not polled:
         mark_channel_pushed(channel_id)
 
-    msg_kwargs: dict[str, Any] = {
+    msg_kwargs: StoredMessage = {
         "workspace_id": workspace_id,
         "channel_id": channel_id,
         "message_ts": message_ts,
@@ -1309,8 +1364,7 @@ def read_pushed_message(
 def stored_thread_ts(workspace_id: str, channel_id: str, message_ts: str) -> tuple[bool, str | None]:
     """Whether the message is stored, and the thread it is a reply in."""
     with make_session() as session:
-        identity = {"workspace_id": workspace_id, "channel_id": channel_id, "message_ts": message_ts}
-        message = _get_existing_slack_message(session, identity)
+        message = _get_existing_slack_message(session, MessageId(workspace_id, channel_id, message_ts))
         return message is not None, message and message.thread_ts
 
 
@@ -1350,8 +1404,7 @@ def delete_confirmer(
     message to one app and not another (history limits, missing scopes)
     mustn't let the other app delete it."""
     with make_session() as session:
-        identity = {"workspace_id": workspace_id, "channel_id": channel_id, "message_ts": message_ts}
-        message = _get_existing_slack_message(session, identity)
+        message = _get_existing_slack_message(session, MessageId(workspace_id, channel_id, message_ts))
         if message is None:
             return False, None, None
         storer = message.slack_app_id
@@ -1466,8 +1519,7 @@ def mark_slack_message_deleted(
             return {"status": "ignored", "message_ts": message_ts}
 
     with make_session() as session:
-        identity = {"workspace_id": workspace_id, "channel_id": channel_id, "message_ts": message_ts}
-        message = _get_existing_slack_message(session, identity)
+        message = _get_existing_slack_message(session, MessageId(workspace_id, channel_id, message_ts))
         if message is None:
             return {"status": "not_found", "message_ts": message_ts}
         clear_item_chunks(message, session)
@@ -1525,7 +1577,7 @@ def update_slack_reactions(
     The message's reactions are read back with the pushing app's own token and
     stored as Slack lists them, so the push's own claim (``pushed_change``:
     action, emoji, user) only says which message to refresh. A message the app
-    can't read keeps its reactions. A lock conflict is retried.
+    can't read keeps its reactions. A database error is retried a few times.
     """
     retry_kwargs = {
         "workspace_id": workspace_id,
@@ -1549,9 +1601,9 @@ def update_slack_reactions(
     try:
         updated = store_reactions(workspace_id, channel_id, message_ts, slack_reactions(message.get("reactions") or []) or {})
     except OperationalError:
-        logger.info(f"Reaction update for Slack message {message_ts} hit a lock conflict; retrying")
-        update_slack_reactions.apply_async(kwargs=retry_kwargs, countdown=1)
-        return {"status": "retrying", "message_ts": message_ts}
+        # A lock conflict, or Postgres restarting or out of connections.
+        logger.info(f"Reaction update for Slack message {message_ts} hit a database error")
+        return retry_reactions(retry_kwargs, attempt, "failed")
     return {"status": "updated" if updated else "not_found", "message_ts": message_ts}
 
 
@@ -1596,8 +1648,13 @@ def update_slack_channel(
             return {"status": "ignored", "channel_id": channel_id}
         created = channel is None
         if channel is None:
-            channel = SlackChannel(id=channel_id, workspace_id=workspace_id, name=channel_id)
-            session.add(channel)
+            channel, created = add_or_find(
+                session,
+                SlackChannel(id=channel_id, workspace_id=workspace_id, name=channel_id, channel_type=get_channel_type(info)),
+                lambda: session.get(SlackChannel, channel_id),
+            )
+            if channel.workspace_id != workspace_id:
+                return {"status": "ignored", "channel_id": channel_id}
         if info.get("name") and not info.get("is_im"):
             channel.name = info["name"]
         channel.channel_type = get_channel_type(info)
@@ -1678,3 +1735,40 @@ def rewind_slack_cursors(since: str | None = None, dry_run: bool = False) -> dic
             app.send_task(SYNC_SLACK_CHANNEL, kwargs={"channel_id": channel_id, "slack_app_id": app_id})
     logger.info(f"Rewound {len(rewound)} Slack channel cursors, {len(busy)} busy (dry run: {dry_run})")
     return {"dry_run": dry_run, "since": since_ts, "channels": rewound, "busy": busy}
+
+
+@app.task(name=REFRESH_EDITED_SLACK_TEXT)
+@tracked_task
+def refresh_edited_slack_text(dry_run: bool = False) -> dict[str, Any]:
+    """Re-resolve the mentions, channel refs and links of every edited Slack message
+    and re-embed those whose shown text changes, as backfill so no subscription fires.
+
+    Edits used to keep the text resolved before the edit. A workspace whose app has
+    no usable token is skipped: without its user names, resolving would undo the
+    names already shown. ``dry_run`` only counts.
+    """
+    edited = SlackMessage.edited_ts.is_not(None)
+    with make_session() as session:
+        pairs = session.query(SlackMessage.workspace_id, SlackMessage.slack_app_id).filter(edited).distinct().all()
+    refreshed = skipped = 0
+    for workspace_id, app_id in pairs:
+        with make_session() as session:
+            _, _, users_by_id = slack_access(session, workspace_id, app_id)
+            if not users_by_id:
+                skipped += 1
+                continue
+            messages = session.query(SlackMessage).filter(
+                edited, SlackMessage.workspace_id == workspace_id, SlackMessage.slack_app_id == app_id
+            ).all()
+            for message in messages:
+                text = resolved(message.content or "", users_by_id)
+                if text == message.resolved_content:
+                    continue
+                refreshed += 1
+                if dry_run:
+                    continue
+                message.resolved_content = text
+                clear_item_chunks(message, session)
+                process_content_item(message, session, backfill=True)
+    logger.info(f"Refreshed {refreshed} edited Slack messages, skipped {skipped} workspaces (dry run: {dry_run})")
+    return {"dry_run": dry_run, "refreshed": refreshed, "workspaces_skipped": skipped}

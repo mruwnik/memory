@@ -1,5 +1,5 @@
 import React, { useState, useCallback, useMemo, useRef, useEffect } from 'react'
-import type { AvailabilitySlot, AvailabilityLevel, SlotAggregation } from '../../hooks/usePolls'
+import type { AvailabilitySlot, AvailabilityLevel, Poll, SlotAggregation } from '../../hooks/usePolls'
 import { getTimeKey, getDateKey, formatDateInTimezone } from '../../utils/timezones'
 
 interface TimeSlot {
@@ -8,10 +8,17 @@ interface TimeSlot {
   key: string
 }
 
+export interface DailyWindow {
+  timezone: string
+  startHour: number
+  endHour: number  // 24 = midnight at the end of the day
+}
+
 interface PollGridProps {
   datetimeStart: Date  // UTC datetime
   datetimeEnd: Date    // UTC datetime
   slotDurationMinutes: number
+  dailyWindow?: DailyWindow | null
   displayTimezone: string  // For display only
   // Selection mode
   selectedSlots: AvailabilitySlot[]
@@ -31,6 +38,53 @@ interface GridData {
   dateKeys: string[]             // sorted date keys for headers
 }
 
+export const pollDailyWindow = (poll: Poll): DailyWindow | null =>
+  poll.window_timezone !== null && poll.window_start_hour !== null && poll.window_end_hour !== null
+    ? { timezone: poll.window_timezone, startHour: poll.window_start_hour, endHour: poll.window_end_hour }
+    : null
+
+// Mirrors the server's in_daily_window: the slot must start and end within the window's hours of one local day.
+function dailyWindowFilter(daily: DailyWindow): (start: Date, end: Date) => boolean {
+  const format = new Intl.DateTimeFormat('en-CA', {
+    timeZone: daily.timezone,
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+    hourCycle: 'h23',
+  })
+  const local = (date: Date) => {
+    const parts = Object.fromEntries(format.formatToParts(date).map(p => [p.type, p.value]))
+    return { day: `${parts.year}-${parts.month}-${parts.day}`, minutes: Number(parts.hour) * 60 + Number(parts.minute) }
+  }
+  const nextDay = (day: string) => new Date(Date.parse(`${day}T00:00:00Z`) + 86_400_000).toISOString().slice(0, 10)
+  return (start, end) => {
+    const s = local(start)
+    const e = local(end)
+    if (s.minutes < daily.startHour * 60) return false
+    if (e.day === s.day) return e.minutes <= daily.endHour * 60
+    return daily.endHour === 24 && e.day === nextDay(s.day) && e.minutes === 0
+  }
+}
+
+/** Whether the poll still offers this slot: the server refuses a response holding any other. */
+export function offersSlot(poll: Poll): (slot: AvailabilitySlot) => boolean {
+  const pollStart = Date.parse(poll.datetime_start)
+  const pollEnd = Date.parse(poll.datetime_end)
+  const slotMs = poll.slot_duration_minutes * 60 * 1000
+  const daily = pollDailyWindow(poll)
+  const inWindow = daily ? dailyWindowFilter(daily) : () => true
+  return slot => {
+    const start = Date.parse(slot.slot_start)
+    const end = Date.parse(slot.slot_end)
+    return end - start === slotMs
+      && (start - pollStart) % slotMs === 0
+      && start >= pollStart && end <= pollEnd
+      && inWindow(new Date(start), new Date(end))
+  }
+}
+
 // Generate all time slots for the grid based on UTC datetime range
 // Returns slots organized as [day][timeSlotIndex] where each row represents
 // the same time-of-day across all days. Cells are null where no slot exists.
@@ -38,9 +92,11 @@ function generateTimeSlots(
   datetimeStart: Date,
   datetimeEnd: Date,
   slotDurationMinutes: number,
-  displayTimezone: string
+  displayTimezone: string,
+  dailyWindow?: DailyWindow | null,
 ): GridData {
   const slotMs = slotDurationMinutes * 60 * 1000
+  const inWindow = dailyWindow ? dailyWindowFilter(dailyWindow) : () => true
 
   // First pass: collect all slots grouped by date
   const dayMap = new Map<string, Map<string, TimeSlot>>() // date -> timeKey -> slot
@@ -52,6 +108,10 @@ function generateTimeSlots(
 
     // Don't create partial slots that go past the end
     if (slotEnd > datetimeEnd) break
+    if (!inWindow(currentTime, slotEnd)) {
+      currentTime = slotEnd
+      continue
+    }
 
     const dateKey = getDateKey(currentTime, displayTimezone)
     const timeKey = getTimeKey(currentTime, displayTimezone)
@@ -97,6 +157,18 @@ function generateTimeSlots(
   return { slots, timeKeys: sortedTimeKeys, dateKeys: sortedDates }
 }
 
+// First cell with a slot stepping from [day, row] (inclusive) by [dDay, dRow], or null past the edge
+function findSlotCell(
+  slots: (TimeSlot | null)[][],
+  [day, row]: [number, number],
+  [dDay, dRow]: [number, number],
+): [number, number] | null {
+  for (; day >= 0 && day < slots.length && row >= 0 && row < (slots[day]?.length ?? 0); day += dDay, row += dRow) {
+    if (slots[day][row]) return [day, row]
+  }
+  return null
+}
+
 // Get heatmap color based on availability
 function getHeatmapColor(available: number, ifNeeded: number, maxResponses: number): string {
   if (maxResponses === 0) return '#f1f5f9' // slate-100
@@ -131,6 +203,7 @@ export const PollGrid: React.FC<PollGridProps> = ({
   datetimeStart,
   datetimeEnd,
   slotDurationMinutes,
+  dailyWindow,
   displayTimezone,
   selectedSlots,
   onSlotsChange,
@@ -147,9 +220,14 @@ export const PollGrid: React.FC<PollGridProps> = ({
   const gridRef = useRef<HTMLDivElement>(null)
 
   // Generate time slots grid
+  // Keyed on the window's fields so callers can pass a fresh object each render
+  const { timezone: windowZone, startHour, endHour } = dailyWindow ?? {}
   const gridData = useMemo(() => {
-    return generateTimeSlots(datetimeStart, datetimeEnd, slotDurationMinutes, displayTimezone)
-  }, [datetimeStart, datetimeEnd, slotDurationMinutes, displayTimezone])
+    const daily = windowZone !== undefined && startHour !== undefined && endHour !== undefined
+      ? { timezone: windowZone, startHour, endHour }
+      : null
+    return generateTimeSlots(datetimeStart, datetimeEnd, slotDurationMinutes, displayTimezone, daily)
+  }, [datetimeStart, datetimeEnd, slotDurationMinutes, displayTimezone, windowZone, startHour, endHour])
 
   // Create a map of selected slots for O(1) lookup
   const selectedMap = useMemo(() => {
@@ -172,6 +250,9 @@ export const PollGrid: React.FC<PollGridProps> = ({
     }
     return map
   }, [aggregatedData])
+
+  // The stored cell may be empty (row 0 is the earliest time of any day, or gridData changed); fall back to the poll's first slot
+  const tabStop = gridData.slots[activeCell[0]]?.[activeCell[1]] ? activeCell : findSlotCell(gridData.slots, [0, 0], [0, 1])
 
   // Format time keys for display labels
   const timeLabels = useMemo(() => {
@@ -196,50 +277,51 @@ export const PollGrid: React.FC<PollGridProps> = ({
     }
   }, [readonly, onSlotsChange, selectedMap, selectedSlots, availabilityLevel])
 
-  // Handle slot click/drag (mouse/touch)
-  const handleSlotInteraction = useCallback((slot: TimeSlot, isStart: boolean) => {
+  // The selection after painting `slots` in `mode`, computed in one pass so several cells can change in one update
+  const paint = useCallback((slots: TimeSlot[], mode: 'select' | 'deselect'): AvailabilitySlot[] => {
+    const keys = new Set(slots.map(slot => slot.key))
+    const kept = selectedSlots.filter(s => !keys.has(new Date(s.slot_start).toISOString()))
+    if (mode === 'deselect') return kept
+    return [...kept, ...slots.map(slot => selectedMap.get(slot.key) ?? {
+      slot_start: slot.start.toISOString(),
+      slot_end: slot.end.toISOString(),
+      availability_level: availabilityLevel,
+    })]
+  }, [selectedSlots, selectedMap, availabilityLevel])
+
+  const startPainting = useCallback((slots: TimeSlot[]) => {
     if (readonly || !onSlotsChange) return
+    const mode = selectedMap.has(slots[0].key) ? 'deselect' : 'select'
+    setDragMode(mode)
+    setIsDragging(true)
+    onSlotsChange(paint(slots, mode))
+  }, [readonly, onSlotsChange, selectedMap, paint])
 
-    const isSelected = selectedMap.has(slot.key)
-
-    // Compute the effective mode for this interaction
-    // On start: determine from current selection state
-    // During drag: use the stored dragMode
-    let effectiveMode = dragMode
-    if (isStart) {
-      effectiveMode = isSelected ? 'deselect' : 'select'
-      setDragMode(effectiveMode)
-      setIsDragging(true)
-    }
-
-    if (effectiveMode === 'select' && !isSelected) {
-      onSlotsChange([
-        ...selectedSlots,
-        {
-          slot_start: slot.start.toISOString(),
-          slot_end: slot.end.toISOString(),
-          availability_level: availabilityLevel,
-        },
-      ])
-    } else if (effectiveMode === 'deselect' && isSelected) {
-      onSlotsChange(selectedSlots.filter(s => new Date(s.slot_start).toISOString() !== slot.key))
-    }
-  }, [readonly, onSlotsChange, selectedMap, selectedSlots, dragMode, availabilityLevel])
+  // A touch that has not moved to another cell yet: a tap (toggle on release), the start of a sideways paint, or a
+  // vertical swipe that the browser takes over as a scroll (pointercancel, nothing marked).
+  const pendingTouch = useRef<TimeSlot | null>(null)
 
   // Pointer handlers: one event stream for mouse, touch and pen, so a tap is not seen twice
   // (touchstart plus its compatibility mousedown).
   const handlePointerDown = useCallback((e: React.PointerEvent<HTMLButtonElement>, slot: TimeSlot) => {
-    if (e.pointerType === 'mouse' && e.button !== 0) return
+    if (e.pointerType === 'mouse') {
+      if (e.button === 0) startPainting([slot])
+      return
+    }
     // Touch captures the pointer to the first cell; release it so pointerenter fires on the cells dragged across
-    if (e.pointerType !== 'mouse') e.currentTarget.releasePointerCapture?.(e.pointerId)
-    handleSlotInteraction(slot, true)
-  }, [handleSlotInteraction])
+    e.currentTarget.releasePointerCapture?.(e.pointerId)
+    pendingTouch.current = slot
+  }, [startPainting])
 
   const handlePointerEnter = useCallback((slot: TimeSlot) => {
-    if (isDragging) {
-      handleSlotInteraction(slot, false)
+    const pending = pendingTouch.current
+    if (pending) {
+      pendingTouch.current = null
+      startPainting([pending, slot])
+    } else if (isDragging && onSlotsChange) {
+      onSlotsChange(paint([slot], dragMode))
     }
-  }, [isDragging, handleSlotInteraction])
+  }, [isDragging, onSlotsChange, paint, dragMode, startPainting])
 
   // Keyboard and screen-reader activation arrive as a click with no pointer press (detail 0);
   // pointer clicks were already handled on pointerdown.
@@ -248,62 +330,47 @@ export const PollGrid: React.FC<PollGridProps> = ({
     toggleSlot(slot)
   }, [toggleSlot])
 
-  const stopDragging = useCallback(() => {
-    setIsDragging(false)
-  }, [])
-
   useEffect(() => {
-    window.addEventListener('pointerup', stopDragging)
-    window.addEventListener('pointercancel', stopDragging)
+    const release = () => {
+      if (pendingTouch.current) toggleSlot(pendingTouch.current)
+      pendingTouch.current = null
+      setIsDragging(false)
+    }
+    const cancel = () => {
+      pendingTouch.current = null
+      setIsDragging(false)
+    }
+    window.addEventListener('pointerup', release)
+    window.addEventListener('pointercancel', cancel)
     return () => {
-      window.removeEventListener('pointerup', stopDragging)
-      window.removeEventListener('pointercancel', stopDragging)
+      window.removeEventListener('pointerup', release)
+      window.removeEventListener('pointercancel', cancel)
     }
-  }, [stopDragging])
+  }, [toggleSlot])
 
-  // Keyboard navigation handler (roving tabIndex within the grid)
+  // Keyboard navigation handler (roving tabIndex within the grid); moves skip empty cells
   const handleKeyDown = useCallback((e: React.KeyboardEvent, dayIndex: number, rowIndex: number) => {
-    const numDays = gridData.slots.length
-    const numRows = gridData.timeKeys.length
-
-    let newDay = dayIndex
-    let newRow = rowIndex
-
-    switch (e.key) {
-      case 'ArrowRight':
-        e.preventDefault()
-        newDay = Math.min(dayIndex + 1, numDays - 1)
-        break
-      case 'ArrowLeft':
-        e.preventDefault()
-        newDay = Math.max(dayIndex - 1, 0)
-        break
-      case 'ArrowDown':
-        e.preventDefault()
-        newRow = Math.min(rowIndex + 1, numRows - 1)
-        break
-      case 'ArrowUp':
-        e.preventDefault()
-        newRow = Math.max(rowIndex - 1, 0)
-        break
-      case 'Home':
-        e.preventDefault()
-        newDay = 0
-        break
-      case 'End':
-        e.preventDefault()
-        newDay = numDays - 1
-        break
-      default:
-        return
+    const lastDay = gridData.slots.length - 1
+    const moves: Record<string, [[number, number], [number, number]]> = {
+      ArrowRight: [[dayIndex + 1, rowIndex], [1, 0]],
+      ArrowLeft: [[dayIndex - 1, rowIndex], [-1, 0]],
+      ArrowDown: [[dayIndex, rowIndex + 1], [0, 1]],
+      ArrowUp: [[dayIndex, rowIndex - 1], [0, -1]],
+      Home: [[0, rowIndex], [1, 0]],
+      End: [[lastDay, rowIndex], [-1, 0]],
     }
+    const move = moves[e.key]
+    if (!move) return
+    e.preventDefault()
 
-    setActiveCell([newDay, newRow])
-    // Focus the button at the new position
+    const target = findSlotCell(gridData.slots, ...move)
+    if (!target) return
+    const [newDay, newRow] = target
+    setActiveCell(target)
     gridRef.current
       ?.querySelector<HTMLElement>(`[data-day="${newDay}"][data-row="${newRow}"]`)
       ?.focus()
-  }, [gridData.slots.length, gridData.timeKeys.length])
+  }, [gridData.slots])
 
   // Render mode check
   const isHeatmapMode = !!aggregatedData
@@ -343,7 +410,7 @@ export const PollGrid: React.FC<PollGridProps> = ({
               </span>
               {!readonly && (
                 <span className="text-slate-500">
-                  Click, drag, or use arrow keys to select times; Space/Enter to toggle
+                  Click, drag, or use arrow keys to select times; Space/Enter to toggle. On a touchscreen, tap a time, or drag sideways to mark several
                 </span>
               )}
             </>
@@ -434,7 +501,7 @@ export const PollGrid: React.FC<PollGridProps> = ({
                 ariaLabel = `${timeLabel} on ${dateLabel}: not selected`
               }
 
-              const isActive = activeCell[0] === dayIndex && activeCell[1] === rowIndex
+              const isActive = tabStop?.[0] === dayIndex && tabStop?.[1] === rowIndex
 
               if (readonly || isHeatmapMode) {
                 return (
@@ -458,7 +525,7 @@ export const PollGrid: React.FC<PollGridProps> = ({
               }
 
               // Interactive cell: button for keyboard + screen reader support
-              const buttonClass = `w-full h-full min-h-[32px] touch-none select-none flex items-center justify-center text-xs font-medium transition-colors cursor-pointer hover:opacity-80 focus:outline-none focus:ring-2 focus:ring-blue-500 focus:ring-inset ${colorClass}`
+              const buttonClass = `w-full h-full min-h-[32px] max-sm:min-h-11 touch-pan-y select-none flex items-center justify-center text-xs font-medium transition-colors cursor-pointer hover:opacity-80 focus:outline-none focus:ring-2 focus:ring-blue-500 focus:ring-inset ${colorClass}`
 
               return (
                 <div key={dayIndex} role="gridcell">

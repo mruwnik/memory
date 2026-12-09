@@ -11,9 +11,9 @@ from sqlalchemy import func
 from sqlalchemy.orm import contains_eager
 
 from memory.agents.subscription_input import new_tag, preamble, untrusted
-from memory.api.MCP.access import fetch_user_by_token, get_mcp_current_user
-from memory.api.MCP.visibility import READ_ONLY, require_scopes, visible_when
-from memory.common.db.connection import DBSession, make_session
+from memory.api.MCP.access import get_mcp_current_user
+from memory.api.MCP.visibility import READ_ONLY, require_scopes, user_has, visible_when
+from memory.common.db.connection import make_session
 from memory.common.db.models import BeeperAccount, BeeperChat, BeeperNetwork
 from memory.common.scopes import SCOPE_BEEPER
 
@@ -22,20 +22,9 @@ beeper_mcp = FastMCP("memory-beeper")
 DEFAULT_FIELDS = ["id", "title", "network", "type", "effective_collect"]
 
 
-async def has_beeper_accounts(user_info: dict, session: DBSession | None) -> bool:
-    token = user_info.get("token")
-    if not token:
-        return False
-
-    def check() -> bool:
-        with make_session() as local_session:
-            user = fetch_user_by_token(local_session, token)
-            if user is None:
-                return False
-            query = local_session.query(BeeperAccount.id).filter_by(created_by_user_id=user.id)
-            return query.first() is not None
-
-    return await asyncio.to_thread(check)
+has_beeper_accounts = user_has(
+    lambda session, user_id: session.query(BeeperAccount.id).filter_by(created_by_user_id=user_id).first() is not None
+)
 
 
 def chat_fields(chat: BeeperChat) -> dict[str, Any]:

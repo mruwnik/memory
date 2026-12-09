@@ -23,7 +23,7 @@ from __future__ import annotations
 import logging
 
 from sqlalchemy import inspect
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, UOWTransaction
 from sqlalchemy import event
 
 from memory.common.db.models.beeper import BeeperChat, BeeperNetwork
@@ -88,7 +88,7 @@ def ac_field_value_changed(state, field: str) -> bool:
 
 
 @event.listens_for(Session, "before_flush")
-def bump_config_version_on_ac_change(session, flush_context, instances):
+def bump_config_version_on_ac_change(session: Session, flush_context: UOWTransaction, instances: object) -> None:
     """Bump ``config_version`` for data sources whose access control changed.
 
     Only existing rows (``session.dirty``) are considered — a brand-new
@@ -117,7 +117,7 @@ def bump_config_version_on_ac_change(session, flush_context, instances):
 
 
 @event.listens_for(Session, "after_commit")
-def dispatch_ac_reconciliation(session):
+def dispatch_ac_reconciliation(session: Session) -> None:
     """Dispatch update_source_access_control for sources changed in this txn."""
     pending = session.info.pop(PENDING_DISPATCH_KEY, [])
     if not pending:
@@ -151,6 +151,6 @@ def dispatch_ac_reconciliation(session):
 
 
 @event.listens_for(Session, "after_rollback")
-def clear_pending_dispatch_on_rollback(session):
+def clear_pending_dispatch_on_rollback(session: Session) -> None:
     """Drop staged dispatches when the transaction rolls back."""
     session.info.pop(PENDING_DISPATCH_KEY, None)

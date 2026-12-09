@@ -9,6 +9,7 @@ from datetime import datetime, timedelta, timezone
 import pytest
 from fastapi.testclient import TestClient
 
+from memory.api import polls
 from memory.api.auth import create_user_session
 from memory.common.db.models import AvailabilityPoll, HumanUser, PollResponse, PollAvailability, PollStatus
 
@@ -77,6 +78,22 @@ def test_submit_response_success(client: TestClient, sample_poll):
     assert data["status"] == "created"
     assert "edit_token" in data
     assert "response_id" in data
+
+
+@pytest.mark.parametrize("existing, status", [(1, 200), (2, 409)])
+def test_a_poll_takes_new_responses_only_up_to_its_cap(
+    client: TestClient, sample_poll, db_session, monkeypatch, existing, status
+):
+    monkeypatch.setattr(polls, "MAX_POLL_RESPONSES", 2)
+    db_session.add_all([PollResponse(poll_id=sample_poll.id, respondent_name=f"r{i}") for i in range(existing)])
+    db_session.commit()
+
+    response = client.post(
+        f"/api/polls/respond/{sample_poll.slug}",
+        json={"respondent_name": "late", "availabilities": []},
+    )
+
+    assert response.status_code == status
 
 
 def test_submit_response_if_needed(client: TestClient, sample_poll):
@@ -209,6 +226,20 @@ def test_update_response_with_token(client: TestClient, sample_poll, db_session)
         },
     )
     assert response.status_code == 200
+
+
+@pytest.mark.parametrize("name", ["O'Brien", "Smith & Co", "<" * 255])
+def test_a_respondent_name_survives_saving_and_editing_as_typed(client: TestClient, sample_poll, name):
+    created = client.post(
+        f"/api/polls/respond/{sample_poll.slug}", json={"respondent_name": f" {name} ", "availabilities": []}
+    ).json()
+    headers = {"X-Edit-Token": created["edit_token"]}
+    url = f"/api/polls/respond/{sample_poll.slug}"
+    # The edit form saves the name it was given back.
+    stored = client.get(f"{url}/response", headers=headers).json()["respondent_name"]
+    client.put(f"{url}/{created['response_id']}", headers=headers, json={"respondent_name": stored, "availabilities": []})
+
+    assert client.get(f"{url}/response", headers=headers).json()["respondent_name"] == name
 
 
 def test_update_response_invalid_token(client: TestClient, sample_poll, db_session):
@@ -477,3 +508,106 @@ def test_poll_availability_cascade_delete(db_session, sample_poll):
     
     # Availability should be deleted
     assert db_session.get(PollAvailability, avail_id) is None
+
+
+@pytest.fixture
+def daily_window_poll(db_session, user):
+    """Nine to five in New York each day, across the 2026-03-08 DST change."""
+    poll = AvailabilityPoll(
+        title="Windowed",
+        user_id=user.id,
+        datetime_start=datetime(2026, 3, 6, 14, 0, tzinfo=timezone.utc),
+        datetime_end=datetime(2026, 3, 10, 21, 0, tzinfo=timezone.utc),
+        slot_duration_minutes=30,
+        window_timezone="America/New_York",
+        window_start_hour=9,
+        window_end_hour=17,
+        status=PollStatus.OPEN.value,
+    )
+    db_session.add(poll)
+    db_session.commit()
+    db_session.refresh(poll)
+    return poll
+
+
+@pytest.mark.parametrize(
+    "slot_start, status_code",
+    [
+        (datetime(2026, 3, 7, 14, 0, tzinfo=timezone.utc), 200),  # 09:00 EST
+        (datetime(2026, 3, 7, 21, 30, tzinfo=timezone.utc), 200),  # 16:30 EST
+        (datetime(2026, 3, 9, 13, 0, tzinfo=timezone.utc), 200),  # 09:00 EDT
+        (datetime(2026, 3, 7, 7, 0, tzinfo=timezone.utc), 400),  # 02:00 EST
+        (datetime(2026, 3, 7, 22, 0, tzinfo=timezone.utc), 400),  # 17:00 EST
+        (datetime(2026, 3, 9, 21, 0, tzinfo=timezone.utc), 400),  # 17:00 EDT
+    ],
+)
+def test_submit_response_respects_daily_window(
+    client: TestClient, daily_window_poll, slot_start, status_code
+):
+    response = client.post(
+        f"/api/polls/respond/{daily_window_poll.slug}",
+        json={
+            "respondent_name": "Dana",
+            "availabilities": [
+                {
+                    "slot_start": slot_start.isoformat(),
+                    "slot_end": (slot_start + timedelta(minutes=30)).isoformat(),
+                    "availability_level": 1,
+                }
+            ],
+        },
+    )
+    assert response.status_code == status_code
+
+
+def test_get_poll_returns_daily_window(client: TestClient, daily_window_poll):
+    data = client.get(f"/api/polls/respond/{daily_window_poll.slug}").json()
+    assert (data["window_timezone"], data["window_start_hour"], data["window_end_hour"]) == (
+        "America/New_York",
+        9,
+        17,
+    )
+
+
+def test_poll_results_leave_out_slots_outside_daily_window(
+    client: TestClient, daily_window_poll, db_session
+):
+    respondent = PollResponse(poll_id=daily_window_poll.id, respondent_name="Eve")
+    db_session.add(respondent)
+    db_session.flush()
+    inside = datetime(2026, 3, 7, 14, 0, tzinfo=timezone.utc)  # 09:00 EST
+    outside = datetime(2026, 3, 7, 7, 0, tzinfo=timezone.utc)  # 02:00 EST
+    db_session.add_all(
+        PollAvailability(
+            response_id=respondent.id,
+            slot_start=start,
+            slot_end=start + timedelta(minutes=30),
+            availability_level=1,
+        )
+        for start in (inside, outside)
+    )
+    db_session.commit()
+
+    data = client.get(f"/api/polls/respond/{daily_window_poll.slug}/results").json()
+    assert [s["slot_start"] for s in data["aggregated"]] == ["2026-03-07T14:00:00Z"]
+
+
+def test_poll_results_leave_out_slots_outside_the_poll_range(client: TestClient, sample_poll, db_session):
+    respondent = PollResponse(poll_id=sample_poll.id, respondent_name="Finn")
+    db_session.add(respondent)
+    db_session.flush()
+    inside = datetime(2026, 2, 2, 10, 0, tzinfo=timezone.utc)
+    after_end = datetime(2026, 2, 6, 10, 0, tzinfo=timezone.utc)
+    db_session.add_all(
+        PollAvailability(
+            response_id=respondent.id,
+            slot_start=start,
+            slot_end=start + timedelta(minutes=30),
+            availability_level=1,
+        )
+        for start in (inside, after_end)
+    )
+    db_session.commit()
+
+    data = client.get(f"/api/polls/respond/{sample_poll.slug}/results").json()
+    assert [s["slot_start"] for s in data["aggregated"]] == ["2026-02-02T10:00:00Z"]

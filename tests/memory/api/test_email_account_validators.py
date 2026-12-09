@@ -60,6 +60,7 @@ def test_validate_imap_settings_rejects_non_standard_ports(port):
     assert "imap_port" in exc.value.detail
 
 
+@pytest.mark.real_dns
 def test_validate_imap_settings_rejects_internal_hostname():
     fake_resolution = [
         (2, 0, 0, "", ("10.0.0.5", 0)),  # AF_INET=2

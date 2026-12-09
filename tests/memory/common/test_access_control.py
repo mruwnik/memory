@@ -402,10 +402,10 @@ def test_get_accessible_source_item_raises_filenotfounderror_for_missing(
         )
 
 
-def test_get_accessible_source_item_raises_permissionerror_for_denied(
+def test_get_accessible_source_item_hides_an_item_the_caller_cannot_read(
     db_session, regular_user, admin_user
 ):
-    """Returns PermissionError when item exists but caller cannot access."""
+    """An unreadable item answers like a missing one, so names can't be probed."""
     import pytest
 
     from memory.common.access_control import (
@@ -425,7 +425,7 @@ def test_get_accessible_source_item_raises_permissionerror_for_denied(
     db_session.add(item)
     db_session.commit()
 
-    with pytest.raises(PermissionError):
+    with pytest.raises(FileNotFoundError):
         get_accessible_source_item_by_filename(
             db_session, regular_user, "misc/someone-elses/secret.txt"
         )
@@ -510,7 +510,7 @@ def test_get_accessible_source_item_denies_hidden_for_admin(
     db_session.add(item)
     db_session.commit()
 
-    with pytest.raises(PermissionError):
+    with pytest.raises(FileNotFoundError):
         get_accessible_source_item_by_filename(
             db_session, admin_user, "misc/hidden/attachment.txt"
         )
@@ -587,5 +587,5 @@ def test_get_accessible_source_item_picks_the_callers_copy_of_a_shared_file(
         found = get_accessible_source_item_by_filename(db_session, user, "photos/abc_dupe.png")
         assert found.id == copies[user.id].id
     assert get_accessible_source_item_by_filename(db_session, admin_user, "photos/abc_dupe.png")
-    with pytest.raises(PermissionError):
+    with pytest.raises(FileNotFoundError):
         get_accessible_source_item_by_filename(db_session, stranger, "photos/abc_dupe.png")

@@ -1,16 +1,15 @@
 import { useState, useEffect, useCallback } from 'react'
+import { Link } from 'react-router-dom'
 import { useSources, EmailAccount, LLMKeyChoice, GoogleAccount, ImapFolder, EmailAccountTestResult } from '@/hooks/useSources'
-import { useModule } from '@/hooks/useModule'
-import { useProjects, Project } from '@/hooks/useProjects'
-import { ProjectField, SensitivitySelect, SourceRow, SyncScheduleFields, TagsInput, TestConnectionButton, numberValue } from '../shared'
+import { Project } from '@/hooks/useProjects'
+import { ProjectField, SensitivitySelect, SourceRow, SyncScheduleFields, TagsInput, TestConnectionButton, numberValue, useSourceProjects } from '../shared'
 import { Button, Checkbox, EmptyState, ErrorState, Field, FieldRow, FormActions, Hint, Input, List, LoadingState, Modal, Notice, Section, Select, useActionNotice, Fieldset } from '@/components/shared/ui'
 import { useSourcesContext } from '../context'
 import { LLMKeyField, llmKeyLabel } from '../LLMKeyField'
 
 export const EmailPanel = () => {
   const { listEmailAccounts, createEmailAccount, updateEmailAccount, deleteEmailAccount, syncEmailAccount, testEmailAccount, listGoogleAccounts } = useSources()
-  const { listProjects } = useProjects()
-  const teamsOn = useModule('teams')
+  const listProjects = useSourceProjects()
   const { userId, refreshCounts } = useSourcesContext()
   const [accounts, setAccounts] = useState<EmailAccount[]>([])
   const [googleAccounts, setGoogleAccounts] = useState<GoogleAccount[]>([])
@@ -19,14 +18,14 @@ export const EmailPanel = () => {
   const [error, setError] = useState<string | null>(null)
   const [showForm, setShowForm] = useState(false)
   const [editingAccount, setEditingAccount] = useState<EmailAccount | null>(null)
-  const { run, notice } = useActionNotice()
+  const { run, notice } = useActionNotice({ floating: true })
 
   const loadAccounts = useCallback(async () => {
     try {
       const [emailData, googleData, projectData] = await Promise.all([
         listEmailAccounts(userId),
         listGoogleAccounts(userId),
-        (teamsOn ? listProjects() : Promise.resolve<Project[]>([]))
+        listProjects()
       ])
       setAccounts(emailData)
       setGoogleAccounts(googleData)
@@ -38,7 +37,7 @@ export const EmailPanel = () => {
       setLoading(false)
       refreshCounts()
     }
-  }, [listEmailAccounts, listGoogleAccounts, listProjects, teamsOn, userId, refreshCounts])
+  }, [listEmailAccounts, listGoogleAccounts, listProjects, userId, refreshCounts])
 
   // Reload when userId changes (admin switching user view)
   useEffect(() => { loadAccounts() }, [loadAccounts])
@@ -91,6 +90,7 @@ export const EmailPanel = () => {
               key={account.id}
               title={account.name}
               subtitle={account.email_address}
+              deleteConsequence="The mail collected from it is deleted too."
               active={account.active}
               lastSyncAt={account.last_sync_at}
               sync={account}
@@ -164,6 +164,8 @@ const FolderPicker = ({ folders, selected, onChange, emptyHint }: FolderPickerPr
         ? selected.filter(n => n !== name)
         : [...selected, name],
     )
+  // Saved folders stay listed so they can be unticked, even before or without the server's list.
+  const unlisted = selected.filter(name => !folders.some(f => f.name === name))
 
   return (
     <Fieldset legend="Folders to sync">
@@ -173,6 +175,10 @@ const FolderPicker = ({ folders, selected, onChange, emptyHint }: FolderPickerPr
           <Checkbox key={folder.name}
             checked={selected.includes(folder.name)} disabled={!folder.selectable} onChange={() => toggle(folder.name)}
             label={<>{folder.name}{!folder.selectable && <span className="text-xs italic">(not selectable)</span>}</>} />
+        ))}
+        {unlisted.map(name => (
+          <Checkbox key={name} checked onChange={() => toggle(name)}
+            label={<>{name}{folders.length > 0 && <span className="text-xs italic"> (not found on the server)</span>}</>} />
         ))}
       </div>
     </Fieldset>
@@ -233,6 +239,22 @@ const EmailForm = ({ account, googleAccounts, projects, onSubmit, onCancel }: Em
     return () => { cancelled = true }
   }, [formData.account_type, formData.google_account_id, listGmailFolders, folderReload])
 
+  // Editing an IMAP account lists its folders straight away; the test endpoint uses the stored password.
+  useEffect(() => {
+    if (!account || account.account_type !== 'imap') return
+    let cancelled = false
+    testEmailAccount({
+      id: account.id,
+      imap_server: account.imap_server ?? '',
+      imap_port: account.imap_port ?? 993,
+      username: account.username ?? '',
+      use_ssl: account.use_ssl ?? true,
+    }).then(result => {
+      if (!cancelled && result.status === 'success' && result.folders) setAvailableFolders(result.folders)
+    }, () => {})
+    return () => { cancelled = true }
+  }, [account, testEmailAccount])
+
   const handleTestResult = (result: EmailAccountTestResult) => {
     if (result.status !== 'success' || !result.folders) return
     setAvailableFolders(result.folders)
@@ -256,7 +278,7 @@ const EmailForm = ({ account, googleAccounts, projects, onSubmit, onCancel }: Em
         tags: formData.tags,
         check_interval: formData.check_interval,
         send_enabled: formData.send_enabled,
-        project_id: formData.project_id,
+        project_id: formData.project_id ?? null,
         sensitivity: formData.sensitivity,
         ...(formData.llm_key !== undefined ? { llm_key: formData.llm_key } : {}),
       }
@@ -269,12 +291,8 @@ const EmailForm = ({ account, googleAccounts, projects, onSubmit, onCancel }: Em
         if (formData.password) {
           data.password = formData.password
         }
-        if (formData.smtp_server) {
-          data.smtp_server = formData.smtp_server
-        }
-        if (formData.smtp_port && formData.smtp_port !== 587) {
-          data.smtp_port = formData.smtp_port
-        }
+        data.smtp_server = formData.smtp_server || null
+        data.smtp_port = formData.smtp_port || null
       } else {
         data.google_account_id = formData.google_account_id
       }
@@ -375,20 +393,21 @@ const EmailForm = ({ account, googleAccounts, projects, onSubmit, onCancel }: Em
               onResult={handleTestResult}
             />
 
-            {availableFolders.length > 0 && (
-              <FolderPicker
-                folders={availableFolders}
-                selected={formData.folders}
-                onChange={folders => setFormData({ ...formData, folders })}
-                emptyHint="Leave all unchecked to sync only INBOX."
-              />
-            )}
+            <FolderPicker
+              folders={availableFolders}
+              selected={formData.folders}
+              onChange={folders => setFormData({ ...formData, folders })}
+              emptyHint={availableFolders.length > 0
+                ? 'Leave all unchecked to sync only INBOX.'
+                : 'Test the connection to choose folders; otherwise only INBOX is synced.'}
+            />
 
             <Checkbox checked={formData.use_ssl} onChange={e => setFormData({ ...formData, use_ssl: e.target.checked })} label="Use implicit TLS (otherwise STARTTLS)" />
 
             <FieldRow>
               <Field label={<>
-                  SMTP server <span className="text-slate-500">(optional)</span></>}>
+                  SMTP server <span className="text-slate-500">(optional)</span></>}
+                hint="For sending email. Inferred from the IMAP server when not set.">
                 <Input
                   type="text"
                   value={formData.smtp_server}
@@ -404,12 +423,11 @@ const EmailForm = ({ account, googleAccounts, projects, onSubmit, onCancel }: Em
                 />
               </Field>
             </FieldRow>
-            <Hint>SMTP settings for sending email. If not set, will be inferred from IMAP server.</Hint>
           </>
         ) : (
           googleAccounts.length === 0 ? (
             <Hint>
-              No Google accounts connected. Connect a Google account first.
+              No Google accounts connected. <Link to="/sources" className="text-primary hover:underline">Connect one on the Accounts tab</Link> first.
             </Hint>
           ) : (
             <Field label="Google account" hint="Gmail uses OAuth for secure access. The email address will be set automatically.">

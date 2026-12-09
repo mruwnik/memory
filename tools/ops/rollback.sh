@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Roll back to the version before the last update, restoring its pre-update
-# database dump (UPDATING.md section 4). Everything written since is lost.
+# database dump (UPDATING.md section 4), and across the Qdrant 1.16 upgrade
+# Qdrant's storage from before it. Everything written since is lost.
 # Refuses unless the update record belongs to the current checkout, and
 # consumes the record so a retry can't restore the same dump twice. The tag it
 # leaves is added to $STATE_DIR/skip-tags so the nightly timer doesn't
@@ -42,6 +43,8 @@ if [[ $PREVIOUS_SHA == "$TARGET_SHA" ]]; then
     exit 1
 fi
 
+check_qdrant_back_to "$PREVIOUS_SHA"
+
 log "Rolling back to $PREVIOUS"
 rekey_with_previous=0
 if [[ $MIGRATED == 1 ]]; then
@@ -63,6 +66,7 @@ else
     arm_restore_failure_trap
     run $COMPOSE stop "${APP_SERVICES[@]}"
 fi
+put_qdrant_back
 left_tags=$(git tag --points-at "$HEAD_SHA" --list 'v*')
 run git checkout --detach "$PREVIOUS_SHA"
 export APP_VERSION=$PREVIOUS

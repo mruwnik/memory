@@ -11,6 +11,7 @@ from cryptography.hazmat.primitives.asymmetric import rsa
 from memory.common.github import (
     GithubCredentials,
     GithubQueryError,
+    GithubRateLimited,
     access_message,
     GithubClient,
     GithubComment,
@@ -146,7 +147,7 @@ def test_compute_content_hash_with_comments():
 def test_compute_content_hash_empty_body():
     """Test content hash with empty/None body."""
     hash1 = compute_content_hash("", [])
-    hash2 = compute_content_hash(None, [])  # type: ignore
+    hash2 = compute_content_hash(None, [])  # pyright: ignore[reportArgumentType]
 
     # Both should produce valid hashes
     assert len(hash1) == 64  # SHA256 hex
@@ -876,6 +877,16 @@ def test_fetch_issue_by_number():
     assert (fetched["kind"], fetched["number"], fetched["title"]) == ("issue", 3, "Bug")
 
 
+def test_fetch_issue_transferred_to_another_repo_returns_none():
+    """GitHub may answer an old number with the issue now in another repo; here it is gone."""
+    client = GithubClient(GithubCredentials(auth_type="pat", access_token="token"))
+    issue = {"number": 3, "repository": {"id": "R_new"}}
+    response = mock_graphql_response({"repository": {"id": "R_old", "issue": issue}})
+
+    with patch.object(requests.Session, "post", return_value=response):
+        assert client.fetch_issue("owner", "repo", 3) is None
+
+
 @pytest.mark.parametrize("method, field", [("fetch_pr", "pullRequest"), ("fetch_issue", "issue")])
 @pytest.mark.parametrize("not_found", [False, True])
 def test_fetch_single_item_missing_returns_none(method, field, not_found):
@@ -1409,9 +1420,10 @@ def test_items_exist_batch():
             "item_3_issue": None,  # Doesn't exist
         }
     }
+    missing = [{"type": "NOT_FOUND", "path": ["repository", "item_3_issue"], "message": "Could not resolve"}]
 
     with patch.object(requests.Session, "post") as mock_post:
-        mock_post.return_value = mock_graphql_response(graphql_data)
+        mock_post.return_value = mock_graphql_response(graphql_data, errors=missing)
         client = GithubClient(credentials)
         results = client.items_exist(
             "owner", "repo", [(1, "issue"), (2, "pr"), (3, "issue")]
@@ -1434,17 +1446,31 @@ def test_items_exist_empty():
     mock_post.assert_not_called()
 
 
-def test_items_exist_api_error():
-    """Test batch check when API returns error."""
-    credentials = GithubCredentials(auth_type="pat", access_token="token")
+@pytest.mark.parametrize(
+    "data, errors",
+    [
+        (None, [{"message": "Error"}]),
+        ({"repository": None}, [{"type": "NOT_FOUND", "path": ["repository"], "message": "Could not resolve"}]),
+        ({"repository": None}, [{"type": "FORBIDDEN", "path": ["repository"], "message": "SAML enforcement"}]),
+        (None, [{"type": "RATE_LIMITED", "message": "API rate limit exceeded"}]),
+        ({"repository": {"item_1_issue": None}}, [{"type": "FORBIDDEN", "path": ["repository", "item_1_issue"]}]),
+    ],
+)
+def test_items_exist_raises_when_github_does_not_answer_for_the_repo(data, errors):
+    # Orphan verification deletes what items_exist calls missing, so a refused query must not read as "gone".
+    client = GithubClient(GithubCredentials(auth_type="pat", access_token="token"))
 
-    with patch.object(requests.Session, "post") as mock_post:
-        mock_post.return_value = mock_graphql_response(None, errors=[{"message": "Error"}])
-        client = GithubClient(credentials)
-        results = client.items_exist("owner", "repo", [(1, "issue")])
+    with patch.object(client.session, "post", return_value=mock_graphql_response(data, errors=errors)):
+        with pytest.raises(GithubQueryError):
+            client.items_exist("owner", "repo", [(1, "issue")])
 
-    # Should return False for items when API errors
-    assert results[(1, "issue")] is False
+
+def test_items_exist_raises_when_the_request_fails():
+    client = GithubClient(GithubCredentials(auth_type="pat", access_token="token"))
+
+    with patch.object(client.session, "post", side_effect=requests.ConnectionError("dropped")):
+        with pytest.raises(GithubQueryError):
+            client.items_exist("owner", "repo", [(1, "issue")])
 
 
 def test_get_label_ids():
@@ -1491,3 +1517,70 @@ def test_authenticated_identity_has_a_user_id_only_for_a_pat(auth_type, expected
         patch.object(client, "get_app_installation", return_value={"account": {"login": "acme-org", "id": 9}}),
     ):
         assert client.get_authenticated_identity() == expected
+
+
+def rate_limited_response(status_code: int, remaining: int, reset_in: float, body: dict | None = None) -> Mock:
+    response = mock_rest_response(body or {"data": {"viewer": {"login": "me"}}}, status_code)
+    response.headers = {
+        "X-RateLimit-Remaining": str(remaining),
+        "X-RateLimit-Reset": str(int(datetime.now(timezone.utc).timestamp() + reset_in)),
+    }
+    return response
+
+
+@pytest.mark.parametrize(
+    "max_wait, reset_in, sleeps",
+    [
+        (0, 3600, False),
+        (0, 5, False),
+        (900, 3600, False),
+        (900, 60, True),
+    ],
+)
+def test_low_rate_limit_sleeps_only_within_the_clients_wait(max_wait, reset_in, sleeps):
+    client = GithubClient(
+        GithubCredentials(auth_type="pat", access_token="t"), max_rate_limit_wait=max_wait
+    )
+    with (
+        patch.object(client.session, "get", return_value=rate_limited_response(200, 3, reset_in)),
+        patch("memory.common.github.core.time.sleep") as sleep,
+    ):
+        client.get_repo("o", "r")
+
+    assert sleep.called is sleeps
+
+
+# GitHub reports a spent GraphQL budget either way.
+SPENT_GRAPHQL = {
+    "403": (403, None),
+    "200 RATE_LIMITED": (200, {"data": None, "errors": [{"type": "RATE_LIMITED", "message": "API rate limit exceeded"}]}),
+}
+
+
+@pytest.mark.parametrize("status_code, body", SPENT_GRAPHQL.values(), ids=SPENT_GRAPHQL.keys())
+@pytest.mark.parametrize("max_wait", [0, 900])
+def test_exhausted_graphql_limit_past_the_wait_raises_without_sleeping(max_wait, status_code, body):
+    client = GithubClient(
+        GithubCredentials(auth_type="pat", access_token="t"), max_rate_limit_wait=max_wait
+    )
+    with (
+        patch.object(client.session, "post", return_value=rate_limited_response(status_code, 0, 3600, body)),
+        patch("memory.common.github.core.time.sleep") as sleep,
+    ):
+        with pytest.raises(GithubRateLimited):
+            client._graphql("query { viewer { login } }")
+
+    sleep.assert_not_called()
+
+
+@pytest.mark.parametrize("status_code, body", SPENT_GRAPHQL.values(), ids=SPENT_GRAPHQL.keys())
+def test_graphql_limit_still_spent_after_the_waits_raises(status_code, body):
+    client = GithubClient(GithubCredentials(auth_type="pat", access_token="t"), max_rate_limit_wait=900)
+    with (
+        patch.object(client.session, "post", return_value=rate_limited_response(status_code, 0, 60, body)),
+        patch("memory.common.github.core.time.sleep") as sleep,
+    ):
+        with pytest.raises(GithubRateLimited):
+            client._graphql("query { viewer { login } }")
+
+    assert sleep.call_count == 3

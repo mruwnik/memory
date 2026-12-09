@@ -1,5 +1,6 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest'
 import { renderWithRouter, screen, waitFor, within } from '@/test/utils'
+import { MCPError } from '@/hooks/useMCP'
 
 const listGoogleAccounts = vi.fn()
 const addGoogleFolder = vi.fn()
@@ -106,6 +107,13 @@ describe('GoogleDrivePanel - load states', () => {
     expect(await screen.findByText('drive down')).toBeInTheDocument()
     await user.click(screen.getByRole('button', { name: 'Retry' }))
     expect(await screen.findByText(/No Google accounts connected/)).toBeInTheDocument()
+  })
+
+  it('lists accounts when the project list is refused', async () => {
+    listGoogleAccounts.mockResolvedValue([acct()])
+    listProjects.mockRejectedValue(new MCPError('Access denied', undefined, true))
+    renderWithRouter(<GoogleDrivePanel />)
+    expect(await screen.findByText('me@example.com')).toBeInTheDocument()
   })
 
   it('renders accounts with no folders configured', async () => {
@@ -309,6 +317,55 @@ describe('GoogleDrivePanel - Browse & add', () => {
     expect(await screen.findByText('browse failed')).toBeInTheDocument()
   })
 
+  it('loads the rest of a folder past its first page', async () => {
+    browseGoogleDrive
+      .mockResolvedValueOnce({ folder_id: 'root', folder_name: 'My Drive', parent_id: null, items: [driveItem()], next_page_token: 'p2' })
+      .mockResolvedValueOnce({ folder_id: 'root', folder_name: 'My Drive', parent_id: null, items: [driveItem({ id: 'z1', name: 'Zebra' })], next_page_token: null })
+    const { user } = renderWithRouter(<GoogleDrivePanel />)
+    await screen.findByText('me@example.com')
+
+    await user.click(screen.getByRole('button', { name: 'Browse & add' }))
+    await screen.findByText('Folder One')
+    await user.click(screen.getByRole('button', { name: 'Load more' }))
+
+    expect(await screen.findByText('Zebra')).toBeInTheDocument()
+    expect(screen.getByText('Folder One')).toBeInTheDocument()
+    expect(browseGoogleDrive).toHaveBeenLastCalledWith(1, 'root', 'p2')
+    expect(screen.queryByRole('button', { name: 'Load more' })).not.toBeInTheDocument()
+  })
+
+  it('drops the previous folder\'s rows when a folder fails to load, and retries', async () => {
+    const { user } = renderWithRouter(<GoogleDrivePanel />)
+    await screen.findByText('me@example.com')
+    await user.click(screen.getByRole('button', { name: 'Browse & add' }))
+    await screen.findByText('Folder One')
+    browseGoogleDrive.mockRejectedValueOnce(new Error('browse failed'))
+
+    await user.click(screen.getByRole('button', { name: 'Open folder Folder One' }))
+    expect(await screen.findByText('browse failed')).toBeInTheDocument()
+    expect(screen.queryByRole('checkbox', { name: 'Folder One' })).not.toBeInTheDocument()
+    await user.click(screen.getByRole('button', { name: 'Retry' }))
+    expect(await screen.findByRole('checkbox', { name: 'Folder One' })).toBeInTheDocument()
+    expect(browseGoogleDrive).toHaveBeenLastCalledWith(1, 'f1')
+  })
+
+  it('ignores a folder\'s late answer once the user has moved on', async () => {
+    const { user } = renderWithRouter(<GoogleDrivePanel />)
+    await screen.findByText('me@example.com')
+    await user.click(screen.getByRole('button', { name: 'Browse & add' }))
+    await screen.findByText('Folder One')
+    let answer: (value: unknown) => void = () => {}
+    browseGoogleDrive.mockReturnValueOnce(new Promise(resolve => { answer = resolve }))
+
+    await user.click(screen.getByRole('button', { name: 'Open folder Folder One' }))
+    await user.click(within(screen.getByRole('navigation', { name: 'Folder path' })).getByRole('button', { name: 'My Drive' }))
+    await screen.findByText('Folder One')
+    answer({ folder_id: 'f1', folder_name: 'Folder One', parent_id: 'root', items: [driveItem({ id: 'late', name: 'Late child' })], next_page_token: null })
+
+    await waitFor(() => expect(browseGoogleDrive).toHaveBeenCalledTimes(3))
+    expect(screen.queryByText('Late child')).not.toBeInTheDocument()
+  })
+
   it('navigates into a subfolder via the arrow button', async () => {
     const { user } = renderWithRouter(<GoogleDrivePanel />)
     await screen.findByText('me@example.com')
@@ -341,10 +398,10 @@ describe('GoogleDrivePanel - Exclusions', () => {
     expect(screen.getByText('Excluded folders (1)')).toBeInTheDocument()
   })
 
-  it('names a previously excluded folder once browsing reaches it, and removes it', async () => {
-    browseGoogleDrive.mockResolvedValue({
-      folder_id: 'abc', folder_name: 'Docs', parent_id: null, items: [driveItem({ id: 'pre1', name: 'Old stuff' })], next_page_token: null,
-    })
+  it('names a previously excluded folder without browsing to it, and removes it', async () => {
+    browseGoogleDrive.mockImplementation(async (_account: number, folderId: string) => folderId === 'pre1'
+      ? { folder_id: 'pre1', folder_name: 'Old stuff', parent_id: 'deep', items: [], next_page_token: null }
+      : { folder_id: 'abc', folder_name: 'Docs', parent_id: null, items: [], next_page_token: null })
     const { user } = renderWithRouter(<GoogleDrivePanel />)
     await screen.findByText('Docs')
     await user.click(screen.getByRole('button', { name: 'Exclusions' }))

@@ -1,3 +1,5 @@
+import hashlib
+import json
 import logging
 import pathlib
 
@@ -13,6 +15,7 @@ from memory.common.content_processing import (
     create_task_result,
     process_content_item,
 )
+from memory.common.html_text import drop_raw_text_elements, strip_tags
 from memory.common.jobs import tracked_task
 from memory.parsers.html import process_images, convert_to_markdown
 
@@ -25,7 +28,10 @@ def convert_html_report(file_path: pathlib.Path) -> tuple[str, list[str]]:
     Returns:
         (markdown_content, image_paths) - the searchable text and extracted image paths.
     """
-    html_content = file_path.read_text(errors="replace")
+    html_content = drop_raw_text_elements(file_path.read_text(errors="replace"))
+    if len(html_content) > settings.MAX_REPORT_MARKUP_CHARS:
+        # Stored before uploads were capped: searchable text without building a tree.
+        return strip_tags(html_content), []
     soup = BeautifulSoup(html_content, "html.parser")
 
     image_dir = settings.REPORT_STORAGE_DIR / "images"
@@ -77,10 +83,11 @@ def sync_report(
     project_id: int | None = None,
     creator_id: int | None = None,
     existing_report_id: int | None = None,
-    allow_scripts: bool = False,
+    allow_scripts: bool | None = None,
     allowed_connect_urls: list[str] | None = None,
 ):
-    tags = tags or []
+    """Store the report at ``file_path``. Updating one, tags, allow_scripts and
+    allowed_connect_urls left as None keep their stored values."""
     # Reports are flat under REPORT_STORAGE_DIR: `.name` drops any
     # subdirectory in `file_path`. Both callers build it from a content hash
     # or a validated filename, so none is expected.
@@ -88,15 +95,21 @@ def sync_report(
     # Report.filename is FILE_STORAGE_DIR-relative (matches every other
     # SourceItem subtype). Reports always live directly under reports/.
     filename = paths.to_db_filename(settings.REPORT_STORAGE_DIR / basename)
-    logger.info(f"Syncing report {filename} (format={report_format})")
+    logger.info(f"Syncing a report (format={report_format})")
 
     file_bytes = report_bytes(file_path, content)
-    sha256 = create_content_hash(file_bytes)
+    # Another user's byte-identical report is a report of its own.
+    sha256 = create_content_hash(
+        json.dumps(["report", creator_id, hashlib.sha256(file_bytes).hexdigest()])
+    )
     mime_type = "text/html" if report_format == "html" else "application/pdf"
     actual_file = settings.REPORT_STORAGE_DIR / basename
 
     with make_session() as session:
         existing = check_content_exists(session, Report, sha256=sha256)
+        legacy = check_content_exists(session, Report, sha256=create_content_hash(file_bytes))
+        if existing is None and legacy is not None and legacy.creator_id == creator_id:
+            existing = legacy
         if existing:
             logger.info(f"Report already exists: {existing.id}")
             return create_task_result(existing, "already_exists")
@@ -122,27 +135,29 @@ def sync_report(
         else:
             logger.info("Updating existing report")
 
-        report.report_title = title  # type: ignore
-        report.report_format = report_format  # type: ignore
-        report.filename = filename  # type: ignore
-        report.embed_status = "RAW"  # type: ignore
-        report.sha256 = sha256  # type: ignore
-        report.size = len(file_bytes)  # type: ignore
-        report.allow_scripts = allow_scripts  # type: ignore
-        report.allowed_connect_urls = allowed_connect_urls  # type: ignore
+        report.report_title = title
+        report.report_format = report_format
+        report.filename = filename
+        report.embed_status = "RAW"
+        report.sha256 = sha256
+        report.size = len(file_bytes)
+        if allow_scripts is not None:
+            report.allow_scripts = allow_scripts
+        if allowed_connect_urls is not None:
+            report.allowed_connect_urls = allowed_connect_urls
 
         # Store processed markdown content and images for chunking
         # (same pattern as BlogPost: content = searchable markdown)
         if markdown_content:
-            report.content = markdown_content  # type: ignore
+            report.content = markdown_content
         if image_paths:
-            report.images = image_paths  # type: ignore
+            report.images = image_paths
 
-        if tags:
-            report.tags = tags  # type: ignore
+        if tags is not None:
+            report.tags = tags
         if project_id is not None:
-            report.project_id = project_id  # type: ignore
+            report.project_id = project_id
         if creator_id is not None and report.creator_id is None:
-            report.creator_id = creator_id  # type: ignore
+            report.creator_id = creator_id
 
         return process_content_item(report, session)

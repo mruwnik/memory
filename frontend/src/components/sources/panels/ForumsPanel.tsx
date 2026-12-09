@@ -1,6 +1,8 @@
 import { useCallback, useEffect, useState } from 'react'
 import { useAuth } from '@/hooks/useAuth'
+import { apiError } from '@/hooks/apiError'
 import { useSources, type ForumSettings, type ForumSummary } from '@/hooks/useSources'
+import { useSettings, type SettingsState } from '@/hooks/useSettings'
 import { Button, Card, Checkbox, DetailList, ErrorState, Field, FieldRow, FormActions, Input, LoadingState, NewTabLink, Notice, Section, Stat, StatGrid, useActionNotice } from '@/components/shared/ui'
 import { formatUserDate } from '@/utils/timezones'
 import { SyncScheduleFields, formatRelativeTime, numberValue } from '../shared'
@@ -41,7 +43,7 @@ const SettingsForm = ({ settings, onSaved }: { settings: ForumSettings; onSaved:
   const { updateForumSettings } = useSources()
   const [draft, setDraft] = useState<Draft>(settings)
   const [saving, setSaving] = useState(false)
-  const { run, notice } = useActionNotice()
+  const { run, notice } = useActionNotice({ floating: true })
   const tooOften = Number(draft.check_interval) < 60
   const set = <K extends keyof Draft>(key: K, value: Draft[K]) => setDraft(d => ({ ...d, [key]: value }))
 
@@ -80,10 +82,44 @@ const SettingsForm = ({ settings, onSaved }: { settings: ForumSettings; onSaved:
   )
 }
 
+const comicsOn = (state: SettingsState, failure: string) => {
+  if (!Array.isArray(state?.settings)) throw new Error(failure)
+  return state.settings.find(s => s.key === 'sync_comics')?.value === true
+}
+
+const ComicsSync = () => {
+  const { getSettings, updateSettings } = useSettings()
+  const [on, setOn] = useState<boolean | null>(null)
+  const [error, setError] = useState<string | null>(null)
+
+  useEffect(() => {
+    const failure = 'Failed to load the comics setting'
+    getSettings()
+      .then(state => setOn(comicsOn(state, failure)))
+      .catch(e => setError(e instanceof Error ? e.message : failure))
+  }, [getSettings])
+
+  const toggle = async (value: boolean) => {
+    setError(null)
+    try {
+      setOn(comicsOn(await updateSettings({ sync_comics: value }), 'Failed to save the comics setting'))
+    } catch (e) {
+      setError(e instanceof Error ? e.message : 'Failed to save the comics setting')
+    }
+  }
+
+  return (
+    <Card title="Comics" description="xkcd and SMBC, fetched once a day. Off unless turned on here.">
+      {error && <Notice tone="error">{error}</Notice>}
+      {on !== null && <Checkbox label="Sync xkcd and SMBC comics" checked={on} onChange={e => toggle(e.target.checked)} />}
+    </Card>
+  )
+}
+
 const ManualSync = () => {
   const { apiCall } = useAuth()
   const [syncing, setSyncing] = useState(false)
-  const { run, notice } = useActionNotice()
+  const { run, notice } = useActionNotice({ floating: true })
   const [minKarma, setMinKarma] = useState<number | ''>(10)
   const [limit, setLimit] = useState<number | ''>(50)
   const [maxItems, setMaxItems] = useState<number | ''>(1000)
@@ -101,10 +137,7 @@ const ManualSync = () => {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ since: sinceDate.toISOString(), min_karma: minKarma, limit, max_items: maxItems, af, tags: [] }),
       })
-      if (!response.ok) {
-        const data = await response.json()
-        throw new Error(data.detail || 'Sync failed')
-      }
+      if (!response.ok) throw await apiError(response, 'Sync failed')
     }, 'LessWrong sync started. Posts will be indexed in the background.')
     setSyncing(false)
   }
@@ -117,7 +150,7 @@ const ManualSync = () => {
             <Input type="number" value={daysBack} onChange={e => setDaysBack(numberValue(e.target.value))} required min={1} max={365} />
           </Field>
           <Field label="Min karma">
-            <Input type="number" value={minKarma} onChange={e => setMinKarma(numberValue(e.target.value))} required min={0} />
+            <Input type="number" value={minKarma} onChange={e => setMinKarma(numberValue(e.target.value))} required min={-100} />
           </Field>
           <Field label="Posts per request">
             <Input type="number" value={limit} onChange={e => setLimit(numberValue(e.target.value))} required min={1} max={100} />
@@ -184,6 +217,7 @@ export const ForumsPanel = () => {
       </Card>
       {isAdmin && <SettingsForm settings={summary.settings} onSaved={onSaved} />}
       {isAdmin && <ManualSync />}
+      {isAdmin && <ComicsSync />}
     </Section>
   )
 }

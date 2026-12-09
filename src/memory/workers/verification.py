@@ -19,9 +19,19 @@ from sqlalchemy import select
 
 from memory.common import settings
 from memory.common.content_processing import delete_chunk_vectors
-from memory.common.db.connection import DBSession
+from memory.common.db.connection import DBSession, released
+from memory.common.github import WORKER_MAX_RATE_LIMIT_WAIT, GithubClient, GithubCredentials
 from memory.common.db.models import GithubItem, MailMessage, SourceItem
 from memory.common.db.models.sources import EmailAccount, GithubRepo
+from memory.workers.email import (
+    MessageLocations,
+    get_folder_uids,
+    get_gmail_service,
+    gmail_gone_message_ids,
+    imap_connection,
+    locate_imap_messages,
+    message_id_search_term,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -71,24 +81,32 @@ def verify_gmail_messages(
 
 def verify_imap_messages(
     imap_uids: dict[str, set[str]],
+    locations: MessageLocations,
     items: Sequence[SourceItem],
 ) -> dict[int, VerificationResult]:
-    """Verify IMAP messages exist by checking folder UIDs."""
+    """Mail whose UID is still in its folder exists. Mail whose UID left it is
+    re-pointed where its Message-ID turns up, and missing only if it turned
+    up nowhere; with no Message-ID to look it up by it is kept."""
     results: dict[int, VerificationResult] = {}
 
     for item in items:
         msg = cast(MailMessage, item)
         remote_id = cast(str | None, msg.imap_uid)
         folder = cast(str, msg.folder) or "INBOX"
+        message_id = cast(str, msg.message_id)
 
-        if remote_id is None:
+        if remote_id is None or folder not in imap_uids or remote_id in imap_uids[folder]:
             results[item.id] = VerificationResult(item.id, exists=True)
-        elif folder not in imap_uids:
-            # Unknown folder - preserve item
+        elif location := locations.found.get(message_id):
+            msg.folder, msg.imap_uid = location
+            results[item.id] = VerificationResult(item.id, exists=True)
+        elif message_id in locations.gone:
+            results[item.id] = VerificationResult(item.id, exists=False)
+        elif locations.complete or not message_id_search_term(message_id):
             results[item.id] = VerificationResult(item.id, exists=True)
         else:
             results[item.id] = VerificationResult(
-                item.id, exists=remote_id in imap_uids[folder]
+                item.id, exists=True, error="Could not search every folder"
             )
 
     return results
@@ -100,12 +118,6 @@ def verify_emails(
     items: Sequence[SourceItem],
 ) -> dict[int, VerificationResult]:
     """Verify email messages exist in IMAP or Gmail."""
-    from memory.workers.email import (
-        get_folder_uids,
-        get_gmail_service,
-        gmail_gone_message_ids,
-        imap_connection,
-    )
 
     account = session.get(EmailAccount, account_id)
     if not account:
@@ -115,25 +127,34 @@ def verify_emails(
         }
 
     account_type = cast(str, account.account_type) or "imap"
+    mail = cast(Sequence[MailMessage], items)
 
+    # Listing and searching a big mailbox can outlast Postgres' idle-in-transaction
+    # timeout, so it runs outside one; re-points are applied after.
     try:
         if account_type == "gmail":
             service = get_gmail_service(account, session)
-            remote_ids = {
-                cast(str, msg.imap_uid)
-                for msg in cast(Sequence[MailMessage], items)
-                if msg.imap_uid is not None
+            remote_ids = {cast(str, msg.imap_uid) for msg in mail if msg.imap_uid is not None}
+            with released(session):
+                gone = gmail_gone_message_ids(service, remote_ids)
+            return verify_gmail_messages(gone, items)
+
+        folders = cast(list[str], account.folders) or ["INBOX"]
+        # Polymorphic rows load their mail columns lazily, which released() forbids
+        stored = [
+            (cast(str, msg.message_id), cast(str, msg.folder) or "INBOX", msg.imap_uid)
+            for msg in mail
+            if msg.imap_uid is not None
+        ]
+        with released(session), imap_connection(account) as conn:
+            imap_uids = {folder: get_folder_uids(conn, folder) for folder in folders}
+            moved = {
+                message_id
+                for message_id, folder, uid in stored
+                if (uids := imap_uids.get(folder)) is not None and uid not in uids
             }
-            return verify_gmail_messages(
-                gmail_gone_message_ids(service, remote_ids), items
-            )
-        else:
-            imap_uids: dict[str, set[str]] = {}
-            with imap_connection(account) as conn:
-                folders = cast(list[str], account.folders) or ["INBOX"]
-                for folder in folders:
-                    imap_uids[folder] = get_folder_uids(conn, folder)
-            return verify_imap_messages(imap_uids, items)
+            locations = locate_imap_messages(conn, moved)
+        return verify_imap_messages(imap_uids, locations, items)
 
     except Exception as e:
         logger.exception(f"Email verification failed for account {account_id}")
@@ -160,8 +181,6 @@ def verify_github_items(
     items: Sequence[SourceItem],
 ) -> dict[int, VerificationResult]:
     """Verify GitHub issues/PRs exist using batch API."""
-    from memory.common.github import GithubClient, GithubCredentials
-
     repo = session.get(GithubRepo, repo_id)
     if not repo:
         return {
@@ -202,14 +221,14 @@ def verify_github_items(
             installation_id=cast(int | None, account.installation_id),
             private_key=cast(str | None, account.private_key),
         )
-        client = GithubClient(credentials)
-
         owner = cast(str, repo.owner)
         name = cast(str, repo.name)
-
-        # Batch check all verifiable items in a single GraphQL query
         batch_items = [(number, kind) for _, number, kind in verifiable]
-        existence_map = client.items_exist(owner, name, batch_items)
+
+        # A rate limit can hold these for minutes; building an App client fetches a token.
+        with released(session):
+            client = GithubClient(credentials, max_rate_limit_wait=WORKER_MAX_RATE_LIMIT_WAIT)
+            existence_map = client.items_exist(owner, name, batch_items)
 
         for item, number, kind in verifiable:
             exists = existence_map.get((number, kind), False)
@@ -343,7 +362,9 @@ def process_verification_results(
             continue
 
         if result.error:
-            # API error - don't change failure count
+            # Not a miss, so the failure count stands; stamped all the same so a
+            # source that keeps erroring goes to the back instead of filling every batch.
+            item.last_verified_at = now
             stats.errors += 1
             continue
 

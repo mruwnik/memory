@@ -1,6 +1,5 @@
 """Self-service password reset by an emailed one-time link."""
 
-import hmac
 import logging
 from functools import cache
 from hashlib import sha256
@@ -15,6 +14,7 @@ from memory.common import settings
 from memory.common.access_control import has_admin_scope
 from memory.common.celery_app import SEND_NOTIFICATION
 from memory.common.celery_app import app as celery_app
+from memory.common.crypto import same_secret
 from memory.common.db.connection import get_session
 from memory.common.db.models import EmailAccount, HumanUser
 from memory.common.db.models.users import hash_password
@@ -95,7 +95,7 @@ def user_for_token(db: Session, token: str) -> HumanUser | None:
     user = db.query(HumanUser).filter_by(id=uid).with_for_update().first()
     if user is None or user.password_hash is None:
         return None
-    if not hmac.compare_digest(password_fingerprint(user), fingerprint):
+    if not same_secret(password_fingerprint(user), fingerprint):
         return None
     return user
 

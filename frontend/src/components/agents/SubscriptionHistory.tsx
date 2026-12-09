@@ -1,8 +1,8 @@
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import { Link } from 'react-router-dom'
 import { useAgents, type ItemDelivery, type RawDelivery, type Subscription, type TickDelivery } from '@/hooks/useAgents'
 import { formatUserDateTime } from '@/utils/timezones'
-import { Badge, LoadingState, Notice, Row, RowError, SubList } from '@/components/shared/ui'
+import { Badge, Button, LoadingState, Notice, Row, RowError, SubList } from '@/components/shared/ui'
 import { StatusBadge } from './StatusBadge'
 import { ago, deliveryLabel, deliveryTone } from './subscriptions'
 
@@ -70,19 +70,25 @@ export function SubscriptionHistory({ subscription }: { subscription: Subscripti
   const [waiting, setWaiting] = useState<(ItemDelivery | RawDelivery)[] | null>(null)
   const [ended, setEnded] = useState<(ItemDelivery | TickDelivery | RawDelivery)[] | null>(null)
   const [error, setError] = useState<string | null>(null)
+  const [limit, setLimit] = useState(HISTORY)
+  // Bumped by every load, so an older one landing late can't overwrite a newer one.
+  const generation = useRef(0)
   // Filter and webhook subscriptions have waiting deliveries; schedules have ticks.
   const filter = subscription.kind !== 'cron'
   const rawSource = subscription.kind === 'raw' ? subscription.config.raw.source : ''
 
   const load = useCallback(() => {
+    const mine = ++generation.current
+    const current = () => mine === generation.current
     setError(null)
     const pending = filter
-      ? fetchSubscription(subscription.id, { pending: true, limit: HISTORY }).then(r => setWaiting(r.deliveries as (ItemDelivery | RawDelivery)[]))
+      ? fetchSubscription(subscription.id, { pending: true, limit: HISTORY })
+        .then(r => { if (current()) setWaiting(r.deliveries as (ItemDelivery | RawDelivery)[]) })
       : Promise.resolve(setWaiting([]))
-    const history = fetchSubscription(subscription.id, filter ? { pending: false, limit: HISTORY } : { limit: HISTORY })
-      .then(r => setEnded(r.deliveries))
-    return Promise.all([pending, history]).catch(e => setError(e.message))
-  }, [fetchSubscription, subscription.id, filter])
+    const history = fetchSubscription(subscription.id, filter ? { pending: false, limit } : { limit })
+      .then(r => { if (current()) setEnded(r.deliveries) })
+    return Promise.all([pending, history]).catch(e => { if (current()) setError(e.message) })
+  }, [fetchSubscription, subscription.id, filter, limit])
   // The page reloads the subscription after each action and refresh; its history follows when that changed it.
   const activity = JSON.stringify(subscription.activity)
   useEffect(() => { load() }, [load, activity])
@@ -100,7 +106,8 @@ export function SubscriptionHistory({ subscription }: { subscription: Subscripti
             : <ItemRow key={`${d.item_id}-${d.created_at}`} d={d} />)}
         </SubList>
       )}
-      <SubList title={filter ? 'Recent deliveries' : 'Recent ticks'} empty={ended.length === 0 && 'Nothing delivered yet.'}>
+      <SubList title={filter ? 'Recent deliveries' : 'Recent ticks'} empty={ended.length === 0 && 'Nothing delivered yet.'}
+        footer={ended.length >= limit && <Button size="sm" onClick={() => setLimit(n => n + HISTORY)}>Show older</Button>}>
         {ended.map(d => 'event_id' in d
           ? <TickRow key={d.event_id} t={d} />
           : 'raw_event_id' in d

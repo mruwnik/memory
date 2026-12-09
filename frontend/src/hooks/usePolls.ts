@@ -21,6 +21,9 @@ export interface Poll {
   datetime_start: string  // UTC ISO datetime
   datetime_end: string    // UTC ISO datetime
   slot_duration_minutes: number
+  window_timezone: string | null
+  window_start_hour: number | null
+  window_end_hour: number | null  // 24 = midnight at the end of the day
   response_count: number
   created_at: string
   closes_at: string | null
@@ -53,6 +56,9 @@ export interface CreatePollRequest {
   datetime_start: string  // UTC ISO datetime
   datetime_end: string    // UTC ISO datetime
   slot_duration?: 15 | 30 | 60
+  window_timezone?: string
+  window_start_hour?: number
+  window_end_hour?: number
   closes_at?: string
 }
 
@@ -63,6 +69,9 @@ export interface UpdatePollRequest {
   datetime_start?: string
   datetime_end?: string
   slot_duration?: 15 | 30 | 60
+  window_timezone?: string
+  window_start_hour?: number
+  window_end_hour?: number
   closes_at?: string
   status?: PollStatus
   finalized_time?: string
@@ -122,6 +131,9 @@ export const usePolls = () => {
       datetime_start: data.datetime_start,
       datetime_end: data.datetime_end,
       slot_duration: data.slot_duration,
+      window_timezone: data.window_timezone,
+      window_start_hour: data.window_start_hour,
+      window_end_hour: data.window_end_hour,
       closes_at: data.closes_at,
     })
   }, [mcpCall])
@@ -129,10 +141,6 @@ export const usePolls = () => {
   const listPolls = useCallback(async (status?: PollStatus): Promise<Poll[]> => {
     const result = await mcpCall<{ polls: Poll[] }>('polling_list_polls', { status })
     return result?.polls || []
-  }, [mcpCall])
-
-  const getPoll = useCallback(async (pollId: number): Promise<PollResults> => {
-    return mcpCall<PollResults>('polling_fetch', { poll_id: pollId })
   }, [mcpCall])
 
   const updatePoll = useCallback(async (data: UpdatePollRequest): Promise<Poll> => {
@@ -170,7 +178,6 @@ export const usePolls = () => {
   return {
     createPoll,
     listPolls,
-    getPoll,
     updatePoll,
     cancelPoll,
     finalizePoll,
