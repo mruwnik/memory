@@ -25,6 +25,7 @@ from memory.common.access_control import has_admin_scope
 from memory.common.db.models import (
     AgentDefinition,
     AgentRun,
+    BlogPost,
     Event,
     HumanUser,
     InstanceSetting,
@@ -34,6 +35,7 @@ from memory.common.db.models import (
     Subscription,
 )
 from memory.common.db.models.events import TIMER
+from tests.conftest import unique_sha256
 from tests.memory.api.MCP.test_mcp_gate import call, result, rpc
 
 
@@ -324,18 +326,19 @@ def test_a_capped_client_lists_only_runs_within_its_scopes(db_session, mcp_clien
 
 
 @pytest.mark.parametrize("issue", [code_issued, refresh_issued])
-@pytest.mark.parametrize("tool", ["agent_wait", "agent_star", "agent_cancel"])
+@pytest.mark.parametrize(
+    "tool, extra", [("agent_wait", {}), ("agent_star", {"starred": True}), ("agent_cancel", {})]
+)
 @pytest.mark.parametrize("name, readable", [("wide", False), ("queued", False), ("narrow", True)])
 def test_a_capped_client_reads_only_runs_within_its_scopes(
-    db_session, mcp_client, issue, tool, name, readable
+    db_session, mcp_client, issue, tool, extra, name, readable
 ):
     user = make_user(db_session, ["*"])
     make_client(db_session, ["read", "agents"])
     run = make_run(db_session, user, RUN_SCOPES[name])
     token = issue(db_session, user)
-    arguments = {"run_id": run.id} | ({"starred": True} if tool == "agent_star" else {})
 
-    text, is_error = call(mcp_client, token, tool, arguments)
+    text, is_error = call(mcp_client, token, tool, {"run_id": run.id} | extra)
 
     assert is_error == (not readable)
     assert (f"unknown run {run.id}" in text) == (not readable)
@@ -422,3 +425,69 @@ def test_a_capped_client_cannot_change_an_agent_that_runs_unattended(
     )
 
     assert ("access is limited" in text) == refused
+
+
+def queue_subscription(db, user) -> Subscription:
+    subscription = Subscription(
+        user_id=user.id,
+        name="q",
+        kind="ingest",
+        handler={"queue": "q"},
+        config={"filter": {"tags_any": ["ai"]}},
+    )
+    db.add(subscription)
+    db.commit()
+    return subscription
+
+
+def blog_post(db, creator: HumanUser | None) -> BlogPost:
+    item = BlogPost(
+        sha256=unique_sha256("p"), modality="blog", content="x", tags=["ai"], creator_id=creator and creator.id
+    )
+    db.add(item)
+    db.commit()
+    return item
+
+
+@pytest.mark.parametrize("issue", [code_issued, refresh_issued])
+@pytest.mark.parametrize(
+    "tool, arguments, refused",
+    [
+        ("subscription_list_all", lambda sub, item: {}, False),
+        ("subscription_upsert", lambda sub, item: {"subscription_id": sub, "enabled": False}, False),
+        ("subscription_test", lambda sub, item: {"subscription_id": sub, "item_id": item}, False),
+        ("subscription_delete", lambda sub, item: {"subscription_id": sub}, False),
+        # Changing what it does leaves work behind, which still needs a client that isn't limited.
+        ("subscription_upsert", lambda sub, item: {"subscription_id": sub, "max_per_hour": 5}, True),
+    ],
+)
+def test_a_capped_client_can_still_see_and_stop_its_subscriptions(
+    db_session, mcp_client, issue, tool, arguments, refused
+):
+    user = make_user(db_session, ["*"])
+    make_client(db_session, ["read", "agents", "schedule", "schedule:write"])
+    subscription = queue_subscription(db_session, user)
+    item = blog_post(db_session, user)
+    token = issue(db_session, user)
+
+    text, is_error = call(mcp_client, token, tool, arguments(subscription.id, item.id))
+
+    assert is_error == refused
+    assert ("access is limited" in text) == refused
+
+
+@pytest.mark.parametrize("issue", [code_issued, refresh_issued])
+@pytest.mark.parametrize("granted, readable", [(["read", "agents"], False), (["*"], True)])
+def test_a_capped_client_dry_runs_only_items_it_can_read(db_session, mcp_client, issue, granted, readable):
+    user = make_user(db_session, ["*"])
+    make_client(db_session, granted)
+    subscription = queue_subscription(db_session, user)
+    # Filed in no project: only a superadmin reads it.
+    item = blog_post(db_session, None)
+    token = issue(db_session, user)
+
+    text, is_error = call(
+        mcp_client, token, "subscription_test", {"subscription_id": subscription.id, "item_id": item.id}
+    )
+
+    assert (f"unknown item {item.id}" in text) == (not readable)

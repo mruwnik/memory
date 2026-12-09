@@ -49,7 +49,7 @@ from memory.agents.subscriptions import (
     send_due,
     within_reach,
 )
-from memory.api.auth import token_api_key
+from memory.api.auth import credential_user, lookup_principal, token_api_key
 from memory.api.MCP.access import get_mcp_current_user
 from memory.api.MCP.servers.agent import (
     caller,
@@ -110,6 +110,13 @@ def reads_filters(scopes: set[str]) -> bool:
     """Filter subscriptions say what is read and who works on it: schedule keys see
     only cron subscriptions."""
     return bool({SCOPE_ADMIN, SCOPE_AGENTS} & scopes) or {SCOPE_AGENTS_WORK, SCOPE_READ} <= scopes
+
+
+def caller_key(db: DBSession, token: str) -> APIKey | None:
+    """The API key the caller acts through, for calls that only read or stop work:
+    unlike token_api_key, it doesn't refuse an OAuth client limited below its user."""
+    principal = lookup_principal(token, db, record_use=False)
+    return principal and principal.api_key_record
 
 
 def check_binding(bound_key_id: int | None, key: APIKey | None) -> None:
@@ -571,7 +578,7 @@ async def save(
     token, scopes = caller_token()
     shaping = dict(max_per_hour=max_per_hour, backlog_max=backlog_max, coalesce=coalesce, order_by=order_by)
     with make_session() as db:
-        key = token_api_key(token, db)
+        key = caller_key(db, token)
         if create_only and subscription_id is not None:
             raise ValueError("create_only creates: leave out subscription_id")
         existing = find(db, user_id, subscription_id, name)
@@ -589,6 +596,7 @@ async def save(
             existing.enabled, existing.next_at = False, None
             db.flush()
             return shown(existing)
+        token_api_key(token, db)
         if existing is not None:
             check_binding(existing.api_key_id, key)
             kind = existing.kind
@@ -723,7 +731,7 @@ async def list_all(
             timers = [t for t in timers if (t.handler or {}).get("agent") == definition_id]
             fired = [t for t in fired if (t.handler or {}).get("agent") == definition_id]
         subscriptions = list(db.scalars(query.order_by(Subscription.id)))
-        activity = subscription_activity(db, subscriptions, token_api_key(caller_token()[0], db))
+        activity = subscription_activity(db, subscriptions, caller_key(db, caller_token()[0]))
         listed = {
             "subscriptions": [shown(t) | activity[t.id] for t in subscriptions],
             "timers": [timer_payload(t) for t in timers],
@@ -924,10 +932,15 @@ def try_item(
     handler: dict[str, Any] | None,
 ) -> dict:
     with make_session() as db:
-        key = token_api_key(token, db)
+        principal = lookup_principal(token, db, record_use=False)
+        if principal is None:
+            raise ValueError("Not authenticated")
+        key = principal.api_key_record
+        # Read as the caller's credential, which an OAuth client may limit below its user.
+        reader = credential_user(principal.user, key, principal.client)
         subscription = tried(db, user_id, key, subscription_id, source, handler)
         item = db.get(SourceItem, item_id)
-        if item is None or not accessible_ids(db, db.get_one(User, user_id), key, [item_id]):
+        if item is None or not accessible_ids(db, reader, key, [item_id]):
             raise ValueError(f"unknown item {item_id}")
         failed = dry_run(db, subscription, item)
         delivered = subscription.id in item_claims(db, item_id)
@@ -955,7 +968,7 @@ async def delete(subscription_id: int | None = None, timer_id: int | None = None
 def delete_or_cancel(subscription_id: int | None, timer_id: int | None, user_id: int, token: str) -> dict:
     what = f"subscription {subscription_id}" if subscription_id is not None else f"timer {timer_id}"
     with make_session() as db, busy_after_lock_timeout(db, what):
-        key = token_api_key(token, db)
+        key = caller_key(db, token)
         if subscription_id is not None:
             subscription = owned(db, subscription_id, user_id)
             check_binding(subscription.api_key_id, key)
