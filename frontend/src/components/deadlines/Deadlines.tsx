@@ -23,10 +23,17 @@ const toForm = (d: Deadline): DeadlineForm => ({
   title: d.title, date: d.date, priority: d.priority ?? '', description: d.description ?? '', tags: d.tags,
 })
 
-const longDate = (date: string) => {
+const localDay = (date: string) => {
   const [y, m, d] = date.split('-').map(Number)
-  return new Date(y, m - 1, d).toLocaleDateString('en-US', { weekday: 'short', month: 'short', day: 'numeric', year: 'numeric' })
+  return new Date(y, m - 1, d)
 }
+
+const daysUntil = (date: string) => {
+  const now = new Date()
+  return Math.round((localDay(date).getTime() - new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime()) / 86400000)
+}
+
+const longDate = (date: string) => localDay(date).toLocaleDateString('en-US', { weekday: 'short', month: 'short', day: 'numeric', year: 'numeric' })
 
 const DeadlineModal = ({ deadline, onSave, onClose }: {
   deadline: Deadline | null
@@ -110,7 +117,8 @@ const Attachments = ({ deadline, canWrite, onDetached }: { deadline: Deadline; c
       {expanded && items === null && <li><LoadingState message="Loading items..." /></li>}
       {expanded && items?.map(item => (
         <Row key={item.id} compact title={item.title || `Item ${item.id}`} badges={<Badge>{item.modality}</Badge>}
-          actions={canWrite && <Button size="sm" onClick={() => detach(item)}>Detach</Button>} />
+          actions={canWrite && <ConfirmButton variant="secondary" confirm={`Detach "${item.title || `Item ${item.id}`}"? The item itself is kept.`}
+            onConfirm={() => detach(item)}>Detach</ConfirmButton>} />
       ))}
     </SubList>
   )
@@ -142,9 +150,15 @@ const Deadlines = () => {
 
   useEffect(() => { load() }, [load])
 
+  // Widen the view to the saved date, so a deadline doesn't seem to vanish on save.
   const save = async (form: DeadlineForm) => {
     await (editing === 'new' || editing === null ? createDeadline(form) : updateDeadline(editing, form))
     setEditing(null)
+    const days = daysUntil(form.date)
+    if (days < 0) setIncludePast(true)
+    const covering = RANGES.find(r => days <= Number(r.value))
+    if (covering && Number(covering.value) > Number(range)) setRange(covering.value)
+    if (!covering) run(async () => {}, `Saved "${form.title}". It is more than a year away, so it isn't listed yet.`)
     load()
   }
 

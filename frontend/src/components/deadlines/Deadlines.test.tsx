@@ -58,6 +58,27 @@ describe('Deadlines page', () => {
     expect(screen.queryByRole('button', { name: 'Delete' })).not.toBeInTheDocument()
   })
 
+  it.each([
+    ['a date past the window', 200, 'Next year', false],
+    ['a past date', -3, 'Next 3 months', true],
+  ])('widens the view to show a deadline saved with %s', async (_, offset, range, past) => {
+    const user = userEvent.setup()
+    const day = new Date()
+    day.setDate(day.getDate() + offset)
+    const iso = `${day.getFullYear()}-${String(day.getMonth() + 1).padStart(2, '0')}-${String(day.getDate()).padStart(2, '0')}`
+    listDeadlines.mockResolvedValue([makeDeadline()])
+    renderWithRouter(<Deadlines />)
+    await user.click(await screen.findByRole('button', { name: 'Edit' }))
+
+    const date = within(screen.getByRole('dialog')).getByLabelText(/Date/)
+    await user.clear(date)
+    await user.type(date, iso)
+    await user.click(screen.getByRole('button', { name: 'Save' }))
+
+    await waitFor(() => expect(screen.getByRole('button', { name: range })).toHaveAttribute('aria-pressed', 'true'))
+    expect((screen.getByRole('checkbox', { name: 'Include past' }) as HTMLInputElement).checked).toBe(past)
+  })
+
   it('creates a deadline from the form', async () => {
     const user = userEvent.setup()
     renderWithRouter(<Deadlines />)
@@ -83,6 +104,7 @@ describe('Deadlines page', () => {
     await user.click(await screen.findByRole('button', { name: /1 attached item/ }))
     expect(await screen.findByText('brief.pdf')).toBeInTheDocument()
     await user.click(screen.getByRole('button', { name: 'Detach' }))
+    await user.click(within(screen.getByRole('dialog')).getByRole('button', { name: 'Detach' }))
 
     await waitFor(() => expect(detachItem).toHaveBeenCalledWith(1, 3))
   })
