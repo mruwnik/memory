@@ -20,7 +20,7 @@ Changes on master collect under `## Unreleased` at the top, in the same
 sections. Cutting a release renames it to `## vX.Y.Z (YYYY-MM-DD)` and starts
 a new, empty `## Unreleased` above it.
 
-## Unreleased
+## v0.7.3 (2026-12-10)
 
 ### Changes
 - Fireflies rate limits no longer cut a sync or Full rescan short: the client waits out short limits and repeats the request, and longer ones are retried by the task instead of ending it as succeeded.
