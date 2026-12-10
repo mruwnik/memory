@@ -20,6 +20,7 @@ Empirically verified behaviors:
 from __future__ import annotations
 
 import logging
+import time
 from collections.abc import Iterable
 from datetime import datetime
 from typing import Any
@@ -30,6 +31,11 @@ logger = logging.getLogger(__name__)
 
 
 FIREFLIES_GRAPHQL_URL = "https://api.fireflies.ai/graphql"
+
+# A rate limit shorter than this is waited out in place so a long walk keeps
+# its progress; longer ones are raised as retryable for the task's backoff.
+RATE_LIMIT_MAX_WAIT_SECONDS = 120
+RATE_LIMIT_ATTEMPTS = 4
 
 # Default page size. Fireflies' rate limit is generous (50/30s) but each
 # transcript fetch returns a sizable payload, so 50 keeps individual responses
@@ -106,10 +112,29 @@ class FirefliesError(Exception):
         *,
         status_code: int | None = None,
         retryable: bool = False,
+        retry_after: float | None = None,
     ) -> None:
         super().__init__(message)
+        self.retry_after = retry_after
         self.status_code = status_code
         self.retryable = retryable
+
+
+def _header_retry_after(response: httpx.Response) -> float | None:
+    try:
+        return float(response.headers["Retry-After"])
+    except (KeyError, ValueError):
+        return None
+
+
+def _graphql_retry_after(error: dict) -> float | None:
+    """Seconds until `extensions.metadata.retryAfter`, an epoch in ms."""
+    retry_at_ms = ((error.get("extensions") or {}).get("metadata") or {}).get(
+        "retryAfter"
+    )
+    if not isinstance(retry_at_ms, (int, float)):
+        return None
+    return max(retry_at_ms / 1000 - time.time(), 0) + 1
 
 
 class FirefliesClient:
@@ -124,9 +149,26 @@ class FirefliesClient:
     def _post(self, query: str, variables: dict[str, Any] | None = None) -> dict:
         """Issue a GraphQL POST and return the `data` payload.
 
-        Raises FirefliesError on transport or GraphQL errors so callers can
-        record sync_error on the TranscriptAccount and back off.
+        Rate limits that clear within RATE_LIMIT_MAX_WAIT_SECONDS are slept
+        through and repeated; any other failure raises FirefliesError so
+        callers can record sync_error on the TranscriptAccount and back off.
         """
+        for attempt in range(RATE_LIMIT_ATTEMPTS):
+            try:
+                return self._post_once(query, variables)
+            except FirefliesError as exc:
+                wait = exc.retry_after
+                if (
+                    wait is None
+                    or wait > RATE_LIMIT_MAX_WAIT_SECONDS
+                    or attempt == RATE_LIMIT_ATTEMPTS - 1
+                ):
+                    raise
+                logger.info(f"Fireflies rate limited, waiting {wait:.0f}s")
+                time.sleep(wait)
+        raise AssertionError("unreachable")
+
+    def _post_once(self, query: str, variables: dict[str, Any] | None) -> dict:
         headers = {
             "Authorization": f"Bearer {self._api_key}",
             "Content-Type": "application/json",
@@ -153,18 +195,25 @@ class FirefliesClient:
 
         if response.status_code != 200:
             # 5xx are transient (retry), 4xx are persistent (auth/bad query).
-            retryable = response.status_code >= 500
+            retryable = response.status_code >= 500 or response.status_code == 429
             raise FirefliesError(
                 f"Fireflies returned HTTP {response.status_code}: {response.text[:500]}",
                 status_code=response.status_code,
                 retryable=retryable,
+                retry_after=_header_retry_after(response)
+                if response.status_code == 429
+                else None,
             )
 
         body = response.json()
-        if body.get("errors"):
-            # GraphQL-level errors (bad query, auth) — not retryable.
+        if errors := body.get("errors"):
+            # Rate limits come back as HTTP 200; other GraphQL errors (bad
+            # query, auth) are persistent.
+            limited = [e for e in errors if e.get("code") == "too_many_requests"]
             raise FirefliesError(
-                f"Fireflies GraphQL errors: {body['errors']}", retryable=False
+                f"Fireflies GraphQL errors: {errors}",
+                retryable=bool(limited),
+                retry_after=_graphql_retry_after(limited[0]) if limited else None,
             )
 
         return body.get("data", {})

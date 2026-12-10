@@ -6,6 +6,8 @@ from unittest.mock import patch
 import httpx
 import pytest
 
+from memory.parsers import fireflies
+
 from memory.parsers.fireflies import (
     FirefliesClient,
     FirefliesError,
@@ -153,10 +155,11 @@ def test_build_meeting_kwargs_handles_missing_duration():
 
 
 class _FakeResponse:
-    def __init__(self, status_code: int, body: dict):
+    def __init__(self, status_code: int, body: dict, headers: dict | None = None):
         self.status_code = status_code
         self._body = body
         self.text = str(body)
+        self.headers = headers or {}
 
     def json(self) -> dict:
         return self._body
@@ -259,3 +262,93 @@ def test_client_wraps_transport_errors():
         with pytest.raises(FirefliesError, match="Fireflies request failed") as excinfo:
             client.list_transcripts()
     assert excinfo.value.retryable is True
+
+
+def _rate_limit_body(retry_at_ms: int) -> dict:
+    return {
+        "errors": [
+            {
+                "message": "Too many requests.",
+                "code": "too_many_requests",
+                "extensions": {
+                    "code": "too_many_requests",
+                    "status": 429,
+                    "metadata": {"retryAfter": retry_at_ms},
+                },
+            }
+        ]
+    }
+
+
+def _sequence_post(responses):
+    calls = []
+
+    def _post(url, json=None, headers=None, timeout=None):
+        calls.append(json)
+        return responses[min(len(calls), len(responses)) - 1]
+
+    return _post, calls
+
+
+NOW = 1_800_000_000.0
+OK = _FakeResponse(200, {"data": {"transcripts": []}})
+
+
+@pytest.mark.parametrize(
+    "limited",
+    [
+        _FakeResponse(200, _rate_limit_body(int((NOW + 20) * 1000))),
+        _FakeResponse(429, {}, headers={"Retry-After": "20"}),
+    ],
+)
+def test_client_waits_out_short_rate_limit_and_repeats(limited):
+    post, calls = _sequence_post([limited, OK])
+    with (
+        patch.object(httpx, "post", post),
+        patch.object(fireflies.time, "time", return_value=NOW),
+        patch.object(fireflies.time, "sleep") as sleep,
+    ):
+        assert FirefliesClient("k").list_transcripts() == []
+
+    assert len(calls) == 2
+    sleep.assert_called_once_with(pytest.approx(20, abs=1.5))
+
+
+@pytest.mark.parametrize(
+    "limited",
+    [
+        _FakeResponse(200, _rate_limit_body(int((NOW + 3600) * 1000))),
+        _FakeResponse(429, {}, headers={"Retry-After": "3600"}),
+        _FakeResponse(429, {}),
+    ],
+    ids=["graphql-long", "http-long", "http-no-header"],
+)
+def test_client_raises_retryable_when_rate_limit_wait_is_long_or_unknown(limited):
+    post, calls = _sequence_post([limited])
+    with (
+        patch.object(httpx, "post", post),
+        patch.object(fireflies.time, "time", return_value=NOW),
+        patch.object(fireflies.time, "sleep") as sleep,
+    ):
+        with pytest.raises(FirefliesError) as excinfo:
+            FirefliesClient("k").list_transcripts()
+
+    assert excinfo.value.retryable is True
+    assert len(calls) == 1
+    sleep.assert_not_called()
+
+
+def test_client_gives_up_after_repeated_rate_limits():
+    limited = _FakeResponse(200, _rate_limit_body(int((NOW + 10) * 1000)))
+    post, calls = _sequence_post([limited])
+    with (
+        patch.object(httpx, "post", post),
+        patch.object(fireflies.time, "time", return_value=NOW),
+        patch.object(fireflies.time, "sleep") as sleep,
+    ):
+        with pytest.raises(FirefliesError) as excinfo:
+            FirefliesClient("k").list_transcripts()
+
+    assert excinfo.value.retryable is True
+    assert len(calls) == fireflies.RATE_LIMIT_ATTEMPTS
+    assert sleep.call_count == fireflies.RATE_LIMIT_ATTEMPTS - 1
