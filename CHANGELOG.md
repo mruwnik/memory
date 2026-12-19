@@ -20,6 +20,27 @@ Changes on master collect under `## Unreleased` at the top, in the same
 sections. Cutting a release renames it to `## vX.Y.Z (YYYY-MM-DD)` and starts
 a new, empty `## Unreleased` above it.
 
+## Unreleased
+
+### Changes
+- Telemetry ingest stores OTLP traces as `span` events, so a Claude Console telemetry destination pointed at `https://<host>/telemetry` (header `Authorization: Bearer <write-scope key>`) records its spans. Prompt, reply and tool content in "full content" exports is dropped, and redelivered spans are stored once.
+- `/telemetry/v1/*` accepts OTLP protobuf as well as JSON, and gzip-encoded bodies. An unsupported Content-Type or Content-Encoding now gets a 415, and an undecodable body a 400, where both used to be accepted and silently dropped.
+
+### Required env vars
+None
+
+### Manual steps
+None
+
+### Other changes for operators
+- `MAX_TELEMETRY_PAYLOAD_BYTES` also caps a gzip body's decompressed size.
+
+### Migrations
+- `20270119_telemetry_span_dedupe`: a unique partial index on `telemetry_events`. Building it scans the table and blocks telemetry inserts until it finishes; seconds unless the table holds tens of millions of rows.
+
+### Post-deploy commands
+None
+
 ## v0.7.3 (2026-12-10)
 
 ### Changes

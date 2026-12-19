@@ -479,9 +479,10 @@ USAGE_RETENTION_DAYS = int(os.getenv("USAGE_RETENTION_DAYS", 365))
 AUDIT_RETENTION_DAYS = int(os.getenv("AUDIT_RETENTION_DAYS", 730))
 
 # Maximum allowed body size for `/telemetry/ingest` and the OTLP
-# fan-out routes (`/v1/metrics`, `/v1/logs`, `/v1/traces`). The handler
-# buffers the body in API memory and runs `parse_otlp_json` against it
-# synchronously, so an unbounded read is a single-request OOM vector.
+# fan-out routes (`/v1/metrics`, `/v1/logs`, `/v1/traces`), applied both
+# to the body as sent and after gzip decompression. The handler buffers
+# and parses the body in API memory, so an unbounded read is a
+# single-request OOM vector.
 # Default 5 MiB — well above any sane batch from an
 # in-process OTLP exporter.
 MAX_TELEMETRY_PAYLOAD_BYTES = int(

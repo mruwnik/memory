@@ -1,23 +1,23 @@
 """
 OpenTelemetry parsing and telemetry data handling.
 
-Parses OTLP JSON format (metrics and logs) from telemetry exports.
+Parses OTLP data (metrics, logs and spans) in its JSON shape; protobuf bodies
+are converted to that shape before they get here.
 """
 
 from __future__ import annotations
 
 import hashlib
 import json
-import logging
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any
 
+from sqlalchemy.dialects.postgresql import insert
+
 from memory.common.audit import AUDIT_ACTIONS
 from memory.common.db.connection import make_session
 from memory.common.db.models import APIKey, TelemetryEvent
-
-logger = logging.getLogger(__name__)
 
 
 @dataclass
@@ -25,7 +25,7 @@ class ParsedTelemetryEvent:
     """A parsed telemetry event from OTLP data."""
 
     timestamp: datetime
-    event_type: str  # 'metric' or 'log'
+    event_type: str  # 'metric', 'log' or 'span'
     name: str
     value: float | None = None
     session_id: str | None = None
@@ -145,6 +145,66 @@ def parse_log_record(
     )
 
 
+# Prompt, reply and tool content in "full content" exports. The table holds usage
+# metrics, not conversations.
+SPAN_CONTENT_ATTRIBUTES = frozenset(
+    {
+        "gen_ai.system_instructions",
+        "gen_ai.input.messages",
+        "gen_ai.output.messages",
+        "gen_ai.request.stop_sequences",
+        "gen_ai.tool.call.arguments",
+        "anthropic.tool_result.content",
+    }
+)
+SPAN_KINDS = {0: "unspecified", 1: "internal", 2: "server", 3: "client", 4: "producer", 5: "consumer"}
+SPAN_STATUS_CODES = {0: "unset", 1: "ok", 2: "error"}
+# Width of TelemetryEvent's string columns; a longer value fails the whole batch insert.
+COLUMN_WIDTH = 100
+
+
+def clip(value: Any) -> str | None:
+    return str(value)[:COLUMN_WIDTH] if value else None
+
+
+def parse_span(span: dict, resource_attrs: dict, scope_name: str | None) -> ParsedTelemetryEvent:
+    attrs = {
+        k: v
+        for k, v in {**resource_attrs, **extract_otlp_attributes(span)}.items()
+        if k not in SPAN_CONTENT_ATTRIBUTES
+    }
+    status = span.get("status") or {}
+    start, end = span.get("startTimeUnixNano"), span.get("endTimeUnixNano")
+    return ParsedTelemetryEvent(
+        timestamp=parse_otlp_timestamp(start),
+        event_type="span",
+        name=clip(span.get("name")) or "unknown",
+        value=(int(end) - int(start)) / 1_000_000 if start and end else None,
+        session_id=clip(attrs.get("anthropic.session.id") or attrs.get("gen_ai.conversation.id")),
+        source=clip(attrs.get("gen_ai.response.model") or attrs.get("gen_ai.request.model")),
+        tool_name=clip(attrs.get("gen_ai.tool.name")),
+        attributes={
+            **attrs,
+            "trace_id": span.get("traceId"),
+            "span_id": span.get("spanId"),
+            "parent_span_id": span.get("parentSpanId") or None,
+            "kind": SPAN_KINDS.get(span.get("kind", 0)),
+            "status_code": SPAN_STATUS_CODES.get(status.get("code", 0)),
+            "status_message": status.get("message"),
+            "scope": scope_name,
+        },
+    )
+
+
+def parse_resource_spans(resource_span: dict) -> list[ParsedTelemetryEvent]:
+    resource_attrs = extract_otlp_attributes(resource_span.get("resource", {}))
+    return [
+        parse_span(span, resource_attrs, scope_span.get("scope", {}).get("name"))
+        for scope_span in resource_span.get("scopeSpans", [])
+        for span in scope_span.get("spans", [])
+    ]
+
+
 def parse_resource_metrics(resource_metric: dict) -> list[ParsedTelemetryEvent]:
     """Parse metrics from a single resource block."""
     events: list[ParsedTelemetryEvent] = []
@@ -184,7 +244,7 @@ def parse_resource_logs(resource_log: dict) -> list[ParsedTelemetryEvent]:
 
 def parse_otlp_json(data: bytes | str) -> list[ParsedTelemetryEvent]:
     """
-    Parse OTLP JSON format (both metrics and logs).
+    Parse an OTLP JSON body. Raises ValueError if it isn't a JSON object.
 
     OTLP JSON structure for metrics:
     {
@@ -212,26 +272,25 @@ def parse_otlp_json(data: bytes | str) -> list[ParsedTelemetryEvent]:
             }]
         }]
     }
+
+
+    Spans arrive as resourceSpans → scopeSpans → spans, with hex ids.
     """
-    if isinstance(data, bytes):
-        data = data.decode("utf-8")
+    payload = json.loads(data)
+    if not isinstance(payload, dict):
+        raise ValueError("OTLP JSON body must be an object")
+    return parse_otlp_payload(payload)
 
-    try:
-        payload = json.loads(data)
-    except json.JSONDecodeError:
-        logger.exception("Failed to parse OTLP JSON")
-        return []
 
+def parse_otlp_payload(payload: dict) -> list[ParsedTelemetryEvent]:
+    """Parse an OTLP export request in its JSON shape."""
     events: list[ParsedTelemetryEvent] = []
-
-    # Handle metrics
     for resource_metric in payload.get("resourceMetrics", []):
         events.extend(parse_resource_metrics(resource_metric))
-
-    # Handle logs/events
     for resource_log in payload.get("resourceLogs", []):
         events.extend(parse_resource_logs(resource_log))
-
+    for resource_span in payload.get("resourceSpans", []):
+        events.extend(parse_resource_spans(resource_span))
     return events
 
 
@@ -246,7 +305,8 @@ def write_events_to_db(
         api_key_id: ID of the API key that sent them, if any
 
     Returns:
-        Number of events written
+        Number of events written. A span this user already stored (delivery is
+        at-least-once) is skipped by the unique index on its trace and span ids.
     """
     # Audit records live in audit_events; one forged through OTLP would pass for real.
     events = [e for e in events if e.name not in AUDIT_ACTIONS]
@@ -258,21 +318,25 @@ def write_events_to_db(
         # a dangling id would fail the foreign key and lose the whole batch.
         if api_key_id is not None and session.get(APIKey, api_key_id) is None:
             api_key_id = None
-        for event in events:
-            db_event = TelemetryEvent(
-                timestamp=event.timestamp,
-                user_id=user_id,
-                api_key_id=api_key_id,
-                event_type=event.event_type,
-                name=event.name,
-                value=event.value,
-                session_id=event.session_id,
-                source=event.source,
-                tool_name=event.tool_name,
-                attributes=event.attributes,
-                body=event.body,
-            )
-            session.add(db_event)
+        rows = [
+            {
+                "timestamp": event.timestamp,
+                "user_id": user_id,
+                "api_key_id": api_key_id,
+                "event_type": event.event_type,
+                "name": event.name,
+                "value": event.value,
+                "session_id": event.session_id,
+                "source": event.source,
+                "tool_name": event.tool_name,
+                "attributes": event.attributes,
+                "body": event.body,
+            }
+            for event in events
+        ]
+        stored = session.scalars(
+            insert(TelemetryEvent).values(rows).on_conflict_do_nothing().returning(TelemetryEvent.id)
+        ).all()
         session.commit()
 
-    return len(events)
+    return len(stored)

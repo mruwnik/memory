@@ -113,17 +113,14 @@ def test_normalize_metric_name(name, expected):
 # =============================================================================
 
 
-@pytest.mark.parametrize(
-    "data",
-    [b"", b"{}"],
-    ids=["empty_bytes", "empty_json"],
-)
-def test_parse_otlp_json_empty(data):
-    assert parse_otlp_json(data) == []
+def test_parse_otlp_json_empty():
+    assert parse_otlp_json(b"{}") == []
 
 
-def test_parse_otlp_json_invalid():
-    assert parse_otlp_json(b"not json") == []
+@pytest.mark.parametrize("data", [b"not json", b"[]", b"\xff"])
+def test_parse_otlp_json_invalid(data):
+    with pytest.raises(ValueError):
+        parse_otlp_json(data)
 
 
 def test_parse_otlp_json_metric_sum():
@@ -329,6 +326,88 @@ def test_parse_otlp_json_strips_claude_code_prefix():
 
     assert len(events) == 1
     assert events[0].name == "token.usage"
+
+
+def span_payload(**span_overrides) -> dict:
+    span = {
+        "traceId": "5b8efff798038103d269b633813fc60c",
+        "spanId": "eee19b7ec3c1b174",
+        "parentSpanId": "eee19b7ec3c1b173",
+        "name": "anthropic.model_request",
+        "kind": 3,
+        "startTimeUnixNano": "1700000000000000000",
+        "endTimeUnixNano": "1700000001500000000",
+        "status": {"code": 2, "message": "overloaded"},
+        "attributes": [
+            {"key": "gen_ai.request.model", "value": {"stringValue": "claude-opus-4"}},
+            {"key": "gen_ai.response.model", "value": {"stringValue": "claude-opus-4-20250514"}},
+            {"key": "gen_ai.usage.input_tokens", "value": {"intValue": "1200"}},
+            {"key": "anthropic.session.id", "value": {"stringValue": "sesn_1"}},
+            {"key": "gen_ai.input.messages", "value": {"stringValue": "secret prompt"}},
+            {"key": "gen_ai.output.messages", "value": {"stringValue": "secret reply"}},
+            {"key": "gen_ai.system_instructions", "value": {"stringValue": "secret system"}},
+            {"key": "gen_ai.tool.call.arguments", "value": {"stringValue": "{}"}},
+            {"key": "anthropic.content.truncated", "value": {"boolValue": True}},
+        ],
+        **span_overrides,
+    }
+    return {
+        "resourceSpans": [
+            {
+                "resource": {"attributes": [{"key": "service.name", "value": {"stringValue": "claude-platform"}}]},
+                "scopeSpans": [{"scope": {"name": "com.anthropic.claude-platform"}, "spans": [span]}],
+            }
+        ]
+    }
+
+
+def test_parse_otlp_json_span():
+    [event] = parse_otlp_json(json.dumps(span_payload()).encode())
+
+    assert event.event_type == "span"
+    assert event.name == "anthropic.model_request"
+    assert event.timestamp == datetime.fromtimestamp(1_700_000_000, tz=timezone.utc)
+    assert event.value == 1500.0
+    assert event.session_id == "sesn_1"
+    assert event.source == "claude-opus-4-20250514"
+    assert event.tool_name is None
+    assert event.attributes == {
+        "service.name": "claude-platform",
+        "gen_ai.request.model": "claude-opus-4",
+        "gen_ai.response.model": "claude-opus-4-20250514",
+        "gen_ai.usage.input_tokens": "1200",
+        "anthropic.session.id": "sesn_1",
+        "anthropic.content.truncated": True,
+        "trace_id": "5b8efff798038103d269b633813fc60c",
+        "span_id": "eee19b7ec3c1b174",
+        "parent_span_id": "eee19b7ec3c1b173",
+        "kind": "client",
+        "status_code": "error",
+        "status_message": "overloaded",
+        "scope": "com.anthropic.claude-platform",
+    }
+
+
+def test_parse_otlp_json_span_fallbacks():
+    tool = "x" * 150
+    payload = span_payload(
+        name=f"anthropic.mcp_tool_use {tool}",
+        attributes=[
+            {"key": "gen_ai.request.model", "value": {"stringValue": "claude-haiku"}},
+            {"key": "gen_ai.conversation.id", "value": {"stringValue": "conv_1"}},
+            {"key": "gen_ai.tool.name", "value": {"stringValue": tool}},
+        ],
+    )
+    del payload["resourceSpans"][0]["scopeSpans"][0]["spans"][0]["parentSpanId"]
+
+    [event] = parse_otlp_json(json.dumps(payload).encode())
+
+    assert event.source == "claude-haiku"
+    assert event.session_id == "conv_1"
+    # Columns are String(100); an overlong value would fail the whole batch insert.
+    assert event.name == f"anthropic.mcp_tool_use {tool}"[:100]
+    assert event.tool_name == tool[:100]
+    assert event.attributes["parent_span_id"] is None
 
 
 # =============================================================================

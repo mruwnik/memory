@@ -2393,6 +2393,10 @@ opentelemetry-api==1.46.1 \
     #   fastapi
     #   google-api-core
     #   pydocket
+opentelemetry-proto==1.46.2 \
+    --hash=sha256:2e9a64b5c4ede462fd40fb652df83056ed2dd5b1f0635bc9558bb7363a39a3e9 \
+    --hash=sha256:541730434c7e286b36add8f6cb9ec999e5ba9d005486e2542d5abe6cab540872
+    # via -r requirements/requirements-api.txt
 orjson==3.13.0 ; platform_python_implementation != 'PyPy' \
     --hash=sha256:0526a3456db67b264c6d661b5f090077f326b6cd074d0ef53a72763595dec5d7 \
     --hash=sha256:08bf722f923d2100bc5e5a5dcf72c656db557049c1bea26582fdd5dd9d5395a1 \
@@ -2734,6 +2738,7 @@ protobuf==7.36.2 \
     #   google-api-core
     #   googleapis-common-protos
     #   grpcio-tools
+    #   opentelemetry-proto
     #   proto-plus
 psutil==7.1.0 \
     --hash=sha256:09ad740870c8d219ed8daae0ad3b726d3bf9a028a198e7f3080f6a1888b99bca \
