@@ -12,7 +12,7 @@ from typing import Sequence, Any, cast
 from celery.backends.database.models import Task as CeleryTaskMeta
 from qdrant_client.http.exceptions import ApiException, UnexpectedResponse
 from sqlalchemy import CursorResult, and_, delete, func, inspect as sa_inspect, or_, update
-from sqlalchemy import BigInteger, exists, literal, select
+from sqlalchemy import BigInteger, Integer, exists, literal, select
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.orm import Session as DBSession, aliased, defer, selectinload, with_polymorphic
 
@@ -32,6 +32,7 @@ from memory.common.db.models.events import ITEM, REMOVED
 from memory.common.db.models.beeper import BeeperChat
 from memory.common.db.models.discord import DiscordChannel
 from memory.common.db.models.slack import SlackChannel
+from memory.common.telemetry import UNREAD_EVENTS
 from memory.common.celery_app import (
     app,
     BACKFILL_SEARCH_VECTORS,
@@ -1461,14 +1462,26 @@ def cleanup_old_pending_jobs(retention_days: int | None = None) -> dict:
 @app.task(name=PURGE_OLD_USAGE)
 @tracked_task
 def purge_old_usage() -> dict:
-    """Delete telemetry and spend rows past USAGE_RETENTION_DAYS, audit rows past AUDIT_RETENTION_DAYS."""
+    """Drop old usage rows and roll up old telemetry metrics.
+
+    Telemetry logs go after TELEMETRY_LOG_RETENTION_DAYS, other telemetry and spend
+    rows after USAGE_RETENTION_DAYS, audit rows after AUDIT_RETENTION_DAYS, and
+    events that ingest drops whatever their age.
+    """
     now = datetime.now(timezone.utc)
     usage_cutoff = now - timedelta(days=settings.USAGE_RETENTION_DAYS)
+    log_cutoff = now - timedelta(days=settings.TELEMETRY_LOG_RETENTION_DAYS)
     audit_cutoff = now - timedelta(days=settings.AUDIT_RETENTION_DAYS)
+    telemetry = [
+        TelemetryEvent.name.in_(UNREAD_EVENTS),
+        and_(TelemetryEvent.event_type == "log", TelemetryEvent.timestamp < log_cutoff),
+        TelemetryEvent.timestamp < usage_cutoff,
+    ]
     deleted = {
-        "telemetry_events": apply_in_batches(
-            delete(TelemetryEvent), TelemetryEvent.id, TelemetryEvent.timestamp < usage_cutoff
+        "telemetry_events": sum(
+            apply_in_batches(delete(TelemetryEvent), TelemetryEvent.id, condition) for condition in telemetry
         ),
+        "telemetry_metrics_rolled_up": rollup_telemetry_metrics(),
         "llm_spend": apply_in_batches(delete(LLMSpend), LLMSpend.id, LLMSpend.hour < usage_cutoff),
         "audit_events": apply_in_batches(
             delete(AuditEvent), AuditEvent.id, AuditEvent.timestamp < audit_cutoff
@@ -1476,6 +1489,63 @@ def purge_old_usage() -> dict:
     }
     logger.info(f"Purged old usage rows: {deleted}")
     return deleted
+
+
+# Delta counters (Claude Code's default temporality), which every /usage reader sums.
+# tool.token.usage stays raw: its per-call percentiles need every call.
+ROLLUP_METRICS = ("token.usage", "cost.usage")
+ROLLUP_KEYS = ("user_id", "api_key_id", "name", "session_id", "source", "tool_name", "attributes")
+
+
+def rollup_telemetry_metrics() -> int:
+    """Sum raw metric rows older than TELEMETRY_ROLLUP_AFTER_DAYS into one row per series per hour.
+
+    Each hour of each metric is one statement that deletes its raw rows and inserts
+    their sums, so an interrupted run loses nothing and a rerun finds only rows that
+    arrived since. A rolled row keeps its earliest timestamp and how many rows it sums.
+    Returns how many raw rows were rolled up.
+    """
+    cutoff = (
+        datetime.now(timezone.utc) - timedelta(days=settings.TELEMETRY_ROLLUP_AFTER_DAYS)
+    ).replace(minute=0, second=0, microsecond=0)
+    raw = [TelemetryEvent.event_type == "metric", TelemetryEvent.samples.is_(None)]
+    rolled = 0
+    with make_session() as session:
+        for name in ROLLUP_METRICS:
+            while oldest := session.scalar(
+                select(func.min(TelemetryEvent.timestamp)).where(
+                    *raw, TelemetryEvent.name == name, TelemetryEvent.timestamp < cutoff
+                )
+            ):
+                hour = oldest.astimezone(timezone.utc).replace(minute=0, second=0, microsecond=0)
+                gone = (
+                    delete(TelemetryEvent)
+                    .where(
+                        *raw,
+                        TelemetryEvent.name == name,
+                        TelemetryEvent.timestamp >= hour,
+                        TelemetryEvent.timestamp < hour + timedelta(hours=1),
+                    )
+                    .returning(TelemetryEvent)
+                    .cte("gone")
+                )
+                keys = [gone.c[k] for k in ROLLUP_KEYS]
+                sums = select(
+                    func.min(gone.c.timestamp),
+                    literal("metric"),
+                    *keys,
+                    func.sum(gone.c.value),
+                    func.count().cast(Integer),
+                ).group_by(*keys)
+                samples = session.scalars(
+                    insert(TelemetryEvent)
+                    .from_select(["timestamp", "event_type", *ROLLUP_KEYS, "value", "samples"], sums)
+                    .add_cte(gone)
+                    .returning(TelemetryEvent.samples)
+                ).all()
+                session.commit()
+                rolled += sum(cast(list[int], samples))
+    return rolled
 
 
 @app.task(name=SUBMIT_SUMMARY_BATCH)

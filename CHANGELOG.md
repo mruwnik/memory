@@ -27,6 +27,7 @@ a new, empty `## Unreleased` above it.
 - Telemetry log records keep their body only when it is a string of at most 1 KiB; `user_prompt` bodies are still stored as a hash.
 - `/telemetry/v1/*` accepts OTLP protobuf as well as JSON, and gzip-encoded bodies. An unsupported Content-Type or Content-Encoding now gets a 415, and an undecodable body a 400, where both used to be accepted and silently dropped.
 - `/usage` has a Claude Platform section built from those spans: requests, failure rate, latency and time to first token from API request spans, tokens by model, type and workspace counted once per model request, tool calls, recent spans, and a cost estimate from memory's model prices. The estimate covers the models in that price table and says how many tokens it leaves out. Compactions and outcome evaluations take their model from the parent span. Batch requests count as requests but are left out of latency, and OpenAI-compatible (`chat.completions`) requests count as requests. Destination test spans are left out and counted separately. The API key filter moved to the toolbar and applies to both Claude Code and Claude Platform, and Claude Code's recent events no longer include spans. New endpoint `GET /api/usage/platform`; `/api/usage/raw` takes `event_type` more than once and a repeatable `exclude_name`.
+- Telemetry no longer stores Claude Code's hook and plugin events (`hook_execution_start`, `hook_execution_complete`, `hook_registered`, `plugin_loaded`, `hook_plugin_metrics`), which nothing reads; the nightly usage purge deletes those already stored. Telemetry log events are kept 30 days. `token.usage` and `cost.usage` metrics older than 7 days are summed into one row per series per hour, so `/usage` totals and hourly or coarser charts are unchanged, and session event counts still count the original events. For those rolled-up hours, `/api/usage/metrics` `min`/`max` are hourly sums, a session's last-seen time is the start of its last hour's activity, and sub-hour buckets show the whole hour in the bucket of its first event. `/api/usage` rounds each Claude Code cost row to six decimals before summing, so a rolled-up hour's cost can differ by up to $0.0000005 per original event.
 
 ### Required env vars
 None
@@ -35,10 +36,13 @@ None
 None
 
 ### Other changes for operators
+- New settings `TELEMETRY_LOG_RETENTION_DAYS` (default 30: telemetry log events; metrics and spans keep `USAGE_RETENTION_DAYS`) and `TELEMETRY_ROLLUP_AFTER_DAYS` (default 7: when metrics are rolled up hourly).
+- The first nightly `purge_old_usage` after this update clears the backlog: hook/plugin events, logs past 30 days, and the metric rollup, all in small committed batches. On a large table this can take a while; it needs no manual step. Postgres reuses the freed space but doesn't return it to the disk: run `VACUUM FULL telemetry_events` (locks the table while it rewrites) or `pg_repack` deliberately if you want it back.
 - `MAX_TELEMETRY_PAYLOAD_BYTES` also caps a gzip body's decompressed size, with a 413 when the cap stops decompression. A request is parsed into at most 10,000 events (metric datapoints, log records or spans), with at most 128 attributes per resource and per record, off the event loop.
 
 ### Migrations
 - `20270119_telemetry_span_dedupe`: a unique partial index on `telemetry_events`, built `CONCURRENTLY`, so telemetry inserts carry on while it scans the table. If the build is interrupted, rerunning the migration drops the invalid index and builds it again.
+- `20270120_telemetry_rollup`: adds a nullable `telemetry_events.samples` column (no rewrite) and a partial index built `CONCURRENTLY`, so it scans the table once without blocking inserts.
 
 ### Post-deploy commands
 None

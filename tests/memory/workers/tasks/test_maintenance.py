@@ -1980,13 +1980,17 @@ def test_cleanup_old_task_results_deletes_across_batches(
 
 def test_purge_old_usage_keeps_each_table_to_its_window(db_session, regular_user, monkeypatch):
     monkeypatch.setattr(settings, "USAGE_RETENTION_DAYS", 365)
+    monkeypatch.setattr(settings, "TELEMETRY_LOG_RETENTION_DAYS", 30)
     monkeypatch.setattr(settings, "AUDIT_RETENTION_DAYS", 730)
     now = datetime.now(timezone.utc)
-    for age in (300, 400, 800):
+    for age in (1, 300, 400, 800):
         at = now - timedelta(days=age)
         db_session.add_all(
             [
                 TelemetryEvent(timestamp=at, user_id=regular_user.id, event_type="metric", name=f"t{age}"),
+                TelemetryEvent(timestamp=at, user_id=regular_user.id, event_type="span", name=f"span{age}"),
+                TelemetryEvent(timestamp=at, user_id=regular_user.id, event_type="log", name=f"log{age}"),
+                TelemetryEvent(timestamp=at, user_id=regular_user.id, event_type="log", name="hook_execution_start"),
                 LLMSpend(agent=f"s{age}", hour=at, cost_usd=0, calls=1),
                 AuditEvent(timestamp=at, action=f"a{age}"),
             ]
@@ -1996,10 +2000,17 @@ def test_purge_old_usage_keeps_each_table_to_its_window(db_session, regular_user
     result = maintenance_module.purge_old_usage()
 
     db_session.expire_all()
-    assert result == {"telemetry_events": 2, "llm_spend": 2, "audit_events": 1}
-    assert sorted(e.name for e in db_session.query(TelemetryEvent)) == ["t300"]
-    assert sorted(s.agent for s in db_session.query(LLMSpend)) == ["s300"]
-    assert sorted(a.action for a in db_session.query(AuditEvent)) == ["a300", "a400"]
+    assert result == {
+        "telemetry_events": 4 + 4 + 3,
+        "telemetry_metrics_rolled_up": 0,
+        "llm_spend": 2,
+        "audit_events": 1,
+    }
+    assert sorted(e.name for e in db_session.query(TelemetryEvent)) == [
+        "log1", "span1", "span300", "t1", "t300"
+    ]
+    assert sorted(s.agent for s in db_session.query(LLMSpend)) == ["s1", "s300"]
+    assert sorted(a.action for a in db_session.query(AuditEvent)) == ["a1", "a300", "a400"]
 
 
 def make_job(status: str, age_days: int, **kwargs) -> PendingJob:
