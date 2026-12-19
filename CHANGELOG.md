@@ -22,6 +22,8 @@ a new, empty `## Unreleased` above it.
 
 ## Unreleased
 
+## v0.8.0 (2026-12-19)
+
 ### Changes
 - Telemetry ingest stores OTLP traces as `span` events, so a Claude Console telemetry destination pointed at `https://<host>/telemetry` (header `Authorization: Bearer <write-scope key>`) records its spans. Set the destination's content mode to "Metadata only": a "Full content" span can carry up to 0.75 MB, so a batch of them passes the 5 MiB payload cap and is rejected with a 413, which the Console doesn't retry. If full content does arrive, the attributes the spans reference tags as content are dropped, and so is any other attribute value or status message over 1 KiB. A span whose trace or span id isn't OTLP hex of the right length is dropped. Redelivered spans are stored once. Usage and timing attributes are stored as numbers, and one that isn't a number is dropped.
 - Telemetry log records keep their body only when it is a string of at most 1 KiB; `user_prompt` bodies are still stored as a hash.
