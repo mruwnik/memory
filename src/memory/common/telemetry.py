@@ -9,8 +9,11 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
+from collections.abc import Iterator
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
+from itertools import chain, islice
 from typing import Any
 
 from sqlalchemy.dialects.postgresql import insert
@@ -44,10 +47,18 @@ def parse_otlp_timestamp(nano: int | str | None) -> datetime:
     return datetime.fromtimestamp(nano / 1_000_000_000, tz=timezone.utc)
 
 
+# Every resource attribute is copied into each of its events, so an unbounded list
+# would multiply by the event count.
+MAX_ATTRIBUTES = 128
+# Bounds the parse itself, not just what's stored: a small payload of nested OTLP
+# can fan out to a huge number of events.
+MAX_EVENTS_PER_REQUEST = 10000
+
+
 def extract_otlp_attributes(obj: dict) -> dict[str, Any]:
     """Extract OTLP-style attributes array into dict."""
     result = {}
-    for attr in obj.get("attributes", []):
+    for attr in obj.get("attributes", [])[:MAX_ATTRIBUTES]:
         key = attr.get("key", "")
         value = attr.get("value", {})
         # OTLP values are typed: stringValue, intValue, doubleValue, boolValue, etc.
@@ -145,8 +156,8 @@ def parse_log_record(
     )
 
 
-# Prompt, reply and tool content in "full content" exports. The table holds usage
-# metrics, not conversations.
+# Attributes the spans reference tags Content: prompts, replies, tool input and
+# output, grader text. The table holds usage metrics, not conversations.
 SPAN_CONTENT_ATTRIBUTES = frozenset(
     {
         "gen_ai.system_instructions",
@@ -155,8 +166,15 @@ SPAN_CONTENT_ATTRIBUTES = frozenset(
         "gen_ai.request.stop_sequences",
         "gen_ai.tool.call.arguments",
         "anthropic.tool_result.content",
+        "anthropic.session.outcome_evaluation.explanation",
     }
 )
+# Metadata values are short; a longer one is content under a name the list above
+# doesn't know yet, so it is dropped whole rather than truncated.
+MAX_SPAN_VALUE_CHARS = 1024
+# Token counts are summed in SQL, which needs them as numbers it can cast.
+TIME_ATTRIBUTES = frozenset({"gen_ai.response.time_to_first_chunk"})
+MAX_COUNT = 10**15
 SPAN_KINDS = {0: "unspecified", 1: "internal", 2: "server", 3: "client", 4: "producer", 5: "consumer"}
 SPAN_STATUS_CODES = {0: "unset", 1: "ok", 2: "error"}
 # Width of TelemetryEvent's string columns; a longer value fails the whole batch insert.
@@ -167,14 +185,53 @@ def clip(value: Any) -> str | None:
     return str(value)[:COLUMN_WIDTH] if value else None
 
 
+def is_short(value: Any) -> bool:
+    if isinstance(value, str):
+        return len(value) <= MAX_SPAN_VALUE_CHARS
+    if isinstance(value, list):
+        return sum(len(str(v)) for v in value) <= MAX_SPAN_VALUE_CHARS
+    return True
+
+
+def as_number(value: Any, integer: bool) -> int | float | None:
+    """A usage or timing attribute as a number, or None if it isn't a sane one."""
+    if isinstance(value, bool):
+        return None
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(number) or not 0 <= number < MAX_COUNT:
+        return None
+    return int(number) if integer else number
+
+
+def span_attributes(raw: dict[str, Any]) -> dict[str, Any]:
+    attrs = {}
+    for key, value in raw.items():
+        if key in SPAN_CONTENT_ATTRIBUTES or not is_short(value):
+            continue
+        if key.startswith(("gen_ai.usage.", "anthropic.usage.")) or key in TIME_ATTRIBUTES:
+            value = as_number(value, integer=key not in TIME_ATTRIBUTES)
+            if value is None:
+                continue
+        attrs[key] = value
+    return attrs
+
+
+def enum_name(value: Any, names: dict[int, str], prefix: str) -> str | None:
+    """OTLP/JSON may send an enum as its number or its name, e.g. 2 or "SPAN_KIND_SERVER"."""
+    if isinstance(value, str):
+        name = value.removeprefix(prefix).lower()
+        return name if name in names.values() else None
+    return names.get(value)
+
+
 def parse_span(span: dict, resource_attrs: dict, scope_name: str | None) -> ParsedTelemetryEvent:
-    attrs = {
-        k: v
-        for k, v in {**resource_attrs, **extract_otlp_attributes(span)}.items()
-        if k not in SPAN_CONTENT_ATTRIBUTES
-    }
+    attrs = span_attributes({**resource_attrs, **extract_otlp_attributes(span)})
     status = span.get("status") or {}
     start, end = span.get("startTimeUnixNano"), span.get("endTimeUnixNano")
+    message = status.get("message")
     return ParsedTelemetryEvent(
         timestamp=parse_otlp_timestamp(start),
         event_type="span",
@@ -188,26 +245,23 @@ def parse_span(span: dict, resource_attrs: dict, scope_name: str | None) -> Pars
             "trace_id": span.get("traceId"),
             "span_id": span.get("spanId"),
             "parent_span_id": span.get("parentSpanId") or None,
-            "kind": SPAN_KINDS.get(span.get("kind", 0)),
-            "status_code": SPAN_STATUS_CODES.get(status.get("code", 0)),
-            "status_message": status.get("message"),
+            "kind": enum_name(span.get("kind", 0), SPAN_KINDS, "SPAN_KIND_"),
+            "status_code": enum_name(status.get("code", 0), SPAN_STATUS_CODES, "STATUS_CODE_"),
+            "status_message": message if is_short(message) else None,
             "scope": scope_name,
         },
     )
 
 
-def parse_resource_spans(resource_span: dict) -> list[ParsedTelemetryEvent]:
+def parse_resource_spans(resource_span: dict) -> Iterator[ParsedTelemetryEvent]:
     resource_attrs = extract_otlp_attributes(resource_span.get("resource", {}))
-    return [
-        parse_span(span, resource_attrs, scope_span.get("scope", {}).get("name"))
-        for scope_span in resource_span.get("scopeSpans", [])
-        for span in scope_span.get("spans", [])
-    ]
+    for scope_span in resource_span.get("scopeSpans", []):
+        for span in scope_span.get("spans", []):
+            yield parse_span(span, resource_attrs, scope_span.get("scope", {}).get("name"))
 
 
-def parse_resource_metrics(resource_metric: dict) -> list[ParsedTelemetryEvent]:
+def parse_resource_metrics(resource_metric: dict) -> Iterator[ParsedTelemetryEvent]:
     """Parse metrics from a single resource block."""
-    events: list[ParsedTelemetryEvent] = []
     resource_attrs = extract_otlp_attributes(resource_metric.get("resource", {}))
     session_id = resource_attrs.get("session.id") or resource_attrs.get("session_id")
 
@@ -219,27 +273,22 @@ def parse_resource_metrics(resource_metric: dict) -> list[ParsedTelemetryEvent]:
             # Sum metrics (counters)
             if "sum" in metric:
                 for dp in metric["sum"].get("dataPoints", []):
-                    events.append(parse_metric_datapoint(dp, name, resource_attrs, session_id))
+                    yield parse_metric_datapoint(dp, name, resource_attrs, session_id)
 
             # Gauge metrics
             if "gauge" in metric:
                 for dp in metric["gauge"].get("dataPoints", []):
-                    events.append(parse_metric_datapoint(dp, name, resource_attrs, session_id))
-
-    return events
+                    yield parse_metric_datapoint(dp, name, resource_attrs, session_id)
 
 
-def parse_resource_logs(resource_log: dict) -> list[ParsedTelemetryEvent]:
+def parse_resource_logs(resource_log: dict) -> Iterator[ParsedTelemetryEvent]:
     """Parse logs from a single resource block."""
-    events: list[ParsedTelemetryEvent] = []
     resource_attrs = extract_otlp_attributes(resource_log.get("resource", {}))
     session_id = resource_attrs.get("session.id") or resource_attrs.get("session_id")
 
     for scope_log in resource_log.get("scopeLogs", []):
         for log_record in scope_log.get("logRecords", []):
-            events.append(parse_log_record(log_record, resource_attrs, session_id))
-
-    return events
+            yield parse_log_record(log_record, resource_attrs, session_id)
 
 
 def parse_otlp_json(data: bytes | str) -> list[ParsedTelemetryEvent]:
@@ -283,15 +332,13 @@ def parse_otlp_json(data: bytes | str) -> list[ParsedTelemetryEvent]:
 
 
 def parse_otlp_payload(payload: dict) -> list[ParsedTelemetryEvent]:
-    """Parse an OTLP export request in its JSON shape."""
-    events: list[ParsedTelemetryEvent] = []
-    for resource_metric in payload.get("resourceMetrics", []):
-        events.extend(parse_resource_metrics(resource_metric))
-    for resource_log in payload.get("resourceLogs", []):
-        events.extend(parse_resource_logs(resource_log))
-    for resource_span in payload.get("resourceSpans", []):
-        events.extend(parse_resource_spans(resource_span))
-    return events
+    """Parse an OTLP export request in its JSON shape, up to MAX_EVENTS_PER_REQUEST events."""
+    events = chain(
+        chain.from_iterable(map(parse_resource_metrics, payload.get("resourceMetrics", []))),
+        chain.from_iterable(map(parse_resource_logs, payload.get("resourceLogs", []))),
+        chain.from_iterable(map(parse_resource_spans, payload.get("resourceSpans", []))),
+    )
+    return list(islice(events, MAX_EVENTS_PER_REQUEST))
 
 
 def write_events_to_db(

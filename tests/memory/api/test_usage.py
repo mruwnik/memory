@@ -791,11 +791,13 @@ def test_platform_leaves_unknown_models_unpriced(client, db_session, user):
 
     body = platform(client)
 
-    assert [(m["name"], m["tokens"], m["estimated_cost_usd"]) for m in body["models"]] == [("claude-unreleased", 110, None)]
-    assert body["totals"]["estimated_cost_usd"] is None
+    assert [(m["name"], m["tokens"], m["estimated_cost_usd"], m["unpriced_tokens"]) for m in body["models"]] == [
+        ("claude-unreleased", 110, None, 110)
+    ]
+    assert (body["totals"]["estimated_cost_usd"], body["totals"]["unpriced_tokens"]) == (None, 110)
 
 
-def test_platform_gives_no_total_cost_when_some_tokens_are_unpriced(client, db_session, user):
+def test_platform_totals_price_what_they_can_and_count_the_rest(client, db_session, user):
     ingest_spans(user.id, [
         otlp_span("anthropic.model_request", "01", **span_usage(100, 10)),
         otlp_span("anthropic.model_request", "02", **span_usage(100, 10, model="claude-unreleased")),
@@ -803,11 +805,89 @@ def test_platform_gives_no_total_cost_when_some_tokens_are_unpriced(client, db_s
 
     body = platform(client)
 
-    assert {m["name"]: m["estimated_cost_usd"] is None for m in body["models"]} == {
-        "claude-opus-5-5": False,
-        "claude-unreleased": True,
-    }
-    assert (body["totals"]["estimated_cost_usd"], body["workspaces"][0]["estimated_cost_usd"]) == (None, None)
+    priced = float(ANTHROPIC_MODELS["claude-opus-5-5"].pricing.cost(AgentUsage(100, 10)))
+    for stats in (body["totals"], body["workspaces"][0]):
+        assert (stats["estimated_cost_usd"], stats["unpriced_tokens"]) == (pytest.approx(priced), 110)
+
+
+def test_platform_survives_malformed_usage_values(client, db_session, user):
+    bad = ["abc", "12.5x", "9" * 25, "1e400", True, None, {"n": 1}]
+    db_session.add_all(
+        TelemetryEvent(
+            timestamp=NOW - timedelta(minutes=5),
+            user_id=user.id,
+            event_type="span",
+            name=name,
+            value=10,
+            source="claude-opus-5-5",
+            attributes={
+                "trace_id": f"{i:032x}",
+                "span_id": f"{i:015x}{j}",
+                "kind": "server",
+                "gen_ai.usage.input_tokens": value,
+                "gen_ai.usage.output_tokens": value,
+                "gen_ai.response.time_to_first_chunk": "fast" if i % 2 else value,
+            },
+        )
+        for i, value in enumerate(bad)
+        for j, name in enumerate(("anthropic.model_request", "anthropic.messages.create"))
+    )
+    db_session.commit()
+    ingest_spans(user.id, [otlp_span("anthropic.model_request", "01", **span_usage(100, 10))])
+
+    totals = platform(client)["totals"]
+
+    assert (totals["tokens"], totals["requests"], totals["ttft_p50_ms"]) == (110, len(bad), None)
+
+
+def compaction_trace() -> list[dict]:
+    """A request that compacts twice: once in the current shape, where the compaction's model
+    and usage are on its model_request child, and once as a bare compaction span with usage
+    and no model; plus a Managed Agents outcome evaluation, which has usage but no model."""
+    return [
+        otlp_span("anthropic.messages.create", "01", kind=2, gen_ai__request__model="claude-opus-5-5",
+                  gen_ai__response__model="claude-opus-5-5"),
+        otlp_span("anthropic.compaction", "02", "01", **{**span_usage(500, 50), "gen_ai__request__model": "",
+                                                          "gen_ai__response__model": ""}),
+        otlp_span("anthropic.model_request", "03", "02", **span_usage(500, 50)),
+        otlp_span("anthropic.compaction", "04", "01", gen_ai__usage__input_tokens=200, gen_ai__usage__output_tokens=20),
+        otlp_span("anthropic.session.turn", "05", trace="cc" * 16, gen_ai__request__model="claude-haiku-5-5"),
+        otlp_span("anthropic.session.outcome_evaluation", "06", "05", trace="cc" * 16,
+                  gen_ai__usage__input_tokens=100, gen_ai__usage__output_tokens=10),
+    ]
+
+
+def test_platform_counts_compaction_once_and_takes_models_from_parents(client, db_session, user):
+    ingest_spans(user.id, compaction_trace())
+
+    body = platform(client)
+
+    assert {m["name"]: m["tokens"] for m in body["models"]} == {"claude-opus-5-5": 550 + 220, "claude-haiku-5-5": 110}
+    assert body["totals"]["unpriced_tokens"] == 0
+
+
+def test_platform_parents_are_looked_up_per_user(client, db_session, user, other_user):
+    ingest_spans(other_user.id, compaction_trace()[:1])
+    ingest_spans(user.id, compaction_trace()[3:4])
+
+    assert [m["name"] for m in platform(client, user_id=user.id)["models"]] == [None]
+
+
+def test_platform_requests_include_chat_completions_and_batches(client, db_session, user):
+    ingest_spans(user.id, [
+        otlp_span("anthropic.messages.create", "01", kind=2, ms=100, gen_ai__request__model="claude-opus-5-5"),
+        otlp_span("anthropic.chat.completions.create", "02", kind=2, ms=300, trace="bb" * 16,
+                  gen_ai__request__model="claude-opus-5-5"),
+        otlp_span("anthropic.messages.create", "03", kind=2, ms=3_600_000, trace="cc" * 16, error=True,
+                  gen_ai__request__model="claude-opus-5-5", anthropic__message__batch__id="msgbatch_1"),
+    ])
+
+    body = platform(client)
+
+    totals = body["totals"]
+    assert (totals["requests"], totals["errors"], totals["p50_ms"], totals["p95_ms"]) == (3, 1, pytest.approx(200), pytest.approx(290))
+    assert [(m["name"], m["requests"]) for m in body["models"]] == [("claude-opus-5-5", 3)]
+    assert [(p["requests"], p["errors"]) for p in body["series"]] == [(3, 1)]
 
 
 def test_platform_to_is_exclusive(client, db_session, user):
@@ -824,6 +904,7 @@ def test_platform_ignores_destination_test_spans(client, db_session, user):
     body = platform(client)
 
     assert (body["totals"]["requests"], body["totals"]["tokens"], body["models"], body["tools"], body["series"]) == (0, 0, [], [], [])
+    assert body["test_spans"] == 1
 
 
 def test_platform_filters_by_api_key_user_and_time(client, db_session, user, other_user):
@@ -852,3 +933,12 @@ def test_raw_filters_by_several_event_types(client, db_session, user):
     response = client.get("/api/usage/raw", params={**window(), "event_type": ["metric", "log"]})
 
     assert [e["name"] for e in response.json()["events"]] == ["token.usage"]
+
+
+def test_raw_excludes_names(client, db_session, user):
+    ingest_spans(user.id, [otlp_span("anthropic.test", "01"), otlp_span("anthropic.model_request", "02")])
+
+    response = client.get("/api/usage/raw", params={**window(), "event_type": "span", "exclude_name": "anthropic.test"})
+
+    body = response.json()
+    assert ([e["name"] for e in body["events"]], body["total"]) == (["anthropic.model_request"], 1)

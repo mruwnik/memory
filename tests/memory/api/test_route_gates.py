@@ -95,6 +95,7 @@ NOT_INTERACTIVE = {
     "GET /api/usage": "rest",
     "GET /api/usage/api-keys": "rest",
     "GET /api/usage/metrics": "rest",
+    "GET /api/usage/platform": "rest",
     "GET /api/usage/raw": "rest",
     "GET /api/usage/sessions": "rest",
     "GET /api/usage/tools": "rest",

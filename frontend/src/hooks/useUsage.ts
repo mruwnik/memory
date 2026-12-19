@@ -101,8 +101,10 @@ export interface PlatformStats {
   cache_read_tokens: number
   cache_write_tokens: number
   tokens: number
-  /** From memory's model price table; null when no model in the group is priced. */
+  /** From memory's model price table, over the priced tokens; null when none are. */
   estimated_cost_usd: number | null
+  /** Tokens on models the price table doesn't know, left out of the cost. */
+  unpriced_tokens: number
   p50_ms: number | null
   p95_ms: number | null
   ttft_p50_ms: number | null
@@ -126,6 +128,8 @@ export interface PlatformUsageResponse {
   models: PlatformStats[]
   workspaces: PlatformStats[]
   tools: PlatformTool[]
+  /** The telemetry destination's connection checks, which the rest leaves out. */
+  test_spans: number
 }
 
 export interface TelemetryApiKey {
@@ -203,6 +207,7 @@ export const useUsage = () => {
     options: {
       eventType?: string[]
       name?: string
+      excludeName?: string[]
       sessionId?: string
       source?: string
       from?: Date
@@ -216,6 +221,7 @@ export const useUsage = () => {
     const params = new URLSearchParams()
     options.eventType?.forEach(t => params.append('event_type', t))
     if (options.name) params.set('name', options.name)
+    options.excludeName?.forEach(n => params.append('exclude_name', n))
     if (options.sessionId) params.set('session_id', options.sessionId)
     if (options.source) params.set('source', options.source)
     if (options.from) params.set('from', options.from.toISOString())

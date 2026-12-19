@@ -6,11 +6,14 @@ from datetime import datetime, timezone
 import pytest
 
 from memory.common.telemetry import (
+    MAX_ATTRIBUTES,
+    MAX_EVENTS_PER_REQUEST,
     ParsedTelemetryEvent,
     extract_otlp_attributes,
     hash_prompt,
     normalize_metric_name,
     parse_otlp_json,
+    parse_otlp_payload,
 )
 
 
@@ -347,7 +350,11 @@ def span_payload(**span_overrides) -> dict:
             {"key": "gen_ai.output.messages", "value": {"stringValue": "secret reply"}},
             {"key": "gen_ai.system_instructions", "value": {"stringValue": "secret system"}},
             {"key": "gen_ai.tool.call.arguments", "value": {"stringValue": "{}"}},
+            {"key": "anthropic.session.outcome_evaluation.explanation", "value": {"stringValue": "secret"}},
             {"key": "anthropic.content.truncated", "value": {"boolValue": True}},
+            {"key": "unlisted.content", "value": {"stringValue": "x" * 1025}},
+            {"key": "unlisted.list", "value": {"arrayValue": {"values": [{"stringValue": "x" * 600}] * 2}}},
+            {"key": "short.list", "value": {"arrayValue": {"values": [{"stringValue": "stop"}]}}},
         ],
         **span_overrides,
     }
@@ -375,9 +382,10 @@ def test_parse_otlp_json_span():
         "service.name": "claude-platform",
         "gen_ai.request.model": "claude-opus-4",
         "gen_ai.response.model": "claude-opus-4-20250514",
-        "gen_ai.usage.input_tokens": "1200",
+        "gen_ai.usage.input_tokens": 1200,
         "anthropic.session.id": "sesn_1",
         "anthropic.content.truncated": True,
+        "short.list": ["stop"],
         "trace_id": "5b8efff798038103d269b633813fc60c",
         "span_id": "eee19b7ec3c1b174",
         "parent_span_id": "eee19b7ec3c1b173",
@@ -408,6 +416,64 @@ def test_parse_otlp_json_span_fallbacks():
     assert event.name == f"anthropic.mcp_tool_use {tool}"[:100]
     assert event.tool_name == tool[:100]
     assert event.attributes["parent_span_id"] is None
+
+
+@pytest.mark.parametrize(
+    "key, value, expected",
+    [
+        ("gen_ai.usage.input_tokens", {"intValue": "1200"}, 1200),
+        ("gen_ai.usage.output_tokens", {"intValue": 7}, 7),
+        ("anthropic.usage.compaction.input_tokens", {"stringValue": "30"}, 30),
+        ("gen_ai.usage.input_tokens", {"doubleValue": 12.5}, 12),
+        ("gen_ai.response.time_to_first_chunk", {"stringValue": "0.8"}, 0.8),
+        ("gen_ai.usage.input_tokens", {"stringValue": "abc"}, None),
+        ("gen_ai.usage.input_tokens", {"boolValue": True}, None),
+        ("gen_ai.usage.input_tokens", {"intValue": "-5"}, None),
+        ("gen_ai.usage.input_tokens", {"stringValue": "9" * 25}, None),
+        ("gen_ai.response.time_to_first_chunk", {"stringValue": "nan"}, None),
+    ],
+)
+def test_parse_span_coerces_usage_numbers(key, value, expected):
+    [event] = parse_otlp_json(json.dumps(span_payload(attributes=[{"key": key, "value": value}])).encode())
+
+    assert event.attributes.get(key) == expected
+
+
+@pytest.mark.parametrize(
+    "kind, code, expected",
+    [(2, 2, ("server", "error")), ("SPAN_KIND_SERVER", "STATUS_CODE_ERROR", ("server", "error")), ("bogus", 9, (None, None))],
+)
+def test_parse_span_kind_and_status(kind, code, expected):
+    [event] = parse_otlp_json(json.dumps(span_payload(kind=kind, status={"code": code})).encode())
+
+    assert (event.attributes["kind"], event.attributes["status_code"]) == expected
+
+
+def test_parse_span_drops_a_long_status_message():
+    [event] = parse_otlp_json(json.dumps(span_payload(status={"code": 2, "message": "x" * 1025})).encode())
+
+    assert event.attributes["status_message"] is None
+
+
+def test_parse_caps_attributes_per_resource_and_span():
+    payload = span_payload(attributes=[{"key": f"span.{i}", "value": {"intValue": i}} for i in range(500)])
+    payload["resourceSpans"][0]["resource"]["attributes"] = [
+        {"key": f"resource.{i}", "value": {"intValue": i}} for i in range(500)
+    ]
+
+    [event] = parse_otlp_payload(payload)
+
+    assert sum(k.startswith("resource.") for k in event.attributes) == MAX_ATTRIBUTES
+    assert sum(k.startswith("span.") for k in event.attributes) == MAX_ATTRIBUTES
+
+
+def test_parse_stops_at_the_event_cap():
+    payload = span_payload()
+    spans = payload["resourceSpans"][0]["scopeSpans"][0]["spans"]
+    payload["resourceSpans"][0]["scopeSpans"][0]["spans"] = spans * (MAX_EVENTS_PER_REQUEST + 5)
+    payload["resourceSpans"] *= 3
+
+    assert len(parse_otlp_payload(payload)) == MAX_EVENTS_PER_REQUEST
 
 
 # =============================================================================

@@ -13,7 +13,6 @@ EXPRESSION_INDEXES = {
     "people_lower_aliases_idx",
     "people_lower_email_idx",
     "people_contact_info_idx",
-    "telemetry_events_span_uniq",
 }
 
 

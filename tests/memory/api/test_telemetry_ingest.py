@@ -20,7 +20,7 @@ from opentelemetry.proto.resource.v1.resource_pb2 import Resource
 from opentelemetry.proto.trace.v1.trace_pb2 import ResourceSpans, ScopeSpans, Span, Status
 
 from memory.common.db.models import HumanUser, TelemetryEvent
-from memory.common.telemetry import ParsedTelemetryEvent, write_events_to_db
+from memory.common.telemetry import MAX_EVENTS_PER_REQUEST, ParsedTelemetryEvent, write_events_to_db
 
 
 @pytest.fixture
@@ -123,34 +123,9 @@ def test_ingest_within_cap_succeeds(bare_client, small_cap):
     mock_parse.assert_called_once()
 
 
-def test_ingest_event_count_capped(bare_client, small_cap):
-    """Even for a small payload, expanded event lists are truncated."""
-    huge_event_list = [{"id": i} for i in range(20000)]
-
-    with (
-        patch(
-            "memory.api.telemetry.parse_otlp_json",
-            return_value=huge_event_list,
-        ),
-        patch("memory.api.telemetry.write_events_to_db") as mock_write,
-    ):
-        response = bare_client.post(
-            "/telemetry/ingest",
-            content=b'{"resourceMetrics": []}',
-            headers={"Content-Type": "application/json"},
-        )
-
-    assert response.status_code == 200
-    body = response.json()
-    # Per-request event cap defined in telemetry.py.
-    assert body["events_received"] == 10000
-    mock_write.assert_called_once()
-    forwarded_events = mock_write.call_args.args[0]
-    assert len(forwarded_events) == 10000
-
-
 PROTOBUF = {"Content-Type": "application/x-protobuf"}
 GZIP_PROTOBUF = {**PROTOBUF, "Content-Encoding": "gzip"}
+GZIP_JSON = {"Content-Type": "application/json", "Content-Encoding": "gzip"}
 TRACE_ID = "5b8efff798038103d269b633813fc60c"
 
 
@@ -226,7 +201,7 @@ def test_gzipped_protobuf_traces_are_stored_as_spans(client, db_session, user):
     assert request_span.attributes == {
         "service.name": "claude-platform",
         "gen_ai.request.model": "claude-opus-4",
-        "gen_ai.usage.input_tokens": "1200",
+        "gen_ai.usage.input_tokens": 1200,
         "anthropic.session.id": "sesn_1",
         "trace_id": TRACE_ID,
         "span_id": "0000000000000003",
@@ -294,6 +269,7 @@ def test_protobuf_metrics_are_stored(client, db_session, user):
         ("/telemetry/v1/traces", b"not gzip", GZIP_PROTOBUF, 400),
         ("/telemetry/v1/traces", gzip.compress(b"\x0a\x00")[:-4], GZIP_PROTOBUF, 400),
         ("/telemetry/v1/traces", gzip.compress(b"\x00" * 100_000), GZIP_PROTOBUF, 413),
+        ("/telemetry/v1/traces", gzip.compress(b"{}" + b" " * 1023), GZIP_JSON, 413),
     ],
     ids=[
         "protobuf_without_signal",
@@ -304,6 +280,7 @@ def test_protobuf_metrics_are_stored(client, db_session, user):
         "bad_gzip",
         "truncated_gzip",
         "gzip_bomb",
+        "gzip_one_byte_over",
     ],
 )
 def test_undecodable_bodies_are_rejected(bare_client, path, body, headers, status):
@@ -324,3 +301,27 @@ def test_json_without_known_signals_is_accepted(bare_client, headers):
 
     assert response.status_code == 200, response.text
     assert response.json()["events_received"] == 0
+
+
+def test_gzip_body_at_the_cap_is_accepted(bare_client, small_cap):
+    body = gzip.compress(b"{}" + b" " * (small_cap - 2))
+
+    response = bare_client.post("/telemetry/v1/traces", content=body, headers=GZIP_JSON)
+
+    assert response.status_code == 200, response.text
+
+
+def test_ingest_stops_at_the_event_cap(bare_client):
+    body = ExportTraceServiceRequest(
+        resource_spans=[ResourceSpans(scope_spans=[ScopeSpans(spans=[span(1, "s")] * (MAX_EVENTS_PER_REQUEST + 5))])]
+    ).SerializeToString()
+
+    with (
+        patch("memory.common.settings.MAX_TELEMETRY_PAYLOAD_BYTES", 5 * 1024 * 1024),
+        patch("memory.api.telemetry.write_events_to_db") as mock_write,
+    ):
+        response = bare_client.post("/telemetry/v1/traces", content=body, headers=PROTOBUF)
+
+    assert response.status_code == 200, response.text
+    assert response.json()["events_received"] == MAX_EVENTS_PER_REQUEST
+    assert len(mock_write.call_args.args[0]) == MAX_EVENTS_PER_REQUEST

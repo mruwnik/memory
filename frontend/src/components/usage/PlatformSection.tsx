@@ -26,6 +26,7 @@ const TOKEN_TYPES = [
   ['cache_write_tokens', 'Cache write'],
 ] as const
 const OUTCOME_COLORS = ['#10b981', '#ef4444']
+const TEST_SPAN = 'anthropic.test'
 
 interface PlatformSectionProps {
   hours: number
@@ -56,7 +57,7 @@ export const PlatformSection = ({ hours, granularity, userId, apiKeyId, ready, r
     try {
       const [usageRes, spansRes] = await Promise.all([
         getPlatformUsage({ from, to, granularity, userId, apiKeyId }),
-        getRawEvents({ from, to, userId, apiKeyId, eventType: ['span'], limit: 20 }),
+        getRawEvents({ from, to, userId, apiKeyId, eventType: ['span'], excludeName: [TEST_SPAN], limit: 20 }),
       ])
       if (isStale()) return
       setUsage(usageRes)
@@ -80,16 +81,16 @@ export const PlatformSection = ({ hours, granularity, userId, apiKeyId, ready, r
     >
       {error && <Notice tone="error" onRetry={load}>{error}</Notice>}
       {!usage && !error && <LoadingState message="Loading Claude Platform traces..." />}
-      {usage && !hasData && (
-        <EmptyState message={
-          spans?.total
-            ? "Only the telemetry destination's test spans arrived in this period."
-            : 'No Claude Platform traces in this period. A Claude Console telemetry destination reports here when it points at this server\'s /telemetry endpoint.'
-        } />
-      )}
+      {usage && !hasData && <EmptyState message={emptyMessage(usage, spans)} />}
       {usage && hasData && <PlatformPanels usage={usage} spans={spans} split={split} onSplit={setSplit} />}
     </Section>
   )
+}
+
+const emptyMessage = (usage: PlatformUsageResponse, spans: TelemetryRawResponse | null): string => {
+  if (spans?.total) return 'Spans arrived in this period, but none were API requests, model requests or tool calls.'
+  if (usage.test_spans) return "Only the telemetry destination's test spans arrived in this period."
+  return 'No Claude Platform traces in this period. A Claude Console telemetry destination reports here when it points at this server\'s /telemetry endpoint.'
 }
 
 const PlatformPanels = ({ usage, spans, split, onSplit }: {
@@ -116,7 +117,9 @@ const PlatformPanels = ({ usage, spans, split, onSplit }: {
           hint={totals.requests ? `${Math.round((100 * totals.errors) / totals.requests)}% failed` : 'Messages API'} />
         <Stat label="Tokens" value={formatTokens(totals.tokens)} hint="Input, output and cache" />
         <Stat label="Estimated cost" value={totals.estimated_cost_usd === null ? '—' : formatCost(totals.estimated_cost_usd)}
-          hint="From memory's model prices, not billing" />
+          hint={totals.unpriced_tokens
+            ? `Excludes ${formatTokens(totals.unpriced_tokens)} unpriced tokens`
+            : "From memory's model prices, not billing"} />
         <Stat label="Latency (p50)" value={formatMs(totals.p50_ms)} hint={`p95 ${formatMs(totals.p95_ms)}`} />
         <Stat label="Time to first token (p50)" value={formatMs(totals.ttft_p50_ms)}
           hint={`p95 ${formatMs(totals.ttft_p95_ms)} · streaming only`} />
@@ -183,7 +186,10 @@ const StatsTable = ({ label, rows }: { label: string; rows: PlatformStats[] }) =
           <td className="text-right tabular-nums">{r.requests.toLocaleString()}</td>
           <td className="text-right tabular-nums">{r.errors.toLocaleString()}</td>
           <td className="text-right tabular-nums">{formatTokens(r.tokens)}</td>
-          <td className="text-right tabular-nums">{r.estimated_cost_usd === null ? '—' : formatCost(r.estimated_cost_usd)}</td>
+          <td className="text-right tabular-nums"
+            title={r.unpriced_tokens ? `Excludes ${formatTokens(r.unpriced_tokens)} unpriced tokens` : undefined}>
+            {r.estimated_cost_usd === null ? '—' : formatCost(r.estimated_cost_usd)}
+          </td>
           <td className="text-right tabular-nums">{formatMs(r.p50_ms)}</td>
           <td className="text-right tabular-nums">{formatMs(r.p95_ms)}</td>
         </tr>

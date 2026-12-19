@@ -93,6 +93,15 @@ class TelemetryEvent(Base):
         ),
         # GIN index for JSONB attribute queries
         Index("idx_telemetry_events_attrs", "attributes", postgresql_using="gin"),
+        # Span delivery is at-least-once; this makes a redelivery a no-op insert.
+        Index(
+            "telemetry_events_span_uniq",
+            "user_id",
+            text("(attributes ->> 'trace_id')"),
+            text("(attributes ->> 'span_id')"),
+            unique=True,
+            postgresql_where=text("event_type = 'span'"),
+        ),
     )
 
     def __repr__(self) -> str:

@@ -18,12 +18,18 @@ depends_on: Union[str, Sequence[str], None] = None
 
 
 def upgrade() -> None:
-    op.execute(
-        "CREATE UNIQUE INDEX telemetry_events_span_uniq ON telemetry_events "
-        "(user_id, (attributes->>'trace_id'), (attributes->>'span_id')) "
-        "WHERE event_type = 'span'"
-    )
+    # CONCURRENTLY: telemetry_events can be the largest table, and a plain build
+    # blocks every telemetry insert while it scans. A failed concurrent build
+    # leaves an invalid index behind, so drop any leftover before building.
+    with op.get_context().autocommit_block():
+        op.execute("DROP INDEX CONCURRENTLY IF EXISTS telemetry_events_span_uniq")
+        op.execute(
+            "CREATE UNIQUE INDEX CONCURRENTLY telemetry_events_span_uniq ON telemetry_events "
+            "(user_id, (attributes->>'trace_id'), (attributes->>'span_id')) "
+            "WHERE event_type = 'span'"
+        )
 
 
 def downgrade() -> None:
-    op.execute("DROP INDEX telemetry_events_span_uniq")
+    with op.get_context().autocommit_block():
+        op.execute("DROP INDEX CONCURRENTLY IF EXISTS telemetry_events_span_uniq")

@@ -11,12 +11,15 @@ from opentelemetry.proto.collector.metrics.v1.metrics_service_pb2 import ExportM
 from opentelemetry.proto.collector.trace.v1.trace_service_pb2 import ExportTraceServiceRequest
 from pydantic import BaseModel
 from sqlalchemy.orm import Session as DBSession
+from starlette.concurrency import run_in_threadpool
 
 from memory.api.auth import require_rest_access, request_api_key
 from memory.common import settings
 from memory.common.db.connection import get_session
 from memory.common.db.models import User
 from memory.common.telemetry import (
+    MAX_ATTRIBUTES,
+    MAX_EVENTS_PER_REQUEST,
     ParsedTelemetryEvent,
     parse_otlp_json,
     parse_otlp_payload,
@@ -27,20 +30,14 @@ router = APIRouter(prefix="/telemetry", tags=["telemetry"])
 
 # Protobuf isn't self-describing, so the route names the message: the three
 # export requests share a layout and the wrong one would decode as garbage.
-PROTOBUF_REQUESTS: dict[str, type[Message]] = {
-    "traces": ExportTraceServiceRequest,
-    "metrics": ExportMetricsServiceRequest,
-    "logs": ExportLogsServiceRequest,
+# Each comes with its resource, scope and record fields.
+PROTOBUF_REQUESTS: dict[str, tuple[type[Message], str, str, str]] = {
+    "traces": (ExportTraceServiceRequest, "resource_spans", "scope_spans", "spans"),
+    "metrics": (ExportMetricsServiceRequest, "resource_metrics", "scope_metrics", "metrics"),
+    "logs": (ExportLogsServiceRequest, "resource_logs", "scope_logs", "log_records"),
 }
 PROTOBUF_TYPES = {"application/x-protobuf", "application/protobuf"}
 JSON_TYPES = {"", "application/json"}
-
-# Maximum events extracted from a single OTLP payload. Even within the
-# byte cap an OTLP "metrics" payload can fan out to thousands of
-# datapoints; bound the in-memory list before it's handed off to a
-# background task so a burst of valid-but-fat payloads can't pile up
-# write_events_to_db invocations on the asyncio loop.
-_MAX_TELEMETRY_EVENTS_PER_REQUEST = 10000
 
 
 class IngestResponse(BaseModel):
@@ -72,7 +69,9 @@ def decompress(body: bytes, encoding: str, max_bytes: int) -> bytes:
         data = decompressor.decompress(body, max_bytes + 1)
     except zlib.error:
         raise HTTPException(status_code=400, detail="Invalid gzip body")
-    if len(data) > max_bytes:
+    # Input left over means the cap stopped decompression, not a short body. A 400
+    # would also make a Claude Console destination stop compressing for a day.
+    if len(data) > max_bytes or decompressor.unconsumed_tail:
         raise too_large(max_bytes)
     if not decompressor.eof:
         raise HTTPException(status_code=400, detail="Truncated gzip body")
@@ -90,6 +89,21 @@ def hex_span_ids(payload: dict) -> dict:
     return payload
 
 
+def prune(message: Message, resources_field: str, scopes_field: str, records_field: str) -> Message:
+    """Drop what the parse would skip, before MessageToDict expands all of it into dicts."""
+    budget = MAX_EVENTS_PER_REQUEST
+    for resource in getattr(message, resources_field):
+        del resource.resource.attributes[MAX_ATTRIBUTES:]
+        for scope in getattr(resource, scopes_field):
+            records = getattr(scope, records_field)
+            del records[budget:]
+            budget -= len(records)
+            for record in records:
+                if records_field != "metrics":
+                    del record.attributes[MAX_ATTRIBUTES:]
+    return message
+
+
 def parse_body(body: bytes, content_type: str, signal: str) -> list[ParsedTelemetryEvent]:
     media_type = content_type.split(";")[0].strip().lower()
     if media_type in JSON_TYPES:
@@ -99,16 +113,21 @@ def parse_body(body: bytes, content_type: str, signal: str) -> list[ParsedTeleme
             raise HTTPException(status_code=400, detail="Invalid OTLP JSON body")
     if media_type not in PROTOBUF_TYPES:
         raise HTTPException(status_code=415, detail=f"Unsupported Content-Type: {media_type}")
-    request_type = PROTOBUF_REQUESTS.get(signal)
-    if request_type is None:
+    if signal not in PROTOBUF_REQUESTS:
         raise HTTPException(
             status_code=415, detail="Post OTLP protobuf to /telemetry/v1/traces, /v1/metrics or /v1/logs"
         )
+    request_type, *fields = PROTOBUF_REQUESTS[signal]
     try:
         message = request_type.FromString(body)
     except DecodeError:
         raise HTTPException(status_code=400, detail="Invalid OTLP protobuf body")
+    message = prune(message, *fields)
     return parse_otlp_payload(hex_span_ids(MessageToDict(message, use_integers_for_enums=True)))
+
+
+def decode(body: bytes, encoding: str, content_type: str, signal: str, max_bytes: int) -> list[ParsedTelemetryEvent]:
+    return parse_body(decompress(body, encoding, max_bytes), content_type, signal)
 
 
 @router.post("/ingest", response_model=IngestResponse)
@@ -131,7 +150,8 @@ async def ingest_telemetry(
     export OTEL_EXPORTER_OTLP_ENDPOINT=https://your-server/telemetry
     export OTEL_EXPORTER_OTLP_HEADERS="Authorization=Bearer <your-token>"
     ```
-    A Claude Console telemetry destination takes the same base URL and header.
+    A Claude Console telemetry destination takes the same base URL and header;
+    set it to "Metadata only", since full-content batches can pass the size cap.
 
     Authentication: Requires Bearer token (same auth as other endpoints).
 
@@ -168,18 +188,18 @@ async def ingest_telemetry(
     if not body:
         return IngestResponse(status="accepted", events_received=0, events_stored=0)
 
-    body = decompress(body, request.headers.get("content-encoding", "").strip().lower(), max_bytes)
-    signal = request.url.path.rsplit("/", 1)[-1]
-    events = parse_body(body, request.headers.get("content-type", ""), signal)
+    # Decoding a few MiB of protobuf takes long enough to stall every other request on the loop.
+    events = await run_in_threadpool(
+        decode,
+        body,
+        request.headers.get("content-encoding", "").strip().lower(),
+        request.headers.get("content-type", ""),
+        request.url.path.rsplit("/", 1)[-1],
+        max_bytes,
+    )
 
     if not events:
         return IngestResponse(status="accepted", events_received=0, events_stored=0)
-
-    # Cap event count per request — a small payload of nested OTLP can
-    # still expand to a large datapoint list. Truncate rather than fail
-    # so a chatty collector doesn't lose the whole batch.
-    if len(events) > _MAX_TELEMETRY_EVENTS_PER_REQUEST:
-        events = events[:_MAX_TELEMETRY_EVENTS_PER_REQUEST]
 
     # Process in background to avoid blocking the response
     api_key = request_api_key(request, db)

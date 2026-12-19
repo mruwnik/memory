@@ -113,12 +113,13 @@ const rawResponse = (total: number) => ({
 
 const platformStats = (overrides: Record<string, unknown> = {}) => ({
   name: null, requests: 0, errors: 0, input_tokens: 0, output_tokens: 0, cache_read_tokens: 0,
-  cache_write_tokens: 0, tokens: 0, estimated_cost_usd: null, p50_ms: null, p95_ms: null,
+  cache_write_tokens: 0, tokens: 0, estimated_cost_usd: null, unpriced_tokens: 0, p50_ms: null, p95_ms: null,
   ttft_p50_ms: null, ttft_p95_ms: null, ...overrides,
 })
 
 const emptyPlatform = {
   from_time: 'a', to_time: 'b', granularity_minutes: 360, totals: platformStats(), series: [], models: [], workspaces: [], tools: [],
+  test_spans: 0,
 }
 
 const opus = platformStats({
@@ -346,6 +347,33 @@ describe('Usage page', () => {
     expect(await screen.findByText(/No Claude Platform traces in this period/)).toBeInTheDocument()
     expect(screen.queryByText('Tokens over time')).not.toBeInTheDocument()
     expect(await screen.findByText('Session activity')).toBeInTheDocument()
+  })
+
+  it('shows the priced cost and how many tokens it leaves out', async () => {
+    const platform = { ...busyPlatform, totals: { ...busyPlatform.totals, unpriced_tokens: 1200 } }
+    mockFetchRoutes(routes(regularUser, { platform }))
+    renderWithRouter(<Usage />)
+
+    const section = await screen.findByRole('region', { name: 'Claude Platform' })
+    expect(await within(section).findByText('Excludes 1.2K unpriced tokens')).toBeInTheDocument()
+    expect(within(section).getAllByText('$0.01').length).toBeGreaterThan(0)
+  })
+
+  it.each([
+    [{ test_spans: 2 }, 0, /Only the telemetry destination's test spans arrived/],
+    [{ test_spans: 2 }, 3, /none were API requests, model requests or tool calls/],
+  ])('says what arrived when nothing adds up to usage', async (platform, spans, message) => {
+    mockFetchRoutes(json({ ...routes(regularUser, { platform: { ...emptyPlatform, ...platform } }), 'event_type=span': { json: rawResponse(spans) } }))
+    renderWithRouter(<Usage />)
+
+    expect(await screen.findByText(message)).toBeInTheDocument()
+  })
+
+  it('leaves test spans out of the recent spans', async () => {
+    const fetchMock = mockFetchRoutes(routes(regularUser))
+    renderWithRouter(<Usage />)
+
+    await waitFor(() => expect(lastParams(fetchMock, 'event_type=span').getAll('exclude_name')).toEqual(['anthropic.test']))
   })
 
   it('keeps spans out of the Claude Code events', async () => {
