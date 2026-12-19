@@ -111,20 +111,47 @@ const rawResponse = (total: number) => ({
   })),
 })
 
+const platformStats = (overrides: Record<string, unknown> = {}) => ({
+  name: null, requests: 0, errors: 0, input_tokens: 0, output_tokens: 0, cache_read_tokens: 0,
+  cache_write_tokens: 0, tokens: 0, estimated_cost_usd: null, p50_ms: null, p95_ms: null,
+  ttft_p50_ms: null, ttft_p95_ms: null, ...overrides,
+})
+
+const emptyPlatform = {
+  from_time: 'a', to_time: 'b', granularity_minutes: 360, totals: platformStats(), series: [], models: [], workspaces: [], tools: [],
+}
+
+const opus = platformStats({
+  name: 'claude-opus-5-5', requests: 2, errors: 1, input_tokens: 1500, output_tokens: 300,
+  cache_read_tokens: 1000, cache_write_tokens: 500, tokens: 3300, estimated_cost_usd: 0.0123,
+  p50_ms: 2025, p95_ms: 3802.5, ttft_p50_ms: 800, ttft_p95_ms: 800,
+})
+
+const busyPlatform = {
+  ...emptyPlatform,
+  totals: { ...opus, name: null },
+  series: [{ ...opus, timestamp: '2026-10-28T00:00:00Z', model: 'claude-opus-5-5' }],
+  models: [opus],
+  workspaces: [{ ...opus, name: 'wrkspc_main' }],
+  tools: [{ name: 'web_search', calls: 1, errors: 0, p50_ms: 900, p95_ms: 900 }],
+}
+
 const toolUsageResponse = { from_time: 'a', to_time: 'b', session_count: 1, tools: [] }
 const sessionsResponse = { from_time: 'a', to_time: 'b', sessions: [] }
 const laptopKey = { id: 4, name: 'laptop', key_type: 'internal', user_id: 2, revoked: false }
 
 const routes = (
   me: typeof adminUser,
-  { usage = usageResponse([usageRow('memory', 1, 1000), usageRow('run', 0.5, 500)]), apiKeys = [] as unknown[], events = 3 }:
-    { usage?: unknown; apiKeys?: unknown[]; events?: number } = {},
+  { usage = usageResponse([usageRow('memory', 1, 1000), usageRow('run', 0.5, 500)]), apiKeys = [] as unknown[], events = 3, platform = emptyPlatform as unknown }:
+    { usage?: unknown; apiKeys?: unknown[]; events?: number; platform?: unknown } = {},
 ) => json({
   '/auth/me': { json: me },
   '/usage?': { json: usage },
   '/usage/api-keys': { json: apiKeys },
   '/usage/sessions': { json: sessionsResponse },
   '/usage/metrics': { json: metricsResponse },
+  '/usage/platform': { json: platform },
+  'event_type=span': { json: rawResponse(0) },
   '/usage/raw': { json: rawResponse(events) },
   '/usage/tools': { json: toolUsageResponse },
   '/audit': { json: { total: 0, offset: 0, limit: 50, events: [] } },
@@ -232,7 +259,7 @@ describe('Usage page', () => {
     mockFetchRoutes(json({ ...routes(regularUser), '/usage/raw': { status: 500, json: { detail: 'down' } } }))
     renderWithRouter(<Usage />)
 
-    expect(await screen.findByText('down')).toBeInTheDocument()
+    expect((await screen.findAllByText('down')).length).toBeGreaterThan(0)
     expect(await screen.findByText('$1.50')).toBeInTheDocument()
     expect(screen.getAllByText('—')).toHaveLength(2)
   })
@@ -249,6 +276,7 @@ describe('Usage page', () => {
 
     await waitFor(() => expect(lastParams(fetchMock, '/usage?').get('interval')).toBe(interval))
     await waitFor(() => expect(lastParams(fetchMock, '/usage/metrics').get('granularity')).toBe(granularity))
+    await waitFor(() => expect(lastParams(fetchMock, '/usage/platform').get('granularity')).toBe(granularity))
   })
 
   it('lets a regular user see usage on their own keys by sending no user filter', async () => {
@@ -291,6 +319,41 @@ describe('Usage page', () => {
     await waitFor(() => expect(lastParams(fetchMock, '/usage/sessions').get('api_key_id')).toBe('4'))
     expect(lastParams(fetchMock, '/usage/metrics').get('api_key_id')).toBe('4')
     expect(lastParams(fetchMock, '/usage/raw').get('api_key_id')).toBe('4')
+    expect(lastParams(fetchMock, '/usage/platform').get('api_key_id')).toBe('4')
+    expect(lastParams(fetchMock, 'event_type=span').get('api_key_id')).toBe('4')
     expect(screen.queryByText('Token usage by API key')).not.toBeInTheDocument()
+  })
+
+  it('shows the Claude Platform section on its own when only spans arrived', async () => {
+    mockFetchRoutes(routes(regularUser, { events: 0, platform: busyPlatform }))
+    renderWithRouter(<Usage />)
+
+    const platform = await screen.findByRole('region', { name: 'Claude Platform' })
+    expect(await within(platform).findByText('Tokens over time')).toBeInTheDocument()
+    expect(within(platform).getByText('50% failed')).toBeInTheDocument()
+    expect(within(platform).getByText('Estimated cost')).toBeInTheDocument()
+    expect(within(platform).getAllByText('claude-opus-5-5').length).toBeGreaterThan(0)
+    expect(within(platform).getByText('wrkspc_main')).toBeInTheDocument()
+    expect(within(platform).getByText('web_search')).toBeInTheDocument()
+    expect(await screen.findByText(/No Claude Code telemetry in this period/)).toBeInTheDocument()
+    expect(screen.queryByText('Session activity')).not.toBeInTheDocument()
+  })
+
+  it('explains how to send Claude Platform traces when there are none', async () => {
+    mockFetchRoutes(routes(regularUser))
+    renderWithRouter(<Usage />)
+
+    expect(await screen.findByText(/No Claude Platform traces in this period/)).toBeInTheDocument()
+    expect(screen.queryByText('Tokens over time')).not.toBeInTheDocument()
+    expect(await screen.findByText('Session activity')).toBeInTheDocument()
+  })
+
+  it('keeps spans out of the Claude Code events', async () => {
+    const fetchMock = mockFetchRoutes(routes(regularUser))
+    renderWithRouter(<Usage />)
+
+    await screen.findByText('Session activity')
+    const claudeCode = urls(fetchMock, '/usage/raw').filter((u) => !u.includes('event_type=span'))
+    expect(new URL(claudeCode.at(-1)!, 'http://x').searchParams.getAll('event_type')).toEqual(['metric', 'log'])
   })
 })

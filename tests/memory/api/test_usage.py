@@ -18,7 +18,9 @@ from memory.common.db.models import (
     Session,
     TelemetryEvent,
 )
-from memory.common.telemetry import ParsedTelemetryEvent, write_events_to_db
+from memory.common.llms.anthropic_provider import ANTHROPIC_MODELS
+from memory.common.llms.neutral import AgentUsage
+from memory.common.telemetry import ParsedTelemetryEvent, parse_otlp_payload, write_events_to_db
 
 NOW = datetime.now(timezone.utc)
 
@@ -598,6 +600,7 @@ def test_usage_includes_the_spend_bucket_that_from_falls_in(client, db_session, 
         ("/api/usage/sessions", {}, "token.usage", lambda body: body["sessions"]),
         ("/api/usage/tools", {}, "tool.token.usage", lambda body: body["tools"]),
         ("/api/usage", {}, "token.usage", lambda body: body["data"]),
+        ("/api/usage/platform", {}, "token.usage", lambda body: body["series"]),
     ],
 )
 def test_to_is_exclusive(client, db_session, user, path, params, event, rows):
@@ -607,3 +610,210 @@ def test_to_is_exclusive(client, db_session, user, path, params, event, rows):
 
     assert response.status_code == 200, response.text
     assert rows(response.json()) == []
+
+
+def otlp_span(
+    name: str,
+    span_id: str,
+    parent: str | None = None,
+    *,
+    trace: str = "aa" * 16,
+    kind: int = 1,
+    error: bool = False,
+    ms: float = 100,
+    minutes_ago: int = 5,
+    **attrs,
+) -> dict:
+    """An OTLP JSON span; ints are strings, as OTLP JSON and protobuf→dict give them."""
+    start = int((NOW - timedelta(minutes=minutes_ago)).timestamp() * 1e9)
+
+    def value(v):
+        if isinstance(v, int):
+            return {"intValue": str(v)}
+        if isinstance(v, float):
+            return {"doubleValue": v}
+        return {"stringValue": v}
+
+    return {
+        "traceId": trace,
+        "spanId": span_id,
+        "parentSpanId": parent or "",
+        "name": name,
+        "kind": kind,
+        "startTimeUnixNano": str(start),
+        "endTimeUnixNano": str(start + int(ms * 1e6)),
+        "status": {"code": 2 if error else 1},
+        "attributes": [{"key": k.replace("__", "."), "value": value(v)} for k, v in attrs.items()],
+    }
+
+
+def ingest_spans(user_id: int, spans: list[dict], api_key_id: int | None = None) -> None:
+    payload = {
+        "resourceSpans": [
+            {
+                "resource": {"attributes": [{"key": "service.name", "value": {"stringValue": "claude-platform"}}]},
+                "scopeSpans": [{"scope": {"name": "com.anthropic.claude-platform"}, "spans": spans}],
+            }
+        ]
+    }
+    write_events_to_db(parse_otlp_payload(payload), user_id, api_key_id)
+
+
+def span_usage(input: int, output: int, cache_read: int = 0, cache_write: int = 0, model: str = "claude-opus-5-5") -> dict:
+    return {
+        "gen_ai__request__model": model,
+        "gen_ai__response__model": model,
+        "anthropic__workspace__id": "wrkspc_main",
+        "gen_ai__usage__input_tokens": input,
+        "gen_ai__usage__output_tokens": output,
+        "gen_ai__usage__cache_read__input_tokens": cache_read,
+        "gen_ai__usage__cache_write__input_tokens": cache_write,
+    }
+
+
+def realistic_trace() -> list[dict]:
+    """A Messages request with a server tool between two model runs, a failed request,
+    a Managed Agents turn, and a destination test span."""
+    return [
+        # The API request span repeats its model requests' totals.
+        otlp_span("anthropic.messages.create", "01", kind=2, ms=4000, **span_usage(3000, 300, 1000, 500),
+                  gen_ai__response__time_to_first_chunk=0.8),
+        otlp_span("anthropic.model_request", "02", "01", ms=1500, **span_usage(1000, 100, cache_read=1000)),
+        otlp_span("anthropic.tool_use web_search", "03", "01", ms=900, gen_ai__tool__name="web_search"),
+        otlp_span("anthropic.model_request", "04", "01", ms=1500, **span_usage(2000, 200, cache_write=500)),
+        otlp_span("anthropic.messages.create", "05", kind=2, ms=50, error=True, trace="bb" * 16,
+                  gen_ai__request__model="claude-opus-5-5", anthropic__workspace__id="wrkspc_main",
+                  error__type="rate_limit_error", http__response__status_code=429),
+        otlp_span("anthropic.session.turn", "06", trace="cc" * 16, ms=9000,
+                  gen_ai__request__model="claude-haiku-5-5", anthropic__session__id="sesn_1",
+                  anthropic__workspace__id="wrkspc_agents"),
+        otlp_span("anthropic.model_request", "07", "06", trace="cc" * 16, ms=2000,
+                  **{**span_usage(400, 40, model="claude-haiku-5-5"), "anthropic__workspace__id": "wrkspc_agents"}),
+        otlp_span("anthropic.tool_use bash", "08", "06", trace="cc" * 16, ms=300, error=True,
+                  gen_ai__tool__name="bash", error__type="tool_error"),
+        otlp_span("anthropic.test", "09", trace="dd" * 16, kind=2, **span_usage(999_999, 999_999)),
+    ]
+
+
+def platform(client, **params) -> dict:
+    response = client.get("/api/usage/platform", params={**window(), "granularity": 1440, **params})
+    assert response.status_code == 200, response.text
+    return response.json()
+
+
+def tokens_of(stats: dict) -> tuple:
+    return tuple(stats[c] for c in ("input_tokens", "output_tokens", "cache_read_tokens", "cache_write_tokens", "tokens"))
+
+
+def test_platform_counts_tokens_once_per_model_request(client, db_session, user):
+    ingest_spans(user.id, realistic_trace())
+
+    body = platform(client)
+
+    # Model requests only: input includes cache, so uncached input is 3400 - 1000 - 500.
+    assert tokens_of(body["totals"]) == (1900, 340, 1000, 500, 3740)
+    assert {m["name"]: tokens_of(m) for m in body["models"]} == {
+        "claude-opus-5-5": (1500, 300, 1000, 500, 3300),
+        "claude-haiku-5-5": (400, 40, 0, 0, 440),
+    }
+    assert {w["name"]: w["tokens"] for w in body["workspaces"]} == {"wrkspc_main": 3300, "wrkspc_agents": 440}
+    assert [(p["model"], p["tokens"]) for p in sorted(body["series"], key=lambda p: p["tokens"])] == [
+        ("claude-haiku-5-5", 440),
+        ("claude-opus-5-5", 3300),
+    ]
+
+
+def test_platform_requests_errors_and_latency_come_from_api_request_spans(client, db_session, user):
+    ingest_spans(user.id, realistic_trace())
+
+    totals = platform(client)["totals"]
+
+    assert (totals["requests"], totals["errors"]) == (2, 1)
+    assert (totals["p50_ms"], totals["p95_ms"]) == pytest.approx((2025, 3802.5))
+    assert (totals["ttft_p50_ms"], totals["ttft_p95_ms"]) == pytest.approx((800, 800))
+
+
+def test_platform_tools(client, db_session, user):
+    ingest_spans(user.id, realistic_trace())
+
+    tools = platform(client)["tools"]
+
+    assert sorted((t["name"], t["calls"], t["errors"], t["p50_ms"]) for t in tools) == [
+        ("bash", 1, 1, pytest.approx(300)),
+        ("web_search", 1, 0, pytest.approx(900)),
+    ]
+
+
+def test_platform_estimates_cost_from_the_model_price_table(client, db_session, user):
+    ingest_spans(user.id, realistic_trace())
+
+    body = platform(client)
+
+    opus, haiku = (ANTHROPIC_MODELS[m].pricing for m in ("claude-opus-5-5", "claude-haiku-5-5"))
+    expected_opus = opus.cost(AgentUsage(0, 100, cache_read_tokens=1000)) + opus.cost(
+        AgentUsage(1500, 200, cache_write_tokens=500)
+    )
+    expected_haiku = haiku.cost(AgentUsage(400, 40))
+    models = {m["name"]: m["estimated_cost_usd"] for m in body["models"]}
+    assert models == pytest.approx({"claude-opus-5-5": float(expected_opus), "claude-haiku-5-5": float(expected_haiku)})
+    assert body["totals"]["estimated_cost_usd"] == pytest.approx(float(expected_opus + expected_haiku))
+
+
+def test_platform_prices_long_context_per_request(client, db_session, user):
+    haiku = ANTHROPIC_MODELS["claude-haiku-5-5"].pricing
+    assert haiku.long_context_threshold is not None
+    short = haiku.long_context_threshold // 2 + 1
+    ingest_spans(user.id, [
+        otlp_span("anthropic.model_request", f"0{i}", trace=f"{i}" * 32, **span_usage(short, 10, model="claude-haiku-5-5"))
+        for i in range(1, 3)
+    ])
+
+    cost = platform(client)["totals"]["estimated_cost_usd"]
+
+    # Two requests under the threshold, though together they're over it.
+    assert cost == pytest.approx(float(2 * haiku.cost(AgentUsage(short, 10))))
+
+
+def test_platform_leaves_unknown_models_unpriced(client, db_session, user):
+    ingest_spans(user.id, [otlp_span("anthropic.model_request", "01", **span_usage(100, 10, model="claude-unreleased"))])
+
+    body = platform(client)
+
+    assert [(m["name"], m["tokens"], m["estimated_cost_usd"]) for m in body["models"]] == [("claude-unreleased", 110, None)]
+    assert body["totals"]["estimated_cost_usd"] is None
+
+
+def test_platform_ignores_destination_test_spans(client, db_session, user):
+    ingest_spans(user.id, [otlp_span("anthropic.test", "01", kind=2, gen_ai__tool__name="x", **span_usage(5, 5))])
+
+    body = platform(client)
+
+    assert (body["totals"]["requests"], body["totals"]["tokens"], body["models"], body["tools"], body["series"]) == (0, 0, [], [], [])
+
+
+def test_platform_filters_by_api_key_user_and_time(client, db_session, user, other_user):
+    laptop = add_key(db_session, user.id, "laptop")
+    ingest_spans(user.id, [otlp_span("anthropic.model_request", "01", **span_usage(100, 1))], laptop.id)
+    ingest_spans(user.id, [otlp_span("anthropic.model_request", "02", **span_usage(200, 2))])
+    ingest_spans(user.id, [otlp_span("anthropic.model_request", "03", minutes_ago=120, **span_usage(400, 4))])
+    ingest_spans(other_user.id, [otlp_span("anthropic.model_request", "04", **span_usage(800, 8))])
+
+    assert platform(client)["totals"]["tokens"] == 101 + 202 + 808
+    assert platform(client, api_key_id=laptop.id)["totals"]["tokens"] == 101
+    assert platform(client, user_id=user.id)["totals"]["tokens"] == 101 + 202
+
+
+def test_platform_non_admin_sees_only_own_spans(regular_client, db_session, user, other_user):
+    ingest_spans(user.id, [otlp_span("anthropic.model_request", "01", **span_usage(100, 1))])
+    ingest_spans(other_user.id, [otlp_span("anthropic.model_request", "02", **span_usage(800, 8))])
+
+    assert platform(regular_client)["totals"]["tokens"] == 101
+
+
+def test_raw_filters_by_several_event_types(client, db_session, user):
+    add_event(db_session, user.id, "token.usage", 100)
+    ingest_spans(user.id, [otlp_span("anthropic.model_request", "01", **span_usage(100, 1))])
+
+    response = client.get("/api/usage/raw", params={**window(), "event_type": ["metric", "log"]})
+
+    assert [e["name"] for e in response.json()["events"]] == ["token.usage"]

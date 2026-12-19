@@ -1,6 +1,7 @@
-"""LLM usage: memory's own calls (llm_spend), agent runs, and Claude Code telemetry."""
+"""LLM usage: memory's own calls (llm_spend), agent runs, Claude Code telemetry and Claude Platform traces."""
 
 import re
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from functools import reduce
 from pathlib import PurePosixPath
@@ -12,12 +13,14 @@ from pydantic import BaseModel
 from sqlalchemy import (
     BigInteger,
     ColumnElement,
+    Float,
     Integer,
     Numeric,
     Select,
     Text,
     case,
     exists,
+    false,
     func,
     literal,
     null,
@@ -42,6 +45,8 @@ from memory.common.db.models import (
     TelemetryEvent,
     User,
 )
+from memory.common.llms.anthropic_provider import ANTHROPIC_MODELS
+from memory.common.llms.neutral import AgentUsage
 
 router = APIRouter(prefix="/api/usage", tags=["usage"])
 
@@ -229,7 +234,7 @@ def get_usage(
 
 @router.get("/raw")
 def get_raw_events(
-    event_type: str | None = Query(None, description="Filter by type (metric or log)"),
+    event_type: list[str] = Query(default=[], description="Only these types (metric, log, span)"),
     name: str | None = Query(None, description="Filter by event name"),
     session_id: str | None = Query(None, description="Filter by session ID"),
     source: str | None = Query(None, description="Filter by source (e.g., model name)"),
@@ -263,7 +268,7 @@ def get_raw_events(
         query = query.filter(TelemetryEvent.user_id == resolved_user_id)
 
     if event_type:
-        query = query.filter(TelemetryEvent.event_type == event_type)
+        query = query.filter(TelemetryEvent.event_type.in_(event_type))
     if name:
         query = query.filter(TelemetryEvent.name == name)
     if session_id:
@@ -688,4 +693,231 @@ def get_tool_usage_stats(
         to_time=to_time.isoformat(),
         session_count=session_count or 0,
         tools=sorted(map(stats, rows), key=lambda t: t.total_tokens, reverse=True),
+    )
+
+
+# Spans whose gen_ai.usage.* count once each. The API request span repeats its model
+# requests' totals, and session turns carry none
+# (platform.claude.com/docs/en/manage-claude/opentelemetry#counting-tokens).
+USAGE_SPANS = ("anthropic.model_request", "anthropic.compaction", "anthropic.session.outcome_evaluation")
+REQUEST_SPAN = "anthropic.messages.create"
+# A telemetry destination's connection check, not usage.
+TEST_SPAN = "anthropic.test"
+
+
+class PlatformStats(BaseModel):
+    name: str | None = None
+    requests: int = 0
+    errors: int = 0
+    input_tokens: int = 0
+    output_tokens: int = 0
+    cache_read_tokens: int = 0
+    cache_write_tokens: int = 0
+    tokens: int = 0
+    estimated_cost_usd: float | None = None
+    p50_ms: float | None = None
+    p95_ms: float | None = None
+    ttft_p50_ms: float | None = None
+    ttft_p95_ms: float | None = None
+
+
+class PlatformPoint(PlatformStats):
+    timestamp: str
+    model: str | None
+
+
+class PlatformTool(BaseModel):
+    name: str
+    calls: int
+    errors: int
+    p50_ms: float | None
+    p95_ms: float | None
+
+
+class PlatformUsageResponse(BaseModel):
+    from_time: str
+    to_time: str
+    granularity_minutes: int
+    totals: PlatformStats
+    series: list[PlatformPoint]
+    models: list[PlatformStats]
+    workspaces: list[PlatformStats]
+    tools: list[PlatformTool]
+
+
+def span_attr(key: str, type_: type[BigInteger] | type[Float] = BigInteger):
+    return TelemetryEvent.attributes[key].astext.cast(type_)
+
+
+def span_tokens(key: str):
+    return func.coalesce(func.sum(span_attr(key)), 0)
+
+
+def is_long_context(context_tokens) -> ColumnElement[bool]:
+    """Whether a span's own request crossed its model's long-context price threshold."""
+    thresholds = [
+        (TelemetryEvent.source == name, info.pricing.long_context_threshold)
+        for name, info in ANTHROPIC_MODELS.items()
+        if info.pricing.long_context_threshold is not None
+    ]
+    if not thresholds:
+        return false()
+    return case(*((model & (context_tokens > limit), True) for model, limit in thresholds), else_=False)
+
+
+def estimated_cost(model: str | None, usage: AgentUsage, long_context: bool) -> float | None:
+    info = ANTHROPIC_MODELS.get(model or "")
+    if info is None:
+        return None
+    # The sum spans many requests, so whether long-context rates apply was decided per request in SQL.
+    pricing = replace(info.pricing, long_context_threshold=0 if long_context else None)
+    return float(pricing.cost(usage))
+
+
+@router.get("/platform", response_model=PlatformUsageResponse)
+def get_platform_usage(
+    from_time: datetime | None = Query(None, alias="from", description="Start time (ISO format)"),
+    to_time: datetime | None = Query(None, alias="to", description="End time (ISO format), exclusive"),
+    granularity: int = Query(60, ge=1, le=1440, description="Time bucket size in minutes"),
+    api_key_id: int | None = Query(None, description="Filter by the API key that sent the spans"),
+    user_id: int | None = Query(None, description="Filter by user ID (admin only, omit for all users)"),
+    user: User = Depends(require_rest_access),
+    db: DBSession = Depends(get_session),
+) -> PlatformUsageResponse:
+    """
+    Claude Platform (API) usage from the traces a Claude Console telemetry destination sends.
+
+    Tokens are summed over model requests. Requests, errors, latency and time to
+    first token come from API request spans; tools from tool spans. Cost is an
+    estimate from memory's own model price table; models it doesn't know have none.
+    """
+    resolved_user_id = resolve_user_filter(user_id, user, db)
+    from_time, to_time = time_window(from_time, to_time, timedelta(days=7))
+
+    filters = [
+        TelemetryEvent.event_type == "span",
+        TelemetryEvent.name != TEST_SPAN,
+        TelemetryEvent.timestamp >= from_time,
+        TelemetryEvent.timestamp < to_time,
+    ]
+    if resolved_user_id is not None:
+        filters.append(TelemetryEvent.user_id == resolved_user_id)
+    if api_key_id is not None:
+        filters.append(TelemetryEvent.api_key_id == api_key_id)
+
+    bucket = func.date_bin(timedelta(minutes=granularity), TelemetryEvent.timestamp, BUCKET_ORIGIN).label("bucket")
+    model = TelemetryEvent.source.label("model")
+    workspace = TelemetryEvent.attributes["anthropic.workspace.id"].astext.label("workspace")
+    failed = or_(
+        TelemetryEvent.attributes["status_code"].astext == "error",
+        TelemetryEvent.attributes.has_key("error.type"),
+    )
+
+    def percentile(fraction: float, of):
+        return func.percentile_cont(fraction).within_group(of)
+
+    totals = PlatformStats()
+    models: dict[str | None, PlatformStats] = {}
+    workspaces: dict[str | None, PlatformStats] = {}
+    series: dict[tuple[datetime, str | None], PlatformPoint] = {}
+
+    def point(ts: datetime, name: str | None) -> PlatformPoint:
+        return series.setdefault((ts, name), PlatformPoint(timestamp=ts.isoformat(), model=name))
+
+    input_tokens = span_attr("gen_ai.usage.input_tokens")
+    usage_rows = db.execute(
+        select(
+            bucket,
+            model,
+            workspace,
+            is_long_context(input_tokens).label("long_context"),
+            span_tokens("gen_ai.usage.input_tokens").label("input"),
+            span_tokens("gen_ai.usage.output_tokens").label("output"),
+            span_tokens("gen_ai.usage.cache_read.input_tokens").label("cache_read"),
+            span_tokens("gen_ai.usage.cache_write.input_tokens").label("cache_write"),
+        )
+        .where(*filters, TelemetryEvent.name.in_(USAGE_SPANS))
+        .group_by("bucket", "model", "workspace", "long_context")
+    ).all()
+    for r in usage_rows:
+        input_, output, cache_read, cache_write = map(int, (r.input, r.output, r.cache_read, r.cache_write))
+        # gen_ai.usage.input_tokens includes cache reads and writes.
+        usage = AgentUsage(
+            input_tokens=input_ - cache_read - cache_write,
+            output_tokens=output,
+            cache_read_tokens=cache_read,
+            cache_write_tokens=cache_write,
+        )
+        cost = estimated_cost(r.model, usage, r.long_context)
+        for stats in (
+            totals,
+            models.setdefault(r.model, PlatformStats(name=r.model)),
+            workspaces.setdefault(r.workspace, PlatformStats(name=r.workspace)),
+            point(r.bucket, r.model),
+        ):
+            stats.input_tokens += usage.input_tokens
+            stats.output_tokens += usage.output_tokens
+            stats.cache_read_tokens += usage.cache_read_tokens
+            stats.cache_write_tokens += usage.cache_write_tokens
+            stats.tokens += input_ + output
+            if cost is not None:
+                stats.estimated_cost_usd = (stats.estimated_cost_usd or 0) + cost
+
+    ttft_ms = span_attr("gen_ai.response.time_to_first_chunk", Float) * 1000
+    request_columns = [
+        func.count().label("requests"),
+        func.count().filter(failed).label("errors"),
+        percentile(0.5, TelemetryEvent.value).label("p50"),
+        percentile(0.95, TelemetryEvent.value).label("p95"),
+        percentile(0.5, ttft_ms).label("ttft_p50"),
+        percentile(0.95, ttft_ms).label("ttft_p95"),
+    ]
+
+    def requests_by(*groups):
+        # The API's server span, not the SDK's client span for the same request.
+        return db.execute(
+            select(*groups, *request_columns)
+            .where(*filters, TelemetryEvent.name == REQUEST_SPAN, TelemetryEvent.attributes["kind"].astext == "server")
+            .group_by(*groups)
+        ).all()
+
+    def add_requests(stats: PlatformStats, r) -> None:
+        stats.requests, stats.errors = r.requests, r.errors
+        stats.p50_ms, stats.p95_ms, stats.ttft_p50_ms, stats.ttft_p95_ms = r.p50, r.p95, r.ttft_p50, r.ttft_p95
+
+    for r in requests_by():
+        add_requests(totals, r)
+    for r in requests_by(model):
+        add_requests(models.setdefault(r.model, PlatformStats(name=r.model)), r)
+    for r in requests_by(workspace):
+        add_requests(workspaces.setdefault(r.workspace, PlatformStats(name=r.workspace)), r)
+    for r in requests_by(bucket, model):
+        p = point(r.bucket, r.model)
+        p.requests, p.errors = r.requests, r.errors
+
+    tool_rows = db.execute(
+        select(
+            TelemetryEvent.tool_name,
+            func.count().label("calls"),
+            func.count().filter(failed).label("errors"),
+            percentile(0.5, TelemetryEvent.value).label("p50"),
+            percentile(0.95, TelemetryEvent.value).label("p95"),
+        )
+        .where(*filters, TelemetryEvent.tool_name.isnot(None))
+        .group_by(TelemetryEvent.tool_name)
+        .order_by(func.count().desc())
+    ).all()
+
+    def largest(groups: dict) -> list[PlatformStats]:
+        return sorted(groups.values(), key=lambda g: (g.tokens, g.requests), reverse=True)
+
+    return PlatformUsageResponse(
+        from_time=from_time.isoformat(),
+        to_time=to_time.isoformat(),
+        granularity_minutes=granularity,
+        totals=totals,
+        series=sorted(series.values(), key=lambda p: (p.timestamp, p.model or "")),
+        models=largest(models),
+        workspaces=largest(workspaces),
+        tools=[PlatformTool(name=r.tool_name, calls=r.calls, errors=r.errors, p50_ms=r.p50, p95_ms=r.p95) for r in tool_rows],
     )

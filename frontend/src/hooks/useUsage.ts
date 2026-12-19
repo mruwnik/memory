@@ -92,6 +92,42 @@ export interface SessionStatsResponse {
   sessions: SessionStats[]
 }
 
+export interface PlatformStats {
+  name: string | null
+  requests: number
+  errors: number
+  input_tokens: number
+  output_tokens: number
+  cache_read_tokens: number
+  cache_write_tokens: number
+  tokens: number
+  /** From memory's model price table; null when no model in the group is priced. */
+  estimated_cost_usd: number | null
+  p50_ms: number | null
+  p95_ms: number | null
+  ttft_p50_ms: number | null
+  ttft_p95_ms: number | null
+}
+
+export interface PlatformTool {
+  name: string
+  calls: number
+  errors: number
+  p50_ms: number | null
+  p95_ms: number | null
+}
+
+export interface PlatformUsageResponse {
+  from_time: string
+  to_time: string
+  granularity_minutes: number
+  totals: PlatformStats
+  series: (PlatformStats & { timestamp: string; model: string | null })[]
+  models: PlatformStats[]
+  workspaces: PlatformStats[]
+  tools: PlatformTool[]
+}
+
 export interface TelemetryApiKey {
   id: number
   name: string | null
@@ -165,7 +201,7 @@ export const useUsage = () => {
 
   const getRawEvents = useCallback(async (
     options: {
-      eventType?: string
+      eventType?: string[]
       name?: string
       sessionId?: string
       source?: string
@@ -178,7 +214,7 @@ export const useUsage = () => {
     } = {}
   ): Promise<TelemetryRawResponse> => {
     const params = new URLSearchParams()
-    if (options.eventType) params.set('event_type', options.eventType)
+    options.eventType?.forEach(t => params.append('event_type', t))
     if (options.name) params.set('name', options.name)
     if (options.sessionId) params.set('session_id', options.sessionId)
     if (options.source) params.set('source', options.source)
@@ -259,6 +295,22 @@ export const useUsage = () => {
     return parseJsonResponse<SessionStatsResponse>(response)
   }, [apiCall])
 
+  const getPlatformUsage = useCallback(async (
+    options: { from: Date; to: Date; granularity: number; apiKeyId?: number; userId?: number },
+  ): Promise<PlatformUsageResponse> => {
+    const params = new URLSearchParams({
+      from: options.from.toISOString(),
+      to: options.to.toISOString(),
+      granularity: options.granularity.toString(),
+    })
+    if (options.apiKeyId !== undefined) params.set('api_key_id', options.apiKeyId.toString())
+    if (options.userId !== undefined) params.set('user_id', options.userId.toString())
+
+    const response = await apiCall(`/api/usage/platform?${params}`)
+    if (!response.ok) throw await apiError(response, 'Failed to fetch Claude Platform usage')
+    return parseJsonResponse<PlatformUsageResponse>(response)
+  }, [apiCall])
+
   const getApiKeysWithTelemetry = useCallback(async (userId?: number): Promise<TelemetryApiKey[]> => {
     const params = new URLSearchParams()
     if (userId !== undefined) params.set('user_id', userId.toString())
@@ -273,6 +325,7 @@ export const useUsage = () => {
     getMetrics,
     getToolUsage,
     getSessionStats,
+    getPlatformUsage,
     getApiKeysWithTelemetry,
   }
 }

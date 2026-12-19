@@ -66,7 +66,7 @@ describe('useUsage getRawEvents', () => {
     const from = new Date('2024-01-01T00:00:00.000Z')
     const to = new Date('2024-01-02T00:00:00.000Z')
     await setup().getRawEvents({
-      eventType: 'tool',
+      eventType: ['metric', 'log'],
       name: 'Bash',
       sessionId: 's1',
       source: 'cli',
@@ -78,7 +78,7 @@ describe('useUsage getRawEvents', () => {
       userId: 7,
     })
     const { url } = callTo(fetchMock, '/usage/raw')
-    expect(url).toContain('event_type=tool')
+    expect(url).toContain('event_type=metric&event_type=log')
     expect(url).toContain('name=Bash')
     expect(url).toContain('session_id=s1')
     expect(url).toContain('source=cli')

@@ -50,8 +50,10 @@ describe('RecentEventsTable', () => {
     ['cost.usage', 0.12345, '$0.12'],
     ['token.usage', 12345, '12,345'],
     ['session.count', 7, '7'],
+    ['anthropic.messages.create', 1234.5, '1,235 ms'],
   ])('formats value for %s as %s', (name, value, expected) => {
-    render(<RecentEventsTable events={[makeEvent({ name, value })]} />)
+    const event_type = name.startsWith('anthropic.') ? 'span' : 'metric'
+    render(<RecentEventsTable events={[makeEvent({ name, value, event_type })]} />)
     expect(screen.getByText(expected)).toBeInTheDocument()
   })
 

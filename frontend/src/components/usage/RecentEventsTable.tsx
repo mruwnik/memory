@@ -26,9 +26,9 @@ export const RecentEventsTable: React.FC<RecentEventsTableProps> = ({ events }) 
           {events.slice(0, 20).map(event => (
             <tr key={event.id}>
               <td className="text-slate-600 whitespace-nowrap">{formatTime(event.timestamp)}</td>
-              <td><Badge tone={eventTone(event.name)}>{event.name}</Badge></td>
+              <td><Badge tone={eventTone(event)}>{event.name}</Badge></td>
               <td className="text-slate-600 truncate max-w-32">{event.source || event.tool_name || '-'}</td>
-              <td className="text-right font-mono text-slate-700">{formatValue(event.name, event.value)}</td>
+              <td className="text-right font-mono text-slate-700">{formatValue(event)}</td>
             </tr>
           ))}
         </tbody>
@@ -45,16 +45,18 @@ function formatTime(isoString: string): string {
     : formatUserDateTime(isoString, { month: 'short', day: 'numeric', ...time })
 }
 
-function eventTone(name: string): Tone {
-  if (name.includes('error')) return 'danger'
+function eventTone({ name, attributes }: TelemetryEvent): Tone {
+  if (name.includes('error') || attributes.status_code === 'error') return 'danger'
   if (name.includes('token')) return 'info'
   if (name.includes('cost')) return 'success'
   if (name.includes('session')) return 'primary'
   return 'neutral'
 }
 
-function formatValue(name: string, value: number | null): string {
+function formatValue({ event_type, name, value }: TelemetryEvent): string {
   if (value === null) return '-'
+  // A span's value is its duration.
+  if (event_type === 'span') return `${Math.round(value).toLocaleString()} ms`
   if (name.includes('cost')) return formatCost(value)
   if (name.includes('token')) return value.toLocaleString()
   return value.toString()

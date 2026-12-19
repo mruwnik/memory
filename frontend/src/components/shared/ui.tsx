@@ -63,16 +63,19 @@ interface SectionProps {
   className?: string
 }
 
-export const Section = ({ title, description, actions, children, className }: SectionProps) => (
-  <section className={cx('space-y-3', className)}>
-    <div className="flex flex-wrap items-center justify-between gap-2">
-      {title && <h2 className="text-lg font-semibold text-slate-800">{title}</h2>}
-      {actions && <div className="ml-auto flex flex-wrap items-center gap-2">{actions}</div>}
-    </div>
-    {description && <div className="text-sm text-slate-600">{description}</div>}
-    {children}
-  </section>
-)
+export const Section = ({ title, description, actions, children, className }: SectionProps) => {
+  const titleId = useId()
+  return (
+    <section aria-labelledby={title ? titleId : undefined} className={cx('space-y-3', className)}>
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        {title && <h2 id={titleId} className="text-lg font-semibold text-slate-800">{title}</h2>}
+        {actions && <div className="ml-auto flex flex-wrap items-center gap-2">{actions}</div>}
+      </div>
+      {description && <div className="text-sm text-slate-600">{description}</div>}
+      {children}
+    </section>
+  )
+}
 
 // ---- Containers ----
 

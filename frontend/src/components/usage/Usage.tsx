@@ -21,6 +21,7 @@ import { ToolBreakdownChart } from './ToolBreakdownChart'
 import { SessionBreakdownChart } from './SessionBreakdownChart'
 import { GROUP_LABELS, Measure, UsageChart } from './UsageChart'
 import { AuditLog } from './AuditLog'
+import { PlatformSection } from './PlatformSection'
 import UserSelector, { useUserSelection } from '@/components/common/UserSelector'
 import {
   ButtonLink, Card, CardGrid, EmptyState, LoadingState, Notice, Page, RefreshButton, Section, Select, Tabs, ToggleGroup, Toolbar,
@@ -52,7 +53,7 @@ const Usage = () => {
     <Page
       title="Usage"
       width="wide"
-      description="What LLMs cost: memory's own calls, agent runs and Claude Code."
+      description="What LLMs cost: memory's own calls, agent runs, Claude Code and the Claude Platform."
     >
       {isAdmin ? (
         <Tabs label="Usage views" value={view} onChange={setView}
@@ -72,6 +73,7 @@ const UsageView = ({ isAdmin }: { isAdmin: boolean }) => {
   const [measure, setMeasure] = useState<Measure>('cost')
   const [selectedUser, setSelectedUser] = useUserSelection('usageSelectedUser', true)
   const [lastRefresh, setLastRefresh] = useState<Date | null>(null)
+  const [refreshes, setRefreshes] = useState(0)
 
   const [usage, setUsage] = useState<UsageResponse | null>(null)
   const [usageError, setUsageError] = useState<string | null>(null)
@@ -157,7 +159,7 @@ const UsageView = ({ isAdmin }: { isAdmin: boolean }) => {
       const filters = { from, to, userId, apiKeyId }
       const [sessionRes, eventsRes, toolRes, sessionStatsRes, keyUsageRes] = await Promise.all([
         getMetrics('session.count', { ...filters, granularity, groupBy: [] }),
-        getRawEvents({ ...filters, limit: 50 }),
+        getRawEvents({ ...filters, eventType: ['metric', 'log'], limit: 50 }),
         getToolUsage({ from, to, userId }),
         getSessionStats(filters),
         apiKeyId === undefined
@@ -186,6 +188,7 @@ const UsageView = ({ isAdmin }: { isAdmin: boolean }) => {
   const refresh = () => {
     loadUsage()
     loadTelemetry()
+    setRefreshes(n => n + 1)
   }
 
   const totalCost = usage?.data.reduce((sum, d) => sum + d.cost_usd, 0) ?? 0
@@ -203,6 +206,19 @@ const UsageView = ({ isAdmin }: { isAdmin: boolean }) => {
       </>}>
         <ToggleGroup label="Time range" options={RANGES} value={range} onChange={changeRange} />
         <UserSelector value={selectedUser} onChange={changeUser} showAllOption />
+        {apiKeys.length > 0 && (
+          <Select
+            aria-label="API key"
+            className="sm:w-auto"
+            value={apiKeyId ?? ''}
+            onChange={(e) => setApiKeyId(e.target.value ? Number(e.target.value) : undefined)}
+          >
+            <option value="">All API keys</option>
+            {apiKeys.map((k) => (
+              <option key={k.id} value={k.id}>{apiKeyName(k)}</option>
+            ))}
+          </Select>
+        )}
       </Toolbar>
 
       {usageError && <Notice tone="error" onRetry={loadUsage}>{usageError}</Notice>}
@@ -248,18 +264,6 @@ const UsageView = ({ isAdmin }: { isAdmin: boolean }) => {
       <Section
         title="Claude Code"
         description="Sessions, events and tools from the telemetry Claude Code sends to this server."
-        actions={apiKeys.length > 0 && (
-          <Select
-            aria-label="API key"
-            value={apiKeyId ?? ''}
-            onChange={(e) => setApiKeyId(e.target.value ? Number(e.target.value) : undefined)}
-          >
-            <option value="">All API keys</option>
-            {apiKeys.map((k) => (
-              <option key={k.id} value={k.id}>{apiKeyName(k)}</option>
-            ))}
-          </Select>
-        )}
       >
         {telemetryError && <Notice tone="error" onRetry={loadTelemetry}>{telemetryError}</Notice>}
         {!recentEvents && !telemetryError && <LoadingState message="Loading Claude Code telemetry..." />}
@@ -300,6 +304,9 @@ const UsageView = ({ isAdmin }: { isAdmin: boolean }) => {
           </CardGrid>
         )}
       </Section>
+
+      <PlatformSection hours={rangeSpec.hours} granularity={rangeSpec.granularity} userId={userId} apiKeyId={apiKeyId}
+        ready={userReady} refreshes={refreshes} />
     </>
   )
 }

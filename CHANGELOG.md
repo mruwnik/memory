@@ -25,6 +25,7 @@ a new, empty `## Unreleased` above it.
 ### Changes
 - Telemetry ingest stores OTLP traces as `span` events, so a Claude Console telemetry destination pointed at `https://<host>/telemetry` (header `Authorization: Bearer <write-scope key>`) records its spans. Prompt, reply and tool content in "full content" exports is dropped, and redelivered spans are stored once.
 - `/telemetry/v1/*` accepts OTLP protobuf as well as JSON, and gzip-encoded bodies. An unsupported Content-Type or Content-Encoding now gets a 415, and an undecodable body a 400, where both used to be accepted and silently dropped.
+- `/usage` has a Claude Platform section built from those spans: requests, failure rate, latency and time to first token from API request spans, tokens by model, type and workspace counted once per model request, tool calls, recent spans, and a cost estimate from memory's model prices. Destination test spans are left out. The API key filter moved to the toolbar and applies to both Claude Code and Claude Platform, and Claude Code's recent events no longer include spans. New endpoint `GET /api/usage/platform`; `/api/usage/raw` takes `event_type` more than once.
 
 ### Required env vars
 None

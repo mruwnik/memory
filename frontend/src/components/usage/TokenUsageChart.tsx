@@ -17,11 +17,17 @@ import { AXIS_STYLE, ChartFigure } from '@/components/shared/ChartFigure'
 interface TokenUsageChartProps {
   data: TelemetryMetricsResponse | null
   seriesOf?: (point: TelemetryMetricDataPoint) => string
+  /** What the values count, for the accessible description. */
+  measure?: string
+  /** One per series, in order of first appearance. */
+  colors?: string[]
 }
+
+const COLORS = ['#3b82f6', '#10b981', '#f59e0b', '#ef4444', '#8b5cf6']
 
 const bySource = (point: TelemetryMetricDataPoint) => point.source || 'unknown'
 
-export const TokenUsageChart: React.FC<TokenUsageChartProps> = ({ data, seriesOf = bySource }) => {
+export const TokenUsageChart: React.FC<TokenUsageChartProps> = ({ data, seriesOf = bySource, measure = 'Tokens', colors = COLORS }) => {
   if (!data || data.data.length === 0) {
     return <EmptyState message="No token usage data available" />
   }
@@ -46,20 +52,21 @@ export const TokenUsageChart: React.FC<TokenUsageChartProps> = ({ data, seriesOf
     }
   }
 
-  // Convert to chart data
+  // A series missing from a bucket is zero there; left undefined, the stacked areas break apart.
+  const zeros = Object.fromEntries(Array.from(sources, source => [source, 0]))
   const chartData = Array.from(byTimestamp.entries())
     .map(([timestamp, values]) => ({
       timestamp,
       time: formatBucket(timestamp, data.granularity_minutes),
+      ...zeros,
       ...values,
     }))
     .sort((a, b) => a.timestamp.localeCompare(b.timestamp))
 
-  const colors = ['#3b82f6', '#10b981', '#f59e0b', '#ef4444', '#8b5cf6']
   const sourceList = Array.from(sources)
 
   return (
-    <ChartFigure label={`Tokens over time, stacked as areas by ${sourceList.join(', ')}.`}
+    <ChartFigure label={`${measure} over time, stacked as areas by ${sourceList.join(', ')}.`}
       columns={['Time', ...sourceList]}
       rows={chartData.map(point => [point.time, ...sourceList.map(source => ((point as Record<string, unknown>)[source] as number | undefined ?? 0).toLocaleString())])}>
     <ResponsiveContainer width="100%" height={250}>
