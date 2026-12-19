@@ -18,7 +18,7 @@ export const UsageSummaryCards: React.FC<UsageSummaryCardsProps> = ({
   eventCount,
 }) => (
   <StatGrid>
-    <Stat label="Total cost" value={formatCost(totalCost)} hint="All sources" />
+    <Stat label="Total cost" value={formatCost(totalCost)} hint="Memory, agent runs and Claude Code" />
     <Stat label="Total tokens" value={formatTokens(totalTokens)} hint="Input, output and cache" />
     <Stat label="Sessions" value={totalSessions?.toString() ?? '—'} hint="Claude Code" />
     <Stat label="Events" value={eventCount?.toString() ?? '—'} hint="Claude Code" />

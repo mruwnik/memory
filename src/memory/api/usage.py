@@ -789,7 +789,8 @@ def get_platform_usage(
 
     Tokens are summed over model requests. Requests, errors, latency and time to
     first token come from API request spans; tools from tool spans. Cost is an
-    estimate from memory's own model price table; models it doesn't know have none.
+    estimate from memory's own model price table; a group with tokens on a model
+    it doesn't know has none.
     """
     resolved_user_id = resolve_user_filter(user_id, user, db)
     from_time, to_time = time_window(from_time, to_time, timedelta(days=7))
@@ -820,6 +821,7 @@ def get_platform_usage(
     models: dict[str | None, PlatformStats] = {}
     workspaces: dict[str | None, PlatformStats] = {}
     series: dict[tuple[datetime, str | None], PlatformPoint] = {}
+    unpriced: list[PlatformStats] = []
 
     def point(ts: datetime, name: str | None) -> PlatformPoint:
         return series.setdefault((ts, name), PlatformPoint(timestamp=ts.isoformat(), model=name))
@@ -860,8 +862,13 @@ def get_platform_usage(
             stats.cache_read_tokens += usage.cache_read_tokens
             stats.cache_write_tokens += usage.cache_write_tokens
             stats.tokens += input_ + output
-            if cost is not None:
+            if cost is None:
+                unpriced.append(stats)
+            else:
                 stats.estimated_cost_usd = (stats.estimated_cost_usd or 0) + cost
+    # A sum over only the priced models would read as the whole cost.
+    for stats in unpriced:
+        stats.estimated_cost_usd = None
 
     ttft_ms = span_attr("gen_ai.response.time_to_first_chunk", Float) * 1000
     request_columns = [

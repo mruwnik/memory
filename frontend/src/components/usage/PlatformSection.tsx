@@ -75,6 +75,7 @@ export const PlatformSection = ({ hours, granularity, userId, apiKeyId, ready, r
   return (
     <Section
       title="Claude Platform"
+      region
       description="Requests, tokens and latency from the traces a Claude Console telemetry destination sends to this server."
     >
       {error && <Notice tone="error" onRetry={load}>{error}</Notice>}

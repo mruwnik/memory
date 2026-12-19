@@ -1,4 +1,5 @@
 import json
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from uuid import uuid4
@@ -600,7 +601,6 @@ def test_usage_includes_the_spend_bucket_that_from_falls_in(client, db_session, 
         ("/api/usage/sessions", {}, "token.usage", lambda body: body["sessions"]),
         ("/api/usage/tools", {}, "tool.token.usage", lambda body: body["tools"]),
         ("/api/usage", {}, "token.usage", lambda body: body["data"]),
-        ("/api/usage/platform", {}, "token.usage", lambda body: body["series"]),
     ],
 )
 def test_to_is_exclusive(client, db_session, user, path, params, event, rows):
@@ -774,6 +774,18 @@ def test_platform_prices_long_context_per_request(client, db_session, user):
     assert cost == pytest.approx(float(2 * haiku.cost(AgentUsage(short, 10))))
 
 
+def test_platform_prices_long_requests_at_long_context_rates(client, db_session, user):
+    haiku = ANTHROPIC_MODELS["claude-haiku-5-5"].pricing
+    assert haiku.long_context_threshold is not None
+    long = haiku.long_context_threshold + 1000
+    ingest_spans(user.id, [otlp_span("anthropic.model_request", "01", **span_usage(long, 10, model="claude-haiku-5-5"))])
+
+    cost = platform(client)["totals"]["estimated_cost_usd"]
+
+    assert cost == pytest.approx(float(haiku.cost(AgentUsage(long, 10))))
+    assert cost > float(replace(haiku, long_context_threshold=None).cost(AgentUsage(long, 10)))
+
+
 def test_platform_leaves_unknown_models_unpriced(client, db_session, user):
     ingest_spans(user.id, [otlp_span("anthropic.model_request", "01", **span_usage(100, 10, model="claude-unreleased"))])
 
@@ -781,6 +793,29 @@ def test_platform_leaves_unknown_models_unpriced(client, db_session, user):
 
     assert [(m["name"], m["tokens"], m["estimated_cost_usd"]) for m in body["models"]] == [("claude-unreleased", 110, None)]
     assert body["totals"]["estimated_cost_usd"] is None
+
+
+def test_platform_gives_no_total_cost_when_some_tokens_are_unpriced(client, db_session, user):
+    ingest_spans(user.id, [
+        otlp_span("anthropic.model_request", "01", **span_usage(100, 10)),
+        otlp_span("anthropic.model_request", "02", **span_usage(100, 10, model="claude-unreleased")),
+    ])
+
+    body = platform(client)
+
+    assert {m["name"]: m["estimated_cost_usd"] is None for m in body["models"]} == {
+        "claude-opus-5-5": False,
+        "claude-unreleased": True,
+    }
+    assert (body["totals"]["estimated_cost_usd"], body["workspaces"][0]["estimated_cost_usd"]) == (None, None)
+
+
+def test_platform_to_is_exclusive(client, db_session, user):
+    ingest_spans(user.id, [otlp_span("anthropic.model_request", "01", minutes_ago=0, **span_usage(100, 10))])
+
+    body = platform(client, to=NOW.isoformat())
+
+    assert (body["series"], body["totals"]["tokens"]) == ([], 0)
 
 
 def test_platform_ignores_destination_test_spans(client, db_session, user):

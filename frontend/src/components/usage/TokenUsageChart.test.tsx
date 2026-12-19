@@ -65,12 +65,13 @@ describe('TokenUsageChart', () => {
     expect(chart[0].b).toBe(25)
   })
 
-  it('renders one Area per unique source', () => {
+  it('renders one Area per unique source, zero where a source has no data', () => {
     const data = makeResponse([
       { timestamp: '2026-05-29T00:00:00Z', source: 'a', sum: 1 },
       { timestamp: '2026-05-29T01:00:00Z', source: 'b', sum: 2 },
     ])
     render(<TokenUsageChart data={data} />)
+    expect(readData().map((p: Record<string, number>) => [p.a, p.b])).toEqual([[1, 0], [0, 2]])
     const keys = screen.getAllByTestId('area').map((el) => el.getAttribute('data-key'))
     expect(new Set(keys)).toEqual(new Set(['a', 'b']))
   })

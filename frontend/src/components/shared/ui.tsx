@@ -57,16 +57,18 @@ export const Page = ({ title, back, description, actions, width = 'default', fil
 
 interface SectionProps {
   title?: ReactNode
+  /** Make the section a landmark named by its title, for pages with several independent parts. */
+  region?: boolean
   description?: ReactNode
   actions?: ReactNode
   children?: ReactNode
   className?: string
 }
 
-export const Section = ({ title, description, actions, children, className }: SectionProps) => {
+export const Section = ({ title, region, description, actions, children, className }: SectionProps) => {
   const titleId = useId()
   return (
-    <section aria-labelledby={title ? titleId : undefined} className={cx('space-y-3', className)}>
+    <section aria-labelledby={region && title ? titleId : undefined} className={cx('space-y-3', className)}>
       <div className="flex flex-wrap items-center justify-between gap-2">
         {title && <h2 id={titleId} className="text-lg font-semibold text-slate-800">{title}</h2>}
         {actions && <div className="ml-auto flex flex-wrap items-center gap-2">{actions}</div>}

@@ -11,7 +11,7 @@ describe('UsageSummaryCards', () => {
     expect(screen.getByText('Total cost')).toBeInTheDocument()
     expect(screen.getByText('Sessions')).toBeInTheDocument()
     expect(screen.getByText('Events')).toBeInTheDocument()
-    expect(screen.getByText('All sources')).toBeInTheDocument()
+    expect(screen.getByText('Memory, agent runs and Claude Code')).toBeInTheDocument()
   })
 
   it.each([
