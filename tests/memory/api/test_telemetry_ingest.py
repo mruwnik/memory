@@ -353,7 +353,7 @@ def ingest_protobuf(client, signal: str, request) -> list[ParsedTelemetryEvent]:
         elapsed = time.monotonic() - started
 
     assert response.status_code == 200, response.text
-    # Loose: unpruned, these take several seconds and hundreds of MB.
+    # A loose guard only; the structural asserts on prune are what pin the fix.
     assert elapsed < 3
     return mock_write.call_args.args[0]
 
