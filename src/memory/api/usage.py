@@ -510,7 +510,7 @@ def get_session_usage(
             TelemetryEvent.session_id,
             tokens.label("tokens"),
             func.coalesce(func.sum(TelemetryEvent.value).filter(is_cost), 0).label("cost"),
-            samples().filter(is_tokens).label("events"),
+            func.coalesce(samples().filter(is_tokens), 0).label("events"),
             func.min(TelemetryEvent.timestamp).label("first_seen"),
             func.max(TelemetryEvent.timestamp).label("last_seen"),
         )

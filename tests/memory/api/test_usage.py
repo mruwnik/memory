@@ -22,6 +22,7 @@ from memory.common.db.models import (
 from memory.common.llms.anthropic_provider import ANTHROPIC_MODELS
 from memory.common.llms.neutral import AgentUsage
 from memory.common.telemetry import ParsedTelemetryEvent, parse_otlp_payload, write_events_to_db
+from memory.workers.tasks import maintenance
 
 NOW = datetime.now(timezone.utc)
 
@@ -104,6 +105,7 @@ def test_session_stats_aggregates_per_session_with_names(client, db_session, use
     add_event(db_session, user.id, "token.usage", 50, str(named.id), minutes_ago=10)
     add_event(db_session, user.id, "cost.usage", 0.25, str(named.id))
     add_event(db_session, user.id, "token.usage", 10, "not-a-uuid")
+    add_event(db_session, user.id, "cost.usage", 0.5, "cost-only")
 
     response = client.get("/api/usage/sessions", params=window())
 
@@ -115,6 +117,7 @@ def test_session_stats_aggregates_per_session_with_names(client, db_session, use
     ] == [
         (str(named.id), "Added API key grouping", "Added API key grouping. More.", "/home/u/memory", 150, 0.25, 2),
         ("not-a-uuid", "not-a-uu", None, None, 10, 0, 1),
+        ("cost-only", "cost-onl", None, None, 0, 0.5, 0),
     ]
     assert sessions[0]["first_seen"] < sessions[0]["last_seen"]
 
@@ -1027,8 +1030,6 @@ def usage_views(client) -> dict:
 
 
 def test_rollup_keeps_usage_views_identical(client, db_session, user, other_user, monkeypatch):
-    from memory.workers.tasks import maintenance
-
     monkeypatch.setattr(settings, "TELEMETRY_ROLLUP_AFTER_DAYS", 7)
     seed_rollup(db_session, user, other_user, add_key(db_session, user.id, "laptop").id)
     raw_rows = db_session.query(TelemetryEvent).count()

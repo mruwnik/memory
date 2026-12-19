@@ -341,7 +341,7 @@ def parse_otlp_payload(payload: dict) -> list[ParsedTelemetryEvent]:
     return list(islice(events, MAX_EVENTS_PER_REQUEST))
 
 
-# Claude Code events nothing reads; they were most of the table.
+# Claude Code events that nothing reads and that would otherwise fill telemetry_events.
 UNREAD_EVENTS = frozenset(
     {"hook_execution_start", "hook_execution_complete", "hook_registered", "plugin_loaded", "hook_plugin_metrics"}
 )
