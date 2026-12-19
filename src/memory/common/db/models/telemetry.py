@@ -78,6 +78,9 @@ class TelemetryEvent(Base):
     # For log events: body content (prompt hash, error message, etc.)
     body: Mapped[str | None] = mapped_column(Text, nullable=True)
 
+    # How many raw metric rows an hourly rollup summed into this one; NULL for a raw row.
+    samples: Mapped[int | None] = mapped_column(Integer, nullable=True)
+
     __table_args__ = (
         Index("idx_telemetry_events_timestamp", "timestamp"),
         Index("idx_telemetry_events_user_ts", "user_id", "timestamp"),
@@ -90,6 +93,13 @@ class TelemetryEvent(Base):
             "api_key_id",
             "timestamp",
             postgresql_where=text("api_key_id IS NOT NULL"),
+        ),
+        # Lets the rollup find raw metrics without rescanning rolled-up history.
+        Index(
+            "idx_telemetry_events_unrolled",
+            "name",
+            "timestamp",
+            postgresql_where=text("event_type = 'metric' AND samples IS NULL"),
         ),
         # GIN index for JSONB attribute queries
         Index("idx_telemetry_events_attrs", "attributes", postgresql_using="gin"),

@@ -476,6 +476,10 @@ EVENT_RAW_PAYLOAD_DAYS = int(os.getenv("EVENT_RAW_PAYLOAD_DAYS", 7))
 EVENT_BACKFILL_AGE_DAYS = float(os.getenv("EVENT_BACKFILL_AGE_DAYS", 2))
 # Days of telemetry_events and llm_spend rows kept for the usage page.
 USAGE_RETENTION_DAYS = int(os.getenv("USAGE_RETENTION_DAYS", 365))
+# Telemetry log events only feed the recent-events list, so they go sooner.
+TELEMETRY_LOG_RETENTION_DAYS = int(os.getenv("TELEMETRY_LOG_RETENTION_DAYS", 30))
+# Older metric rows are summed into one row per series per hour.
+TELEMETRY_ROLLUP_AFTER_DAYS = int(os.getenv("TELEMETRY_ROLLUP_AFTER_DAYS", 7))
 AUDIT_RETENTION_DAYS = int(os.getenv("AUDIT_RETENTION_DAYS", 730))
 
 # Maximum allowed body size for `/telemetry/ingest` and the OTLP

@@ -283,9 +283,20 @@ def test_write_events_survives_deleted_api_key(db_session, user):
 
 
 @pytest.mark.parametrize(
-    "name", ["mcp.call", "settings.update", "settings.restart", "team.external_membership_snapshot"]
+    "name",
+    [
+        "mcp.call",
+        "settings.update",
+        "settings.restart",
+        "team.external_membership_snapshot",
+        "hook_execution_start",
+        "hook_execution_complete",
+        "hook_registered",
+        "plugin_loaded",
+        "hook_plugin_metrics",
+    ],
 )
-def test_ingest_drops_events_named_like_audit_records(db_session, user, name):
+def test_ingest_drops_audit_lookalikes_and_unread_events(db_session, user, name):
     events = [
         ParsedTelemetryEvent(event_type="log", name=name, timestamp=NOW),
         ParsedTelemetryEvent(event_type="metric", name="token.usage", value=1.0, timestamp=NOW),
@@ -942,3 +953,100 @@ def test_raw_excludes_names(client, db_session, user):
 
     body = response.json()
     assert ([e["name"] for e in body["events"]], body["total"]) == (["anthropic.model_request"], 1)
+
+
+ROLLED_HOUR = NOW.replace(minute=0, second=0, microsecond=0) - timedelta(days=20)
+
+
+def seed_rollup(db_session, user, other_user, key_id: int) -> None:
+    """Raw metrics a few weeks old, spread over minutes of a few hours, plus a recent hour."""
+    session_ids = [str(uuid4()), "not-a-uuid"]
+    rows = []
+    for hour in (ROLLED_HOUR, ROLLED_HOUR + timedelta(hours=1), ROLLED_HOUR + timedelta(days=1), NOW - timedelta(hours=2)):
+        for minute in (3, 17, 41, 58):
+            at = hour.replace(minute=minute, second=minute % 7)
+            for owner, api_key_id, session_id in ((user.id, key_id, session_ids[0]), (other_user.id, None, session_ids[1])):
+                for model in ("claude-opus", "claude-haiku"):
+                    rows.append(("cost.usage", minute / 4, {}, model, None))
+                    for kind in ("input", "output", "cacheRead", "cacheCreation"):
+                        rows.append(("token.usage", minute * 10 + len(kind), {"type": kind}, model, None))
+                rows.append(("active_time.total", minute / 3, {"type": "cli"}, None, None))
+                rows.append(("tool.token.usage", minute * 5, {"input_tokens": minute, "output_tokens": 4}, None, "Bash"))
+                rows.append(("session.count", 1, {}, None, None))
+                db_session.add_all(
+                    TelemetryEvent(
+                        timestamp=at,
+                        user_id=owner,
+                        api_key_id=api_key_id,
+                        event_type="metric",
+                        name=name,
+                        value=value,
+                        session_id=session_id,
+                        source=source,
+                        tool_name=tool,
+                        attributes=attrs,
+                    )
+                    for name, value, attrs, source, tool in rows
+                )
+                rows = []
+    db_session.commit()
+
+
+def usage_views(client) -> dict:
+    """Every /usage response over an hour-aligned window, minus what rollup may change."""
+    window = {
+        "from": (ROLLED_HOUR - timedelta(days=1)).isoformat(),
+        "to": (NOW.replace(minute=0, second=0, microsecond=0) + timedelta(hours=1)).isoformat(),
+    }
+    requests = [("/api/usage", {"interval": i, "group_by": ["user", "model"]}) for i in ("hour", "day")]
+    requests += [
+        ("/api/usage/metrics", {"metric": metric, "granularity": g, "group_by": group_by})
+        for metric, group_by in [
+            ("token.usage", ["api_key_id"]),
+            ("token.usage", ["source", "attributes.type", "user_id"]),
+            ("cost.usage", ["session_id"]),
+            ("active_time.total", []),
+            ("session.count", []),
+        ]
+        for g in (60, 360, 1440)
+    ]
+    requests += [("/api/usage/sessions", {}), ("/api/usage/tools", {})]
+    views = {}
+    for path, params in requests:
+        response = client.get(path, params={**window, **params})
+        assert response.status_code == 200, response.text
+        body = response.json()
+        for row in body.get("data", []):
+            # A rolled row's value is its hour's sum, so per-row extremes aren't kept.
+            row.pop("min", None)
+            row.pop("max", None)
+        for s in body.get("sessions", []):
+            s["last_seen"] = datetime.fromisoformat(s["last_seen"]).replace(minute=0, second=0, microsecond=0).isoformat()
+        views[json.dumps([path, params], sort_keys=True)] = body
+    return views
+
+
+def test_rollup_keeps_usage_views_identical(client, db_session, user, other_user, monkeypatch):
+    from memory.workers.tasks import maintenance
+
+    monkeypatch.setattr(settings, "TELEMETRY_ROLLUP_AFTER_DAYS", 7)
+    seed_rollup(db_session, user, other_user, add_key(db_session, user.id, "laptop").id)
+    raw_rows = db_session.query(TelemetryEvent).count()
+    before = usage_views(client)
+
+    rolled = maintenance.rollup_telemetry_metrics()
+    db_session.expire_all()
+    after_rows = db_session.query(TelemetryEvent).count()
+
+    assert rolled > 0
+    assert after_rows < raw_rows
+    assert usage_views(client) == before
+    assert maintenance.rollup_telemetry_metrics() == 0
+    assert db_session.query(TelemetryEvent).count() == after_rows
+    # Per-call stats need every call, and recent hours stay raw.
+    assert db_session.query(TelemetryEvent).filter(
+        TelemetryEvent.name == "tool.token.usage", TelemetryEvent.samples.isnot(None)
+    ).count() == 0
+    assert db_session.query(TelemetryEvent).filter(
+        TelemetryEvent.timestamp > NOW - timedelta(days=1), TelemetryEvent.samples.isnot(None)
+    ).count() == 0

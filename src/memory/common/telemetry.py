@@ -341,6 +341,12 @@ def parse_otlp_payload(payload: dict) -> list[ParsedTelemetryEvent]:
     return list(islice(events, MAX_EVENTS_PER_REQUEST))
 
 
+# Claude Code events nothing reads; they were most of the table.
+UNREAD_EVENTS = frozenset(
+    {"hook_execution_start", "hook_execution_complete", "hook_registered", "plugin_loaded", "hook_plugin_metrics"}
+)
+
+
 def write_events_to_db(
     events: list[ParsedTelemetryEvent], user_id: int, api_key_id: int | None = None
 ) -> int:
@@ -356,7 +362,7 @@ def write_events_to_db(
         at-least-once) is skipped by the unique index on its trace and span ids.
     """
     # Audit records live in audit_events; one forged through OTLP would pass for real.
-    events = [e for e in events if e.name not in AUDIT_ACTIONS]
+    events = [e for e in events if e.name not in AUDIT_ACTIONS and e.name not in UNREAD_EVENTS]
     if not events:
         return 0
 

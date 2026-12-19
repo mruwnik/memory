@@ -327,6 +327,11 @@ VALID_GROUP_BY_COLUMNS = {
 }
 
 
+def samples():
+    """How many raw events the rows stand for: an hourly rollup row counts as all it sums."""
+    return func.sum(func.coalesce(TelemetryEvent.samples, 1))
+
+
 # Buckets start on UTC midnights, so a day bucket is a UTC day.
 BUCKET_ORIGIN = datetime(2000, 1, 1, tzinfo=timezone.utc)
 
@@ -369,7 +374,7 @@ def get_aggregated_metrics(
     group_columns = [trunc_func]
     select_columns = [
         trunc_func.label("bucket"),
-        func.count().label("count"),
+        samples().label("count"),
         func.sum(TelemetryEvent.value).label("sum_value"),
         func.min(TelemetryEvent.value).label("min_value"),
         func.max(TelemetryEvent.value).label("max_value"),
@@ -505,7 +510,7 @@ def get_session_usage(
             TelemetryEvent.session_id,
             tokens.label("tokens"),
             func.coalesce(func.sum(TelemetryEvent.value).filter(is_cost), 0).label("cost"),
-            func.count().filter(is_tokens).label("events"),
+            samples().filter(is_tokens).label("events"),
             func.min(TelemetryEvent.timestamp).label("first_seen"),
             func.max(TelemetryEvent.timestamp).label("last_seen"),
         )
