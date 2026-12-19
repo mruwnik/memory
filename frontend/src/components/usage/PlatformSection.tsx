@@ -114,7 +114,7 @@ const PlatformPanels = ({ usage, spans, split, onSplit }: {
     <>
       <StatGrid>
         <Stat label="Requests" value={totals.requests.toLocaleString()}
-          hint={totals.requests ? `${Math.round((100 * totals.errors) / totals.requests)}% failed` : 'Messages API'} />
+          hint={totals.requests ? `${Math.round((100 * totals.errors) / totals.requests)}% failed` : 'API requests'} />
         <Stat label="Tokens" value={formatTokens(totals.tokens)} hint="Input, output and cache" />
         <Stat label="Estimated cost" value={totals.estimated_cost_usd === null ? '—' : formatCost(totals.estimated_cost_usd)}
           hint={totals.unpriced_tokens
@@ -129,7 +129,7 @@ const PlatformPanels = ({ usage, spans, split, onSplit }: {
           actions={<ToggleGroup label="Split tokens" options={TOKEN_SPLITS} value={split} onChange={onSplit} />}>
           <TokenUsageChart data={asMetrics(usage, tokenPoints)} />
         </Card>
-        <Card title="Requests" description="Messages API requests by outcome.">
+        <Card title="Requests" description="API requests by outcome.">
           <TokenUsageChart data={asMetrics(usage, outcomePoints)} measure="Requests" colors={OUTCOME_COLORS} />
         </Card>
         <Card title="Tools" description="Tools the API and Managed Agents ran.">

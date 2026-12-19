@@ -6,19 +6,33 @@ size is over the cap → 413. None of them parse or queue anything.
 """
 
 import gzip
+import time
 from datetime import datetime, timezone
 from unittest.mock import MagicMock, patch
 
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
+from opentelemetry.proto.collector.logs.v1.logs_service_pb2 import ExportLogsServiceRequest
 from opentelemetry.proto.collector.metrics.v1.metrics_service_pb2 import ExportMetricsServiceRequest
 from opentelemetry.proto.collector.trace.v1.trace_service_pb2 import ExportTraceServiceRequest
 from opentelemetry.proto.common.v1.common_pb2 import AnyValue, InstrumentationScope, KeyValue
-from opentelemetry.proto.metrics.v1.metrics_pb2 import Metric, NumberDataPoint, ResourceMetrics, ScopeMetrics, Sum
+from opentelemetry.proto.common.v1.common_pb2 import KeyValueList
+from opentelemetry.proto.logs.v1.logs_pb2 import LogRecord, ResourceLogs, ScopeLogs
+from opentelemetry.proto.metrics.v1.metrics_pb2 import (
+    Gauge,
+    Histogram,
+    HistogramDataPoint,
+    Metric,
+    NumberDataPoint,
+    ResourceMetrics,
+    ScopeMetrics,
+    Sum,
+)
 from opentelemetry.proto.resource.v1.resource_pb2 import Resource
 from opentelemetry.proto.trace.v1.trace_pb2 import ResourceSpans, ScopeSpans, Span, Status
 
+from memory.api.telemetry import PROTOBUF_REQUESTS, prune
 from memory.common.db.models import HumanUser, TelemetryEvent
 from memory.common.telemetry import MAX_EVENTS_PER_REQUEST, ParsedTelemetryEvent, write_events_to_db
 
@@ -325,3 +339,65 @@ def test_ingest_stops_at_the_event_cap(bare_client):
     assert response.status_code == 200, response.text
     assert response.json()["events_received"] == MAX_EVENTS_PER_REQUEST
     assert len(mock_write.call_args.args[0]) == MAX_EVENTS_PER_REQUEST
+
+
+
+def ingest_protobuf(client, signal: str, request) -> list[ParsedTelemetryEvent]:
+    """Post a protobuf body under a 5 MiB cap; return what would be stored."""
+    with (
+        patch("memory.common.settings.MAX_TELEMETRY_PAYLOAD_BYTES", 5 * 1024 * 1024),
+        patch("memory.api.telemetry.write_events_to_db") as mock_write,
+    ):
+        started = time.monotonic()
+        response = client.post(f"/telemetry/v1/{signal}", content=request.SerializeToString(), headers=PROTOBUF)
+        elapsed = time.monotonic() - started
+
+    assert response.status_code == 200, response.text
+    # Loose: unpruned, these take several seconds and hundreds of MB.
+    assert elapsed < 3
+    return mock_write.call_args.args[0]
+
+
+def test_unread_span_events_and_links_are_not_expanded(bare_client):
+    heavy = span(1, "anthropic.model_request")
+    heavy.events.extend([Span.Event()] * 2_000_000)
+    heavy.links.extend([Span.Link()] * 300_000)
+    request = ExportTraceServiceRequest(resource_spans=[ResourceSpans(scope_spans=[ScopeSpans(spans=[heavy])])])
+
+    [event] = ingest_protobuf(bare_client, "traces", request)
+
+    assert event.attributes["span_id"] == "0000000000000001"
+    prune(request, *PROTOBUF_REQUESTS["traces"][1:])
+    pruned = request.resource_spans[0].scope_spans[0].spans[0]
+    assert (len(pruned.events), len(pruned.links)) == (0, 0)
+
+
+def test_metric_datapoints_count_against_the_event_cap(bare_client):
+    point = NumberDataPoint(as_int=1)
+    metrics = [
+        Metric(name="claude_code.token.usage", sum=Sum(data_points=[point] * 300_000)),
+        Metric(name="claude_code.latency", histogram=Histogram(data_points=[HistogramDataPoint(count=1)] * 50_000)),
+        Metric(name="claude_code.cost.usage", gauge=Gauge(data_points=[point] * 10)),
+    ]
+    request = ExportMetricsServiceRequest(resource_metrics=[ResourceMetrics(scope_metrics=[ScopeMetrics(metrics=metrics)])])
+
+    events = ingest_protobuf(bare_client, "metrics", request)
+
+    assert len(events) == MAX_EVENTS_PER_REQUEST
+    assert {e.name for e in events} == {"token.usage"}
+    prune(request, *PROTOBUF_REQUESTS["metrics"][1:])
+    [kept] = request.resource_metrics[0].scope_metrics[0].metrics
+    assert len(kept.sum.data_points) == MAX_EVENTS_PER_REQUEST
+
+
+def test_structured_log_bodies_are_not_expanded(bare_client):
+    body = AnyValue(kvlist_value=KeyValueList(values=[attr("k", "v")] * 300_000))
+    record = LogRecord(body=body, attributes=[attr("event.name", "claude_code.api_request")])
+    request = ExportLogsServiceRequest(resource_logs=[ResourceLogs(scope_logs=[ScopeLogs(log_records=[record])])])
+
+    [event] = ingest_protobuf(bare_client, "logs", request)
+
+    assert (event.name, event.body) == ("api_request", None)
+    prune(request, *PROTOBUF_REQUESTS["logs"][1:])
+    pruned = request.resource_logs[0].scope_logs[0].log_records[0]
+    assert not pruned.HasField("body")

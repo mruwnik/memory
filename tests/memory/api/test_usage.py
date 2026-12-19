@@ -636,8 +636,8 @@ def otlp_span(
 
     return {
         "traceId": trace,
-        "spanId": span_id,
-        "parentSpanId": parent or "",
+        "spanId": span_id.rjust(16, "0"),
+        "parentSpanId": parent.rjust(16, "0") if parent else "",
         "name": name,
         "kind": kind,
         "startTimeUnixNano": str(start),
@@ -677,7 +677,7 @@ def realistic_trace() -> list[dict]:
     return [
         # The API request span repeats its model requests' totals.
         otlp_span("anthropic.messages.create", "01", kind=2, ms=4000, **span_usage(3000, 300, 1000, 500),
-                  gen_ai__response__time_to_first_chunk=0.8),
+                  gen_ai__response__time_to_first_chunk=0.8123457431793213),
         otlp_span("anthropic.model_request", "02", "01", ms=1500, **span_usage(1000, 100, cache_read=1000)),
         otlp_span("anthropic.tool_use web_search", "03", "01", ms=900, gen_ai__tool__name="web_search"),
         otlp_span("anthropic.model_request", "04", "01", ms=1500, **span_usage(2000, 200, cache_write=500)),
@@ -730,7 +730,7 @@ def test_platform_requests_errors_and_latency_come_from_api_request_spans(client
 
     assert (totals["requests"], totals["errors"]) == (2, 1)
     assert (totals["p50_ms"], totals["p95_ms"]) == pytest.approx((2025, 3802.5))
-    assert (totals["ttft_p50_ms"], totals["ttft_p95_ms"]) == pytest.approx((800, 800))
+    assert (totals["ttft_p50_ms"], totals["ttft_p95_ms"]) == pytest.approx((812.3457431793213, 812.3457431793213))
 
 
 def test_platform_tools(client, db_session, user):

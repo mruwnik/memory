@@ -10,6 +10,7 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import re
 from collections.abc import Iterator
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -135,13 +136,15 @@ def parse_log_record(
     )
     event_name = normalize_metric_name(event_name)
 
-    # Body can be string or structured
+    # Only a string body is kept; a structured one is dropped.
     body_obj = log_record.get("body", {})
     body = body_obj.get("stringValue") if isinstance(body_obj, dict) else None
 
     # For user_prompt events, hash the body for privacy
     if event_name == "user_prompt" and body:
         body = hash_prompt(body)
+    elif not is_short(body):
+        body = None
 
     return ParsedTelemetryEvent(
         timestamp=parse_otlp_timestamp(log_record.get("timeUnixNano")),
@@ -179,6 +182,16 @@ SPAN_KINDS = {0: "unspecified", 1: "internal", 2: "server", 3: "client", 4: "pro
 SPAN_STATUS_CODES = {0: "unset", 1: "ok", 2: "error"}
 # Width of TelemetryEvent's string columns; a longer value fails the whole batch insert.
 COLUMN_WIDTH = 100
+
+
+# OTLP ids are 16- and 8-byte values, hex in JSON. A span with any other id can't be
+# deduplicated or joined to its parent, and an overlong one fails the batch insert.
+TRACE_ID = re.compile(r"[0-9a-fA-F]{32}")
+SPAN_ID = re.compile(r"[0-9a-fA-F]{16}")
+
+
+def otlp_id(value: Any, pattern: re.Pattern[str]) -> str | None:
+    return value.lower() if isinstance(value, str) and pattern.fullmatch(value) else None
 
 
 def clip(value: Any) -> str | None:
@@ -227,7 +240,13 @@ def enum_name(value: Any, names: dict[int, str], prefix: str) -> str | None:
     return names.get(value)
 
 
-def parse_span(span: dict, resource_attrs: dict, scope_name: str | None) -> ParsedTelemetryEvent:
+def parse_span(span: dict, resource_attrs: dict, scope_name: str | None) -> ParsedTelemetryEvent | None:
+    """A span event, or None when its ids are malformed."""
+    trace_id, span_id = otlp_id(span.get("traceId"), TRACE_ID), otlp_id(span.get("spanId"), SPAN_ID)
+    parent = span.get("parentSpanId") or None
+    parent_id = parent and otlp_id(parent, SPAN_ID)
+    if not trace_id or not span_id or (parent and not parent_id):
+        return None
     attrs = span_attributes({**resource_attrs, **extract_otlp_attributes(span)})
     status = span.get("status") or {}
     start, end = span.get("startTimeUnixNano"), span.get("endTimeUnixNano")
@@ -242,13 +261,13 @@ def parse_span(span: dict, resource_attrs: dict, scope_name: str | None) -> Pars
         tool_name=clip(attrs.get("gen_ai.tool.name")),
         attributes={
             **attrs,
-            "trace_id": span.get("traceId"),
-            "span_id": span.get("spanId"),
-            "parent_span_id": span.get("parentSpanId") or None,
+            "trace_id": trace_id,
+            "span_id": span_id,
+            "parent_span_id": parent_id,
             "kind": enum_name(span.get("kind", 0), SPAN_KINDS, "SPAN_KIND_"),
             "status_code": enum_name(status.get("code", 0), SPAN_STATUS_CODES, "STATUS_CODE_"),
             "status_message": message if is_short(message) else None,
-            "scope": scope_name,
+            "scope": clip(scope_name),
         },
     )
 
@@ -256,8 +275,10 @@ def parse_span(span: dict, resource_attrs: dict, scope_name: str | None) -> Pars
 def parse_resource_spans(resource_span: dict) -> Iterator[ParsedTelemetryEvent]:
     resource_attrs = extract_otlp_attributes(resource_span.get("resource", {}))
     for scope_span in resource_span.get("scopeSpans", []):
+        scope_name = scope_span.get("scope", {}).get("name")
         for span in scope_span.get("spans", []):
-            yield parse_span(span, resource_attrs, scope_span.get("scope", {}).get("name"))
+            if event := parse_span(span, resource_attrs, scope_name):
+                yield event
 
 
 def parse_resource_metrics(resource_metric: dict) -> Iterator[ParsedTelemetryEvent]:

@@ -9,6 +9,9 @@ from google.protobuf.message import DecodeError, Message
 from opentelemetry.proto.collector.logs.v1.logs_service_pb2 import ExportLogsServiceRequest
 from opentelemetry.proto.collector.metrics.v1.metrics_service_pb2 import ExportMetricsServiceRequest
 from opentelemetry.proto.collector.trace.v1.trace_service_pb2 import ExportTraceServiceRequest
+from opentelemetry.proto.logs.v1.logs_pb2 import LogRecord
+from opentelemetry.proto.metrics.v1.metrics_pb2 import Metric
+from opentelemetry.proto.trace.v1.trace_pb2 import Span
 from pydantic import BaseModel
 from sqlalchemy.orm import Session as DBSession
 from starlette.concurrency import run_in_threadpool
@@ -89,18 +92,57 @@ def hex_span_ids(payload: dict) -> dict:
     return payload
 
 
+def prune_span(span: Span, budget: int) -> int:
+    span.ClearField("events")
+    span.ClearField("links")
+    del span.attributes[MAX_ATTRIBUTES:]
+    return 1
+
+
+def prune_metric(metric: Metric, budget: int) -> int:
+    kind = metric.WhichOneof("data")
+    if kind not in ("sum", "gauge"):
+        if kind:
+            metric.ClearField(kind)
+        return 1
+    points = getattr(metric, kind).data_points
+    del points[budget:]
+    for point in points:
+        point.ClearField("exemplars")
+        del point.attributes[MAX_ATTRIBUTES:]
+    return max(len(points), 1)
+
+
+def prune_log(record: LogRecord, budget: int) -> int:
+    if record.body.WhichOneof("value") != "string_value":
+        record.ClearField("body")
+    del record.attributes[MAX_ATTRIBUTES:]
+    return 1
+
+
+PRUNERS = {"spans": prune_span, "metrics": prune_metric, "log_records": prune_log}
+
+
 def prune(message: Message, resources_field: str, scopes_field: str, records_field: str) -> Message:
-    """Drop what the parse would skip, before MessageToDict expands all of it into dicts."""
+    """Drop what the parse would skip, before MessageToDict expands all of it into dicts.
+
+    Each record costs at least one unit of the event budget, so a flood of empty
+    records is cut off too.
+    """
+    prune_record = PRUNERS[records_field]
     budget = MAX_EVENTS_PER_REQUEST
     for resource in getattr(message, resources_field):
         del resource.resource.attributes[MAX_ATTRIBUTES:]
         for scope in getattr(resource, scopes_field):
+            scope.scope.ClearField("attributes")
             records = getattr(scope, records_field)
-            del records[budget:]
-            budget -= len(records)
+            kept = 0
             for record in records:
-                if records_field != "metrics":
-                    del record.attributes[MAX_ATTRIBUTES:]
+                if budget <= 0:
+                    break
+                budget -= prune_record(record, budget)
+                kept += 1
+            del records[kept:]
     return message
 
 

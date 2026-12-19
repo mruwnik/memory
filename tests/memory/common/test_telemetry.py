@@ -237,7 +237,8 @@ def test_parse_otlp_json_log_event():
 
 
 def test_parse_otlp_json_user_prompt_hashes_body():
-    """User prompts should have their bodies hashed for privacy."""
+    """User prompts should have their bodies hashed for privacy, however long."""
+    prompt = "my secret prompt " * 100
     payload = {
         "resourceLogs": [
             {
@@ -245,7 +246,7 @@ def test_parse_otlp_json_user_prompt_hashes_body():
                     {
                         "logRecords": [
                             {
-                                "body": {"stringValue": "my secret prompt"},
+                                "body": {"stringValue": prompt},
                                 "attributes": [
                                     {
                                         "key": "event.name",
@@ -266,9 +267,21 @@ def test_parse_otlp_json_user_prompt_hashes_body():
     event = events[0]
     assert event.name == "user_prompt"
     assert event.body is not None
-    assert event.body != "my secret prompt"
-    assert event.body == hash_prompt("my secret prompt")
+    assert event.body == hash_prompt(prompt)
     assert len(event.body) == 64
+
+
+@pytest.mark.parametrize(
+    "body, expected",
+    [({"stringValue": "x" * 1024}, "x" * 1024), ({"stringValue": "x" * 1025}, None), ({"kvlistValue": {}}, None)],
+    ids=["short", "long", "structured"],
+)
+def test_parse_log_keeps_only_short_string_bodies(body, expected):
+    payload = {"resourceLogs": [{"scopeLogs": [{"logRecords": [{"body": body}]}]}]}
+
+    [event] = parse_otlp_payload(payload)
+
+    assert event.body == expected
 
 
 def test_parse_otlp_json_tool_result_extracts_tool_name():
@@ -465,6 +478,35 @@ def test_parse_caps_attributes_per_resource_and_span():
 
     assert sum(k.startswith("resource.") for k in event.attributes) == MAX_ATTRIBUTES
     assert sum(k.startswith("span.") for k in event.attributes) == MAX_ATTRIBUTES
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"traceId": "x" * 3000},
+        {"traceId": "5b8efff798038103d269b633813fc60"},
+        {"spanId": "eee19b7ec3c1b17"},
+        {"spanId": 12},
+        {"parentSpanId": "zzz19b7ec3c1b173"},
+        {"traceId": None},
+    ],
+    ids=["huge_trace", "short_trace", "short_span", "non_string", "bad_parent", "missing_trace"],
+)
+def test_parse_drops_spans_with_malformed_ids(overrides):
+    assert parse_otlp_payload(span_payload(**overrides)) == []
+
+
+def test_parse_normalizes_span_ids_and_clips_scope():
+    payload = span_payload(traceId="5B8EFFF798038103D269B633813FC60C", spanId="EEE19B7EC3C1B174")
+    payload["resourceSpans"][0]["scopeSpans"][0]["scope"]["name"] = "s" * 5000
+
+    [event] = parse_otlp_payload(payload)
+
+    assert (event.attributes["trace_id"], event.attributes["span_id"]) == (
+        "5b8efff798038103d269b633813fc60c",
+        "eee19b7ec3c1b174",
+    )
+    assert event.attributes["scope"] == "s" * 100
 
 
 def test_parse_stops_at_the_event_cap():

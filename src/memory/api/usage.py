@@ -705,13 +705,14 @@ def get_tool_usage_stats(
 # (platform.claude.com/docs/en/manage-claude/opentelemetry#counting-tokens).
 USAGE_SPANS = ("anthropic.model_request", "anthropic.compaction", "anthropic.session.outcome_evaluation")
 COMPACTION_SPAN = "anthropic.compaction"
+CHILD_SPAN_SLACK = timedelta(days=1)
 # The OpenAI-compatible endpoint's span stands in for the Messages one; it has no
 # messages.create under it.
 REQUEST_SPANS = ("anthropic.messages.create", "anthropic.chat.completions.create")
 # A telemetry destination's connection check, not usage.
 TEST_SPAN = "anthropic.test"
-# Bounded so that a cast can't overflow, whatever a stored span says.
-NUMBER_PATTERN = r"^[0-9]{1,15}(\.[0-9]{1,15})?$"
+# The integer part is bounded so a cast can't overflow; a double keeps all its fraction digits.
+NUMBER_PATTERN = r"^[0-9]{1,15}(\.[0-9]+)?$"
 # GROUPING(bucket, model, workspace): a set bit marks a column the row is not grouped by.
 ALL_REQUESTS, BY_MODEL, BY_BUCKET_AND_MODEL = 0b111, 0b101, 0b001
 
@@ -865,9 +866,16 @@ def get_platform_usage(
     # "The compaction's model and token usage are on its anthropic.model_request spans"
     # (platform.claude.com/docs/en/api/opentelemetry/spans#anthropic-compaction), which
     # are counted already; only a compaction without them carries its own.
+    # Children start inside their parent, so the window bounds them; the slack covers a
+    # compaction near either edge. Unbounded, this reads every model request ever stored.
     has_model_requests = (
         select(child.id)
-        .where(child.name == "anthropic.model_request", related_span(child, "parent_span_id", "span_id"))
+        .where(
+            child.name == "anthropic.model_request",
+            child.timestamp >= from_time - CHILD_SPAN_SLACK,
+            child.timestamp < to_time + CHILD_SPAN_SLACK,
+            related_span(child, "parent_span_id", "span_id"),
+        )
         .exists()
     )
     input_tokens = span_number("gen_ai.usage.input_tokens")
